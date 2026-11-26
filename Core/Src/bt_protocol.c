@@ -8,6 +8,7 @@
  *
  * ACCEPTED GRAMMAR (case-insensitive letter, runs of spaces allowed)
  *     G <x_mm> <y_mm>     absolute target
+ *     M [<col> <row>]     maze run to a cell (bare M = compiled default goal)
  *     S                   stop
  *     P                   report pose
  *     ?                   help
@@ -213,6 +214,61 @@ int bt_parse_line(const char *line, cmd_msg_t *out)
       out->y_mm = 0;
       out->reserved2 = 0U;
       return BT_OK;
+
+    case 'M':
+    {
+      /* "M"            -> default goal from maze.h (x_mm = y_mm = 0)
+       * "M <col> <row>" -> that cell.  Two integers or none: one alone is a
+       * typo, and rejecting it is cheaper than driving to a guessed cell. */
+      int32_t col = 0;
+      int32_t row = 0;
+      int st;
+
+      bt_skip_spaces(&p);
+
+      if (bt_at_end(p) != 0)
+      {
+        out->type = (uint8_t)CMD_TYPE_MAZE;
+        out->reserved = 0U;
+        out->x_mm = 0;
+        out->y_mm = 0;
+        out->reserved2 = 0U;
+        return BT_OK;
+      }
+
+      st = bt_parse_int(&p, &col);
+      if (st != BT_OK)
+      {
+        return st;
+      }
+      if (bt_is_space(*p) == 0)
+      {
+        return BT_ERR_SYNTAX;   /* row missing */
+      }
+      bt_skip_spaces(&p);
+
+      st = bt_parse_int(&p, &row);
+      if (st != BT_OK)
+      {
+        return st;
+      }
+      if (bt_at_end(p) == 0)
+      {
+        return BT_ERR_SYNTAX;
+      }
+      if ((col < 1) || (col > BT_MAZE_MAX_CELL) ||
+          (row < 1) || (row > BT_MAZE_MAX_CELL))
+      {
+        return BT_ERR_RANGE;    /* cells are 1-based, so 0 is out of range */
+      }
+
+      out->type = (uint8_t)CMD_TYPE_MAZE;
+      out->reserved = 0U;
+      out->x_mm = (int16_t)col;
+      out->y_mm = (int16_t)row;
+      out->reserved2 = 0U;
+      return BT_OK;
+    }
 
     case 'Z':
       if (bt_at_end(p) == 0)

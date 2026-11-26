@@ -36,6 +36,7 @@
 #include "i2c_bus.h"
 #include "pose.h"
 #include "path.h"
+#include "maze.h"
 #include "motor.h"
 #include "encoder.h"
 #include "log.h"
@@ -76,6 +77,11 @@ static void demo_prio_start(void);
 
 static app_rtos_stats_t rtos_stats;
 
+/* Zero the pose + both encoder totals.  Set by the 'c' console key, by 'Z' over
+ * Bluetooth (cmd_sink, i.e. before PathGen may ever see it) and by the PathGen
+ * task; consumed by the Pose task, the only owner of the encoder counters. */
+static volatile uint8_t g_pose_reset_req;
+
 /* Timing state is kept separate from the published copy so a 1 Hz snapshot can
  * never tear a value that a task is updating. */
 typedef struct
@@ -90,6 +96,29 @@ static app_timing_t   timing_pub[APP_TIMING_COUNT];
 /* Snapshot of the rolling 360-bin scan, assembled by the BT TX task. */
 static uint16_t scan_frame[LIDAR_BINS];
 static uint8_t  qual_frame[LIDAR_BINS];
+
+/* ---- maze mode: two snapshot buffers, one owner each ---------------------- */
+/* The guard runs in the LiDAR task and the observation runs in PathGen, so they
+ * must NOT share a buffer: PathGen is preemptible by the LiDAR task, and a
+ * half-overwritten snapshot is exactly the kind of silent corruption the
+ * "one owner per resource" rule exists to prevent.  2 x 2520 bytes of .bss is
+ * the honest price; the scan itself is never copied into a task stack. */
+static uint16_t guard_dist[LIDAR_BINS];
+static uint32_t guard_age[LIDAR_BINS];
+static uint8_t  guard_ret[LIDAR_BINS];
+static uint16_t obs_dist[LIDAR_BINS];
+static uint32_t obs_age[LIDAR_BINS];
+static uint8_t  obs_ret[LIDAR_BINS];
+
+/* Motion the PID task is asking for, in the units the guard speaks.  Written by
+ * PID+Motor, read by the LiDAR task.  Two aligned 32-bit stores: a mismatched
+ * pair can only mean "the request changed between two reads", which is true. */
+static volatile float guard_req_v_mm_s;
+static volatile float guard_req_w_dps;
+
+/* Set once per block while the guard is vetoing, so the planner is told once
+ * instead of every 10 ms. */
+static uint8_t guard_block_reported;
 
 /* ========================================================================== */
 /* task attributes                                                            */
@@ -221,6 +250,41 @@ static int cmd_sink(const cmd_msg_t *msg)
     return BT_ERR_SYNTAX;
   }
 
+  /* ---- emergency shortcut for S / Z -------------------------------------
+   * Normally PathGen interprets a command, but a maze run parks PathGen inside
+   * a legitimate 5 s wait for the end of a leg.  Rather than let an emergency
+   * stop wait for that, STOP/ZERO are applied here as well: clear the waypoint
+   * queue, raise STOP (which wakes both the controller and the planner), and
+   * for Z ask the Pose task to zero.  The command still goes into Q_Cmd, so
+   * PathGen later performs the same, idempotent, bookkeeping and the operator
+   * still gets the "[nav] STOP: ..." line.
+   *
+   * This runs in the BT RX task, i.e. from a task, not from an ISR: the queue
+   * and the event-flag calls are legal here. */
+  if ((msg->type == (uint8_t)CMD_TYPE_STOP) || (msg->type == (uint8_t)CMD_TYPE_ZERO))
+  {
+    (void)osMessageQueueReset(q_path);
+    (void)osEventFlagsSet(evt_nav, APP_NAV_EVT_STOP);
+
+    if (msg->type == (uint8_t)CMD_TYPE_ZERO)
+    {
+      g_pose_reset_req = 1U;
+    }
+  }
+
+  /* A NEW TARGET during a maze run must cancel the run at once: PathGen is
+   * parked waiting for the end of a leg and cannot see the command until then.
+   * Setting STOP makes both the controller (already handles STOP) and the
+   * planner (maze_run waits on it) drop the old plan immediately; the new
+   * command is then executed from Q_Cmd as usual.  A plain 'G' -> 'G' retarget
+   * does NOT do this, because the existing behaviour (NEW_PATH only, the car
+   * keeps rolling) is deliberate and already documented. */
+  if (((msg->type == (uint8_t)CMD_TYPE_GO) || (msg->type == (uint8_t)CMD_TYPE_MAZE)) &&
+      (maze_guard_armed() != 0U))
+  {
+    (void)osEventFlagsSet(evt_nav, APP_NAV_EVT_STOP);
+  }
+
   if (osMessageQueuePut(q_cmd, msg, 0U, 0U) != osOK)
   {
     cmd_msg_t discarded;
@@ -306,10 +370,6 @@ static volatile int8_t   bench_duty_r;      /* per wheel, so a single channel
                                              * can be exercised on its own   */
 static volatile uint32_t bench_deadline_ms; /* HAL tick when the burst ends */
 static uint8_t           bench_latched;     /* duty is currently applied    */
-
-/* Set by the 'c' console key, consumed by the Pose task - the only owner of the
- * encoder counters (see the single-owner comment at the 'c' handler). */
-static volatile uint8_t  g_pose_reset_req;
 
 /* TEMPORARY bring-up counters (read over SWD; not printed anywhere).  They
  * exist to answer "which branch of the tracking loop actually ran" without
@@ -417,6 +477,12 @@ static void pid_motor_task(void *argument)
         if (path_is_final(&wp) != 0U)
         {
           path_note_finished();
+          /* A maze run is planned one leg at a time: this is the wake-up the
+           * PathGen task is waiting for.  For a 'G' path nobody waits on it,
+           * and a flag nobody reads is harmless. */
+          (void)osEventFlagsSet(evt_nav, APP_NAV_EVT_LEG_DONE);
+          guard_req_v_mm_s = 0.0f;
+          guard_req_w_dps = 0.0f;
         }
       }
 
@@ -448,6 +514,12 @@ static void pid_motor_task(void *argument)
           if (path_is_final(&wp) != 0U)
           {
             path_note_finished();
+            /* Same notification as the normal arrival path: a leg whose final
+             * waypoint was already reached (a very short leg) must still wake
+             * the planner, otherwise the run sits there until its timeout. */
+            (void)osEventFlagsSet(evt_nav, APP_NAV_EVT_LEG_DONE);
+            guard_req_v_mm_s = 0.0f;
+            guard_req_w_dps = 0.0f;
             break;
           }
         }
@@ -457,28 +529,92 @@ static void pid_motor_task(void *argument)
       {
         int16_t rpm_l = 0;
         int16_t rpm_r = 0;
+        float   req_v = 0.0f;
+        float   req_w = 0.0f;
+        uint8_t allowed = 1U;
 
         path_track_step(&pose, &wp, &rpm_l, &rpm_r);
-        motor_set_target_rpm(rpm_l, rpm_r);
-        stopped = 0U;
-        dbg_track++;
 
-        /* One PID step, one CCR write - never split across a blocking call
-         * (CODING_STANDARDS 1.2.2).  The feedback is the value the Pose task
-         * published on the previous 10 ms edge, i.e. at most one period old.
-         *
-         * motor_update() is deliberately NOT called while idle: with a zero
-         * target the PID would drive the PWM against the coasting wheels
-         * (feedback != 0), i.e. actively brake instead of leaving the outputs
-         * at 0.  "PWM to 0 within one period" (CODING_STANDARDS 3.3) requires
-         * the outputs to be written by motor_stop() and left alone. */
-        motor_update(encoder_left_rpm(), encoder_right_rpm());
+        /* Publish the request BEFORE the gate: the guard checks the motion the
+         * car is about to be commanded to make, not the motion it made last
+         * cycle.  The LiDAR task reads these two values. */
+        maze_motion_from_rpm(rpm_l, rpm_r, &req_v, &req_w);
+        guard_req_v_mm_s = req_v;
+        guard_req_w_dps = req_w;
+
+        /* ---- collision gate (maze runs only) -----------------------------
+         * Disarmed outside a maze run, so 'G' keeps the exact behaviour it had
+         * before the guard existed.  While armed, a verdict that is older than
+         * MAZE_GUARD_MAX_AGE_MS is not permission - it is silence (LiDAR
+         * stopped, stream lost, task starved) - and silence means stop. */
+        if (maze_guard_armed() != 0U)
+        {
+          uint32_t g_age = 0xFFFFFFFFU;
+          int32_t  g = maze_guard_last(HAL_GetTick(), &g_age);
+
+          if ((g != (int32_t)LIDAR_GUARD_ALLOW) || (g_age > MAZE_GUARD_MAX_AGE_MS))
+          {
+            allowed = 0U;
+
+            if (guard_block_reported == 0U)
+            {
+              guard_block_reported = 1U;
+              maze_note_blocked();
+              (void)osEventFlagsSet(evt_nav, APP_NAV_EVT_BLOCKED);
+              dbg_printf("[maze] guard veto: result %d age %lu ms -> stopped\r\n",
+                         (int)g, (unsigned long)g_age);
+            }
+          }
+          else
+          {
+            guard_block_reported = 0U;
+          }
+        }
+
+        if (allowed != 0U)
+        {
+          motor_set_target_rpm(rpm_l, rpm_r);
+          stopped = 0U;
+          dbg_track++;
+
+          /* One PID step, one CCR write - never split across a blocking call
+           * (CODING_STANDARDS 1.2.2).  The feedback is the value the Pose task
+           * published on the previous 10 ms edge, i.e. at most one period old.
+           *
+           * motor_update() is deliberately NOT called while idle: with a zero
+           * target the PID would drive the PWM against the coasting wheels
+           * (feedback != 0), i.e. actively brake instead of leaving the outputs
+           * at 0.  "PWM to 0 within one period" (CODING_STANDARDS 3.3) requires
+           * the outputs to be written by motor_stop() and left alone. */
+          motor_update(encoder_left_rpm(), encoder_right_rpm());
+        }
+        else
+        {
+          /* The gate's own comment: every non-ALLOW result must be executed as
+           * a stop by the control task.  The waypoint is dropped so that this
+           * task cannot resume the same leg behind the planner's back, and the
+           * rest of the leg is discarded as well: leaving it in Q_Path would
+           * let the next cycle pick up the following waypoint and drive on,
+           * which is the exact opposite of what a veto means.  This is the same
+           * clear Q_Path that 'S' performs, and the planner performs it again
+           * when it wakes on BLOCKED - the action is idempotent. */
+          have_wp = 0U;
+          (void)osMessageQueueReset(q_path);
+          motor_stop();
+          stopped = 1U;
+          /* No longer requesting that motion; the guard keeps checking the
+           * still-measured speed, which is exactly what the module documents. */
+          guard_req_v_mm_s = 0.0f;
+          guard_req_w_dps = 0.0f;
+        }
       }
       else if (stopped == 0U)
       {
         /* No waypoint left: stop, once. */
         motor_stop();
         stopped = 1U;
+        guard_req_v_mm_s = 0.0f;
+        guard_req_w_dps = 0.0f;
       }
     }
 
@@ -592,6 +728,28 @@ static void lidar_task(void *argument)
       rtos_stats.parser_idle_wakeups++;
     }
 
+    /* ---- collision guard: evaluated here, not in the control task ---------
+     * lidar_guard_evaluate() walks 360 bearings with double-precision maths,
+     * which is soft-float on this FPU.  The control task has an 11 us WCET
+     * inside a 10 ms period; giving it a 360-bin sweep would trade a measured
+     * margin for an unmeasured one.  This task already owns the scan (so the
+     * snapshot needs no critical section), runs at ~22 ms, and only PUBLISHES a
+     * verdict that the 10 ms task applies every cycle.
+     *
+     * Only while a maze run is armed: outside one, 'G' behaves exactly as it
+     * did before this feature existed. */
+    if (maze_guard_armed() != 0U)
+    {
+      pose_t   p;
+      uint32_t t_guard = DWT->CYCCNT;
+
+      pose_get(&p);
+      lidar_get_scan_aged(guard_dist, guard_age, guard_ret);
+      (void)maze_guard_evaluate(&p, guard_req_v_mm_s, guard_req_w_dps,
+                                guard_dist, guard_age, guard_ret, HAL_GetTick());
+      maze_note_guard_us(cyc_to_us(DWT->CYCCNT - t_guard));
+    }
+
     lidar_parser_service();
   }
 }
@@ -599,6 +757,259 @@ static void lidar_task(void *argument)
 /* ========================================================================== */
 /* Task 5: Path generation (event: Q_Cmd)                                     */
 /* ========================================================================== */
+/* A command taken out of Q_Cmd while a maze run was in progress is stashed
+ * here and re-executed by the main loop, so the meaning of a command is
+ * decided in exactly one place (this task) even though the run had to end
+ * first. */
+static cmd_msg_t pending_cmd;
+static uint8_t   has_pending_cmd;
+
+/* Waypoints of one maze leg.  Static: 16 x 8 bytes must not go on the stack. */
+static path_point_t maze_pts[Q_PATH_CAPACITY];
+
+/* Push one leg into Q_Path.  Returns 0 when every point was accepted. */
+static uint8_t maze_emit_leg(const path_point_t *pts, int n)
+{
+  int i;
+
+  (void)osMessageQueueReset(q_path);
+  path_note_generated((uint32_t)n);
+
+  for (i = 0; i < n; i++)
+  {
+    if (osMessageQueuePut(q_path, &pts[i], 0U, APP_Q_PATH_PUT_TMO_MS) != osOK)
+    {
+      path_note_put_timeout();
+      rtos_stats.q_path_timeout++;
+      (void)osMessageQueueReset(q_path);
+      (void)osEventFlagsSet(evt_nav, APP_NAV_EVT_STOP);
+      dbg_printf("[maze] Q_Path full after %d/%d points, leg abandoned\r\n", i, n);
+      return 1U;
+    }
+  }
+
+  /* Fill first, notify second: the controller outranks this task, so it could
+   * otherwise wake up to NEW_PATH and find the queue empty. */
+  (void)osEventFlagsSet(evt_nav, APP_NAV_EVT_NEW_PATH);
+  return 0U;
+}
+
+/* Non-blocking: is a command waiting?  Stashed, never interpreted here. */
+static uint8_t maze_take_command(void)
+{
+  cmd_msg_t cmd;
+
+  if (osMessageQueueGet(q_cmd, &cmd, NULL, 0U) != osOK)
+  {
+    return 0U;
+  }
+  pending_cmd = cmd;
+  has_pending_cmd = 1U;
+  return 1U;
+}
+
+/* ========================================================================== */
+/* Maze run - Task 5 owns the planner, so it owns the run                     */
+/* ========================================================================== */
+/*   observe -> plan -> Q_Path -> wait for LEG_DONE | STOP | BLOCKED -> repeat
+ *
+ * It stays inside this task instead of spawning a ninth thread because PathGen
+ * is the documented seam for a planner (path.h 9.1): it already owns Q_Cmd and
+ * Q_Path, and a second owner of either would be a protocol bug.  The price is
+ * that a run blocks command handling - paid for by the two mechanisms below:
+ *   - the planner polls Q_Cmd at every leg boundary, so 'M'/'G' are not lost;
+ *   - 'S' and 'Z' ALSO raise STOP straight from the BT RX task (cmd_sink), so
+ *     an emergency stop never waits for a leg to finish.
+ * A run is one leg at a time on purpose: the guard's verdict and the map's
+ * observations are then re-read between legs, which is what makes a wall
+ * discovered mid-run change the next target instead of the next run. */
+static void maze_run(const cmd_msg_t *start)
+{
+  flood_nav_config_t cfg;
+  uint32_t waited_ms = 0U;
+
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.cols = (uint16_t)MAZE_DEFAULT_COLS;
+  cfg.rows = (uint16_t)MAZE_DEFAULT_ROWS;
+  cfg.cell_mm = (uint16_t)MAZE_CELL_MM;
+  cfg.lookahead_mm = (uint16_t)MAZE_LOOKAHEAD_MM;
+  cfg.start.col = (uint16_t)MAZE_START_COL;
+  cfg.start.row = (uint16_t)MAZE_START_ROW;
+  cfg.goal.col = (start->x_mm != 0) ? (uint16_t)start->x_mm
+                                    : (uint16_t)MAZE_DEFAULT_GOAL_COL;
+  cfg.goal.row = (start->y_mm != 0) ? (uint16_t)start->y_mm
+                                    : (uint16_t)MAZE_DEFAULT_GOAL_ROW;
+  cfg.initial_heading = (flood_nav_direction_t)MAZE_INITIAL_HEADING;
+
+  if (maze_begin(&cfg) != 0)
+  {
+    dbg_printf("[maze] rejected map %ux%u cell %lu mm, goal %lu,%lu\r\n",
+               (unsigned)cfg.cols, (unsigned)cfg.rows,
+               (unsigned long)cfg.cell_mm,
+               (unsigned long)cfg.goal.col, (unsigned long)cfg.goal.row);
+    return;
+  }
+
+  dbg_printf("[maze] run %ux%u cell %lu mm: start %lu,%lu heading %u -> goal %lu,%lu\r\n",
+             (unsigned)cfg.cols, (unsigned)cfg.rows,
+             (unsigned long)cfg.cell_mm,
+             (unsigned long)cfg.start.col, (unsigned long)cfg.start.row,
+             (unsigned)cfg.initial_heading,
+             (unsigned long)cfg.goal.col, (unsigned long)cfg.goal.row);
+
+  (void)osEventFlagsClear(evt_nav, APP_NAV_EVT_BLOCKED | APP_NAV_EVT_LEG_DONE);
+  guard_block_reported = 0U;
+  maze_guard_arm(1U);
+
+  /* ---- wait for the guard's first fresh verdict --------------------------
+   * Without this the very first 10 ms cycle after the leg is pushed would find
+   * "no verdict" (the guard has not evaluated since it was armed) and veto the
+   * run before the LiDAR had any chance to speak.  A full revolution at 10 Hz
+   * is 100 ms, so one second is a generous ceiling for "the sensor is alive".
+   * If it expires, the first motion is refused for the right reason: no data. */
+  {
+    uint32_t warm_start = osKernelGetTickCount();
+    uint32_t verdict_age = 0xFFFFFFFFU;
+
+    while (verdict_age > MAZE_GUARD_MAX_AGE_MS)
+    {
+      if ((uint32_t)(osKernelGetTickCount() - warm_start) > MAZE_GUARD_WARMUP_MS)
+      {
+        dbg_printf("[maze] no LiDAR verdict after %lu ms: the first leg will be refused\r\n",
+                   (unsigned long)MAZE_GUARD_WARMUP_MS);
+        break;
+      }
+      osDelay(APP_PERIOD_SLOW_MS);
+      (void)maze_guard_last(HAL_GetTick(), &verdict_age);
+    }
+    guard_block_reported = 0U;
+  }
+
+  for (;;)
+  {
+    pose_t            pose;
+    maze_leg_result_t kind = MAZE_LEG_ERROR;
+    uint32_t          flags;
+    int               n;
+
+    /* 1. Any command ends the run; path_task re-executes it from pending_cmd. */
+    if (maze_take_command() != 0U)
+    {
+      dbg_printf("[maze] interrupted by a new command, run ends\r\n");
+      maze_stop(MAZE_STATE_IDLE);
+      break;
+    }
+
+    /* 2. Fresh evidence, then plan.  The snapshot is copied under a critical
+     *    section because this task can be preempted by the LiDAR task that owns
+     *    the map (the same rule as the telemetry snapshot in bt_tx_task). */
+    pose_get(&pose);
+    taskENTER_CRITICAL();
+    lidar_get_scan_aged(obs_dist, obs_age, obs_ret);
+    taskEXIT_CRITICAL();
+    (void)maze_observe_scan(&pose, obs_dist, obs_age, obs_ret);
+
+    n = maze_plan_leg(&pose, maze_pts, Q_PATH_CAPACITY, &kind);
+
+    if (n < 0)
+    {
+      dbg_printf("[maze] planning failed: no map cell for this pose\r\n");
+      maze_stop(MAZE_STATE_ERROR);
+      break;
+    }
+
+    if (kind == MAZE_LEG_FINISHED)
+    {
+      maze_stop(MAZE_STATE_DONE);
+      dbg_printf("[maze] goal %lu,%lu reached and stopped\r\n",
+                 (unsigned long)cfg.goal.col, (unsigned long)cfg.goal.row);
+      break;
+    }
+    if (kind == MAZE_LEG_NO_PATH)
+    {
+      maze_stop(MAZE_STATE_NO_PATH);
+      dbg_printf("[maze] no route to %lu,%lu in the map as it stands\r\n",
+                 (unsigned long)cfg.goal.col, (unsigned long)cfg.goal.row);
+      break;
+    }
+    if (kind == MAZE_LEG_NEED_LOCATION)
+    {
+      maze_stop(MAZE_STATE_ERROR);
+      dbg_printf("[maze] planner has no valid location\r\n");
+      break;
+    }
+    if (kind == MAZE_LEG_WAIT)
+    {
+      /* At the goal centre but still rolling: let it settle, bounded. */
+      waited_ms += APP_PERIOD_SLOW_MS;
+      if (waited_ms > MAZE_LEG_TIMEOUT_MS)
+      {
+        maze_stop(MAZE_STATE_TIMEOUT);
+        dbg_printf("[maze] never settled at the goal centre\r\n");
+        break;
+      }
+      osDelay(APP_PERIOD_SLOW_MS);
+      continue;
+    }
+
+    /* 3. Hand the leg to the controller. */
+    if (maze_emit_leg(maze_pts, n) != 0U)
+    {
+      maze_stop(MAZE_STATE_ERROR);
+      break;
+    }
+    dbg_printf("[maze] leg -> %d,%d (%d waypoints)\r\n",
+               (int)maze_pts[n - 1].x_mm, (int)maze_pts[n - 1].y_mm, n);
+
+    /* 4. Wait for this leg.  The timeout covers "stuck against something the
+     *    guard does not see", which the guard cannot report because it only
+     *    vetoes motion, it does not judge progress. */
+    flags = osEventFlagsWait(evt_nav,
+                             (uint32_t)APP_NAV_EVT_STOP |
+                             (uint32_t)APP_NAV_EVT_LEG_DONE |
+                             (uint32_t)APP_NAV_EVT_BLOCKED,
+                             osFlagsWaitAny, MAZE_LEG_TIMEOUT_MS);
+
+    if ((flags & 0x80000000U) != 0U)
+    {
+      maze_stop(MAZE_STATE_TIMEOUT);
+      dbg_printf("[maze] leg timeout after %lu ms\r\n",
+                 (unsigned long)MAZE_LEG_TIMEOUT_MS);
+      break;
+    }
+    if ((flags & (uint32_t)APP_NAV_EVT_BLOCKED) != 0U)
+    {
+      maze_stop(MAZE_STATE_BLOCKED);
+      dbg_printf("[maze] run stopped by the LiDAR guard\r\n");
+      break;
+    }
+    if ((flags & (uint32_t)APP_NAV_EVT_STOP) != 0U)
+    {
+      maze_stop(MAZE_STATE_IDLE);
+      dbg_printf("[maze] run stopped on request\r\n");
+      break;
+    }
+
+    waited_ms = 0U;   /* LEG_DONE: plan the next one */
+  }
+
+  /* Disarm before returning: from here on the 'G' path must be untouched by
+   * the guard again. */
+  maze_guard_arm(0U);
+  guard_req_v_mm_s = 0.0f;
+  guard_req_w_dps = 0.0f;
+
+  {
+    maze_stats_t ms;
+    maze_get_stats(&ms);
+    dbg_printf("[maze] summary: legs %lu | obs %lu (%lu wall) | guard %lu veto / %lu checks, wc %lu us | blocked %lu\r\n",
+               (unsigned long)ms.legs,
+               (unsigned long)ms.observations, (unsigned long)ms.walls_seen,
+               (unsigned long)ms.guard_stops, (unsigned long)ms.guard_checks,
+               (unsigned long)ms.guard_us_max, (unsigned long)ms.blocked);
+  }
+}
+
 static void path_task(void *argument)
 {
   static path_point_t pts[Q_PATH_CAPACITY];
@@ -609,7 +1020,12 @@ static void path_task(void *argument)
 
   for (;;)
   {
-    if (osMessageQueueGet(q_cmd, &cmd, NULL, osWaitForever) != osOK)
+    if (has_pending_cmd != 0U)
+    {
+      has_pending_cmd = 0U;
+      cmd = pending_cmd;
+    }
+    else if (osMessageQueueGet(q_cmd, &cmd, NULL, osWaitForever) != osOK)
     {
       continue;
     }
@@ -679,6 +1095,14 @@ static void path_task(void *argument)
         dbg_printf("[nav] G %d %d accepted, %d waypoints\r\n",
                    (int)cmd.x_mm, (int)cmd.y_mm, n);
       }
+    }
+    else if (cmd.type == (uint8_t)CMD_TYPE_MAZE)
+    {
+      /* 'M' / 'M <col> <row>': let flood_nav plan the route and the LiDAR guard
+       * gate it.  maze_run() returns when the goal is reached, a command
+       * arrives, the guard vetoes or the leg times out - all of which leave the
+       * car stopped and the reason printed. */
+      maze_run(&cmd);
     }
     else if (cmd.type == (uint8_t)CMD_TYPE_STOP)
     {
@@ -821,7 +1245,27 @@ static void console_poll(void)
   else if ((ch == (uint8_t)'h') || (ch == (uint8_t)'H') || (ch == (uint8_t)'?'))
   {
     dbg_printf("[cmd] s=stop lidar g=restart lidar f/b=both fwd/rev "
-               "l/r=left/right only x=stop c=zero enc e=read enc i=prio demo d=i2c scan h=help\r\n");
+               "l/r=left/right only x=stop c=zero enc e=read enc i=prio demo d=i2c scan "
+               "m=maze run h=help\r\n");
+  }
+  else if ((ch == (uint8_t)'m') || (ch == (uint8_t)'M'))
+  {
+    /* Bench shortcut for the Bluetooth 'M' command: same message, same path
+     * through Q_Cmd, so what is exercised here is what the radio exercises -
+     * minus the radio.  Goal = the compiled default (the north arm). */
+    cmd_msg_t m;
+
+    memset(&m, 0, sizeof(m));
+    m.type = (uint8_t)CMD_TYPE_MAZE;
+
+    if (cmd_sink(&m) == BT_OK)
+    {
+      dbg_printf("[maze] M queued from the console (default goal)\r\n");
+    }
+    else
+    {
+      dbg_printf("[maze] M refused: Q_Cmd full\r\n");
+    }
   }
   else if ((ch == (uint8_t)'i') || (ch == (uint8_t)'I'))
   {
@@ -955,6 +1399,22 @@ static void fmt_timing(char *dst, uint32_t dst_len, uint32_t slot)
                  (unsigned long)timing_pub[slot].wcet_us_max);
 }
 
+/* One letter for the 1 Hz line and the panel: a maze run has six outcomes and
+ * printing the enum would cost more than the information is worth. */
+static char maze_state_letter(uint8_t state)
+{
+  switch (state)
+  {
+    case (uint8_t)MAZE_STATE_RUNNING: return 'R';
+    case (uint8_t)MAZE_STATE_DONE:    return 'D';
+    case (uint8_t)MAZE_STATE_BLOCKED: return 'B';
+    case (uint8_t)MAZE_STATE_NO_PATH: return 'N';
+    case (uint8_t)MAZE_STATE_TIMEOUT: return 'T';
+    case (uint8_t)MAZE_STATE_ERROR:   return 'E';
+    default:                          return '-';
+  }
+}
+
 static void status_line_1hz(void)
 {
   static lidar_stats_t   ls;
@@ -964,6 +1424,7 @@ static void status_line_1hz(void)
   static path_stats_t    ps;
   static log_stats_t     lg;
   static app_rtos_stats_t rs;
+  static maze_stats_t    mz;
   pose_t p;
 
   uint32_t now_ms = HAL_GetTick();
@@ -987,6 +1448,7 @@ static void status_line_1hz(void)
   log_get_stats(&lg);
   app_rtos_get_stats(&rs);
   pose_get(&p);
+  maze_get_stats(&mz);
 
   blk = (uint32_t)(((uint64_t)(ls.blocks - status_prev_blocks) * 1000U) / span_ms);
   status_prev_blocks = ls.blocks;
@@ -998,9 +1460,9 @@ static void status_line_1hz(void)
 
   status_prev_ms = now_ms;
 
-  /* ---- line 1: LiDAR, motor task, Q_Cmd -------------------------------- */
+  /* ---- line 1: LiDAR, motor task, Q_Cmd, guard ------------------------- */
   per_us = rs.timing[APP_TIMING_PID_MOTOR].period_us_max;
-  dbg_printf("[1s] L: blk%lu q%lu/%u p%lu | M: per%lu.%02lu jit%lu wc%lu | C: q%lu/%u\r\n",
+  dbg_printf("[1s] L: blk%lu q%lu/%u p%lu | M: per%lu.%02lu jit%lu wc%lu | C: q%lu/%u | G: %lu/%d\r\n",
              (unsigned long)blk,
              (unsigned long)rs.q_lidar_peak,
              (unsigned)APP_Q_LIDAR_LEN,
@@ -1010,18 +1472,24 @@ static void status_line_1hz(void)
              (unsigned long)rs.timing[APP_TIMING_PID_MOTOR].jitter_us_max,
              (unsigned long)rs.timing[APP_TIMING_PID_MOTOR].wcet_us_max,
              (unsigned long)osMessageQueueGetCount(q_cmd),
-             (unsigned)APP_Q_CMD_LEN);
+             (unsigned)APP_Q_CMD_LEN,
+             (unsigned long)mz.guard_us_max,
+             (int)mz.guard_result);
 
-  /* ---- line 2: pose, Q_Path, path progress ----------------------------- */
+  /* ---- line 2: pose, Q_Path, path progress, maze ----------------------- */
   h10 = (int32_t)lroundf(p.heading_deg * 10.0f);
-  dbg_printf("[1s] P: eh%ld.%ld ex%ld ey%ld | QP: %lu | PATH: g%lu r%lu\r\n",
+  dbg_printf("[1s] P: eh%ld.%ld ex%ld ey%ld | QP: %lu | PATH: g%lu r%lu | MZ: %c %lu,%lu l%lu\r\n",
              (long)(h10 / 10),
              (long)((h10 % 10 < 0) ? -(h10 % 10) : (h10 % 10)),
              (long)lroundf(p.x_mm),
              (long)lroundf(p.y_mm),
              (unsigned long)osMessageQueueGetCount(q_path),
              (unsigned long)ps.generated,
-             (unsigned long)ps.reached);
+             (unsigned long)ps.reached,
+             maze_state_letter(mz.state),
+             (unsigned long)mz.goal_col,
+             (unsigned long)mz.goal_row,
+             (unsigned long)mz.legs);
 
   /* ---- line 3: I2C, heap, watchdog, IMU rate --------------------------- */
   hold_us = bs.hold_us_max;
@@ -1073,7 +1541,7 @@ static void status_line_1hz(void)
   /* ---- line 7: the failure counters CODING_STANDARDS 5.5 requires ------ */
   /* Label note: the old label "imu2" printed as "imu20" when the value was 0,
    * which reads like the number 20.  Renamed to iw (IMU wait timeouts). */
-  dbg_printf("[1s] CNT: ql%lu qc%lu qpt%lu imu%lu bt(s%lu r%lu o%lu u%lu) log%lu iw%lu\r\n",
+  dbg_printf("[1s] CNT: ql%lu qc%lu qpt%lu imu%lu bt(s%lu r%lu o%lu u%lu) log%lu iw%lu mz(b%lu s%lu o%lu nr%lu)\r\n",
              (unsigned long)rs.blocks_dropped,
              (unsigned long)rs.q_cmd_overwrite,
              (unsigned long)rs.q_path_timeout,
@@ -1083,7 +1551,11 @@ static void status_line_1hz(void)
              (unsigned long)br.overlong,
              (unsigned long)br.uart_errors,
              (unsigned long)lg.drops,
-             (unsigned long)rs.imu_wait_timeouts);
+             (unsigned long)rs.imu_wait_timeouts,
+             (unsigned long)mz.blocked,
+             (unsigned long)mz.guard_stops,
+             (unsigned long)mz.observations,
+             (unsigned long)mz.no_return_bins);
 }
 
 static void oled_task(void *argument)
@@ -1099,21 +1571,23 @@ static void oled_task(void *argument)
     uint8_t page = 0U;
     pose_t p;
     i2c_bus_stats_t bs;
+    maze_stats_t mz;
 
     tick += APP_PERIOD_SLOW_MS;
     timing_begin(APP_TIMING_OLED, APP_PERIOD_SLOW_MS * 1000U);
 
     pose_get(&p);
     i2c_bus_get_stats(&bs);
+    maze_get_stats(&mz);
 
     /* One page per slot: 8 slots = 400 ms for a full frame, which is why the
      * content must be a status screen and not a live trace. */
-    oled_row(0U, "PART2 NAV v0.3");
+    oled_row(0U, "NAV v0.4 MZ%c", maze_state_letter(mz.state));
     oled_row(1U, "X%6ld Y%6ld", (long)lroundf(p.x_mm), (long)lroundf(p.y_mm));
     oled_row(2U, "H%6ld QP%3lu", (long)lroundf(p.heading_deg),
              (unsigned long)osMessageQueueGetCount(q_path));
-    oled_row(3U, "CQ%2lu LQ%2lu", (unsigned long)osMessageQueueGetCount(q_cmd),
-             (unsigned long)osMessageQueueGetCount(q_lidar));
+    oled_row(3U, "G%u,%u L%lu", (unsigned)mz.goal_col, (unsigned)mz.goal_row,
+             (unsigned long)mz.legs);
     oled_row(4U, "I2C ok%lu e%lu", (unsigned long)bs.ok, (unsigned long)bs.err);
     oled_row(5U, "OLED %s", (oled_is_present() != 0U) ? "ok" : "absent");
     oled_row(6U, "H src %s", (p.heading_src == 0U) ? "gyro" : "wheel");
@@ -1386,6 +1860,11 @@ void app_rtos_init(void)
   memset(&rtos_stats, 0, sizeof(rtos_stats));
   memset(timing_int, 0, sizeof(timing_int));
   memset(timing_pub, 0, sizeof(timing_pub));
+
+  /* The maze adapter holds no RTOS object and touches no hardware: initialising
+   * it here only clears its own state, so the 1 Hz line has something sane to
+   * print before the first run. */
+  maze_init();
 
   /* Which drive frame is compiled in.  After a chassis rework (caster moved to
    * the rear, body turned 180 degrees) LEFT and RIGHT are swapped, and a wrong

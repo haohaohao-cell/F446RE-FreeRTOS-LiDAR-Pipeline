@@ -123,4 +123,22 @@ void lidar_request_resume(void);
 void lidar_get_scan(uint16_t *dist_mm, uint8_t *quality);
 void lidar_get_stats(lidar_stats_t *out);
 
+/* --- aged snapshot for the collision guard (maze.c) ---------------------- */
+/* The rolling 360-bin map keeps its last distance forever, so a bin can be
+ * arbitrarily old and the map alone cannot tell "empty" from "left over from
+ * two turns ago".  These two arrays carry the missing evidence:
+ *
+ *   have_return[b] 1 = the last packet on bearing b carried a real distance
+ *                  0 = the last packet on bearing b reported NO echo (0 mm)
+ *   age_ms[b]      milliseconds since that packet was parsed, 0xFFFFFFFF when
+ *                  the bearing has never produced a packet since lidar_init()
+ *
+ * NO ECHO IS NOT EMPTY SPACE - that decision belongs to the caller (maze.c
+ * documents the assumption it makes).  Keep the arrays `static`: 360 entries
+ * are 1440 + 360 bytes and must not sit on a task stack.
+ *
+ * Copies only; the caller wraps the call in taskENTER_CRITICAL() when it is
+ * not the LiDAR task itself (same rule as lidar_get_scan). */
+void lidar_get_scan_aged(uint16_t *dist_mm, uint32_t *age_ms, uint8_t *have_return);
+
 #endif /* LIDAR_H */

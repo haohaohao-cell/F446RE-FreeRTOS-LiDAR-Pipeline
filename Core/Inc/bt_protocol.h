@@ -22,6 +22,8 @@
  * GRAMMAR (case-insensitive command letter, spaces may repeat)
  * -----------------------------------------------------------
  *   G <x_mm> <y_mm>\n   absolute target;  e.g. "G 700 -700\n"
+ *   M [<col> <row>]\n   maze run: let flood_nav plan to a CELL (maze.h);
+ *                       bare "M" uses the compiled default goal
  *   S\n                 stop: clear Q_Path, PWM -> 0, keep the current pose
  *   P\n                 query pose (debug)
  *   ?\n                 help
@@ -51,7 +53,8 @@ typedef enum
   CMD_TYPE_GO    = 0,   /* move to (x_mm, y_mm)                       */
   CMD_TYPE_STOP  = 1,   /* stop and clear the remaining path          */
   CMD_TYPE_QUERY = 2,   /* report pose; carries no target             */
-  CMD_TYPE_ZERO  = 3    /* clear path AND zero the pose ("Z")         */
+  CMD_TYPE_ZERO  = 3,   /* clear path AND zero the pose ("Z")         */
+  CMD_TYPE_MAZE  = 4    /* maze run to cell (x_mm, y_mm) = (col, row) */
 } cmd_type_t;
 
 /* Why CMD_TYPE_ZERO exists: the pose is relative to boot and the console key
@@ -92,6 +95,14 @@ _Static_assert(offsetof(cmd_msg_t, x_mm) == 2, "x_mm must be 2-byte aligned");
  * typo such as "G 700000 0" is rejected instead of wrapping a int16.  The
  * 4 x 4 m field discussed for the final product fits comfortably. */
 #define NAV_MAX_MM            5000
+
+/* Largest cell index 'M' accepts.  It is flood_nav's static capacity
+ * (FLOOD_NAV_MAX_COLS/ROWS = 32) restated as a protocol bound, so a bad digit
+ * is rejected at the parser instead of inside the planner.  Keeping the literal
+ * here (instead of including flood_nav.h) keeps the protocol independent of any
+ * navigation implementation - the two numbers are tied together by
+ * test_bt_protocol, which rejects 33. */
+#define BT_MAZE_MAX_CELL       32
 
 /* Longest line the parser will look at, including the terminator.  Longer
  * lines are rejected with BT_ERR_SYNTAX rather than truncated. */

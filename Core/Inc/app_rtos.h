@@ -90,8 +90,16 @@ _Static_assert(APP_PRIO_OLED      > 0U,             "must be above idle");
  * number drops below 30 % of 1024.  (CODING_STANDARDS 1.4: grow, never shave.) */
 #define APP_STK_IMU           1024U
 #define APP_STK_POSE           768U
-#define APP_STK_LIDAR         1536U
-#define APP_STK_PATH          1024U
+/* 2048 since the maze/guard integration: the LiDAR task now also runs
+ * lidar_guard_evaluate(), whose envelope maths is double precision (soft float
+ * on this FPU) and therefore keeps 8-byte temporaries on the stack.  The
+ * evaluation itself is measured and printed ('G:' field); the stack change is
+ * the CODING_STANDARDS 1.4 "grow, never shave" rule, not a tuning result. */
+#define APP_STK_LIDAR         2048U
+/* 1536 since the same integration: PathGen now runs flood_nav_next() (float
+ * geometry, sqrtf) plus the LiDAR observation maths.  Still well inside the
+ * 16 KB of RAM the extra 1 KB costs. */
+#define APP_STK_PATH          1536U
 #define APP_STK_BT_RX          768U
 #define APP_STK_BT_TX         1024U
 /* MEASURED ON HARDWARE 2026-11-17: with 1024 the OLED task had only 40 bytes of
@@ -122,6 +130,12 @@ enum
  * and Q_Path may legitimately contain waypoints that must all be discarded. */
 #define APP_NAV_EVT_STOP      0x0001U
 #define APP_NAV_EVT_NEW_PATH  0x0002U
+/* The final waypoint of the current leg has been reached: PathGen may plan the
+ * next one (maze runs are planned one leg at a time, see maze.h). */
+#define APP_NAV_EVT_LEG_DONE  0x0004U
+/* The LiDAR guard refused the commanded motion and the car is stopped.  The
+ * planner must not keep pushing the same leg: it ends the run. */
+#define APP_NAV_EVT_BLOCKED   0x0008U
 
 /* ---- per-task timing (measured with DWT, never estimated) ---------------- */
 typedef struct

@@ -82,14 +82,18 @@ for (;;) {
 | # | 线程 | 调度 | 周期/触发 | 优先级 | 栈 (B) | WCET 预算 |
 |---|---|---|---|---|---|---|
 | 1 | PID + Motor（合并） | 固定 | 10 ms | `osPriorityHigh`(40) | 1024 | < 700 µs |
-| 2 | IMU Acquisition | 事件（TIM6 信号量） | 10 ms | `osPriorityAboveNormal`(37) | 512 | < 300 µs |
+| 2 | IMU Acquisition | 事件（TIM6 信号量） | 10 ms | `osPriorityAboveNormal`(37) | 1024 | < 300 µs |
 | 3 | Pose Estimation | 固定 | 10 ms | `osPriorityAboveNormal2`(36) | 768 | < 400 µs |
-| 4 | LiDAR Processing | 事件（`Q_Lidar`，100 ms 守卫） | ~22 ms/块 | `osPriorityAboveNormal1`(34) | 1536 | < 900 µs |
-| 5 | Path Generation | 事件（`Q_Cmd`） | 命令到达 | `osPriorityNormal7`(30) | 1024 | < 500 µs |
+| 4 | LiDAR Processing（+ 防撞判定） | 事件（`Q_Lidar`，100 ms 守卫） | ~22 ms/块 | `osPriorityAboveNormal1`(34) | **2048** | < 900 µs + 防撞 |
+| 5 | Path Generation（+ 迷宫规划） | 事件（`Q_Cmd` / `LEG_DONE`） | 命令到达、每条腿 | `osPriorityNormal7`(30) | **1536** | < 500 µs |
 | 6 | BT RX | 事件（UART5 RX 信号量） | 字节到达 | `osPriorityNormal6`(28) | 768 | < 200 µs |
 | 7 | BT TX | 固定 | 50 ms | `osPriorityNormal4`(22) | 1024 | < 2 ms |
-| 8 | OLED Display | 固定（分页） | 50 ms | `osPriorityNormal3`(20) | 1024 | < 3 ms |
+| 8 | OLED Display | 固定（分页） | 50 ms | `osPriorityNormal3`(20) | 2048 | < 3 ms |
 | — | 空闲 / 定时器守护 | 内核 | — | 0 / 55 | 512 / 1024 | — |
+
+> 线程 4/5 的栈在接入 `navigation/` 时从 1536/1024 加到 2048/1536（§1.4 只加不减）：
+> 线程 4 多跑了 `lidar_guard_evaluate()` 的双精度包络，线程 5 多跑了 `flood_nav_next()`
+> 的几何。**没有**新增线程——规划器就是线程 5，防撞判定挂在拥有雷达图的线程 4 上。
 
 **10 ms 任务的 WCET 之和 = 700 + 300 + 400 = 1.4 ms**，低于 §1.3 的 2 ms 上限。
 
@@ -379,13 +383,13 @@ PPT 明确要求"通过实测运行时行为证明"，所以必须有稳定的�
 每秒输出 **7 行**，前缀固定为 `[1s]`，便于脚本/报告直接引用。
 
 ```
-[1s] L: blk25 q0/8 p800 | M: per10.02 jit180 wc240 | C: q1/4
-[1s] P: eh90.0 ex0 ey15470 | QP: 6 | PATH: g10 r4
+[1s] L: blk25 q0/8 p800 | M: per10.02 jit180 wc240 | C: q1/4 | G: 0/0
+[1s] P: eh90.0 ex0 ey15470 | QP: 6 | PATH: g10 r4 | MZ: - 2,1 l0
 [1s] I2C: ok950 err2 hold2.9ms | H: 24680/32768 | WD: 0 | IMU: 100/s
 [1s] STK: 1180 236 312 1296 700 480 760 820
 [1s] T10: m10.02/180/240 p10.01/95/130 | ov m0 p0
 [1s] T50: b50.03/120/900 o50.08/2100/11800 | ov b0 o0
-[1s] CNT: ql0 qc0 qpt0 imu0 bt(s12 r9 o0 u0) log0 imu2 0
+[1s] CNT: ql0 qc0 qpt0 imu0 bt(s12 r9 o0 u0) log0 iw0 mz(b0 s0 o0 nr0)
 ```
 
 | 行 | 字段 | 含义 | 谁用它 |
@@ -395,9 +399,11 @@ PPT 明确要求"通过实测运行时行为证明"，所以必须有稳定的�
 | 1 | `p<us>` | 最坏解析耗时 | 角色 1 / 2 |
 | 1 | `M: per/jit/wc` | PID+Motor 任务：实测周期 ms / 抖动 µs / WCET µs | **角色 2** |
 | 1 | `C: q<n>/<cap>` | Q_Cmd 当前深度 / 容量 | 角色 3 |
+| 1 | `G: <us>/<r>` | 防撞判定最坏耗时 / 最近一次结论（0 = ALLOW，1 障碍，2 覆盖不足，3 过期，-1 参数） | 角色 1 / 2 |
 | 2 | `P: eh/ex/ey` | 位姿：航向 `eh` = 角度×10（`eh90.0` 即 90.0°）/ x mm / y mm | 角色 6 |
 | 2 | `QP` | Q_Path 当前深度 | 角色 3 / 6 |
 | 2 | `PATH: g/r` | 已生成路径点数 / 已到达点数 | 角色 6 |
+| 2 | `MZ: <c> <col>,<row> l<n>` | 迷宫：状态字母（`-` 待机 / `R` 运行 / `D` 到达 / `B` 被防撞拦 / `N` 无路 / `T` 超时 / `E` 错误）、目标格、已规划腿数 | 角色 6 |
 | 3 | `I2C: ok/err` | 事务成功 / 失败次数 | **角色 5** |
 | 3 | `hold<ms>` | **最长持锁时间**，`i2c_bus` 用 DWT 实测 | 角色 5（时序影响） |
 | 3 | `H: <free>/<total>` | FreeRTOS 堆剩余 / 总量 | 角色 2 |
@@ -408,7 +414,8 @@ PPT 明确要求"通过实测运行时行为证明"，所以必须有稳定的�
 | 5 | `ov m/p` | 10 ms 任务的周期超时次数 | 角色 2 |
 | 6 | `T50: b… o…` | 两个 50 ms 任务的同上（b = BT TX，o = OLED） | 角色 2 |
 | 6 | `ov b/o` | 50 ms 任务的超时次数 | 角色 2 |
-| 7 | `CNT:` | 失败计数器：`ql`=Q_Lidar 丢弃、`qc`=Q_Cmd 覆盖、`qpt`=Q_Path 超时、`imu`=信号量满丢拍、`bt(s/r/o/u)`=语法/越界/环满/串口错、`log`=日志丢弃、`imu2`=等不到节拍 | 角色 3 / 4 |
+| 7 | `CNT:` | 失败计数器：`ql`=Q_Lidar 丢弃、`qc`=Q_Cmd 覆盖、`qpt`=Q_Path 超时、`imu`=信号量满丢拍、`bt(s/r/o/u)`=语法/越界/环满/串口错、`log`=日志丢弃、`iw`=等不到节拍 | 角色 3 / 4 |
+| 7 | `mz(b/s/o/nr)` | 迷宫：`b` 被防撞拦下的次数、`s` 防撞否决总数、`o` 格边观测数、`nr` 最近一次判定里的无回波束数 | 角色 3 / 4 |
 
 **演示时的读法**：先看 `q`（解析跟上了吗）→ 看 `M: wc`（周期预算）→ 看 `I2C: hold`（是否超 3 ms）
 → 看 `STK`（栈够不够）→ 最后看 `CNT`（有没有静默失败）。

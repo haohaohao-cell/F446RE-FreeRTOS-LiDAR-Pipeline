@@ -10,15 +10,25 @@ heading, and stops on its own at the destination. The LiDAR pipeline, the OLED
 panel and the binary telemetry keep running throughout — nothing is paused for
 the demo.
 
+There is now a second command: **`M` hands the goal to flood_nav**, which plans
+its own route on the grid instead of driving two hard-coded legs, and every
+motion is gated by **`lidar_guard`** before it is allowed. Both components were
+pushed by a collaborator as pure, dependency-free C11; this change **wires them
+into the firmware**: the new adapter `Core/Src/maze.c` does the coordinate
+transform, the cell-edge observations and the guard's input, and `M` travels the
+same `Q_Cmd` → PathGen → `Q_Path` pipeline — the controller was not touched.
+
 > **Headline numbers** — 10.00 ms control period, **42 µs jitter**, **11 µs**
 > worst-case execution time, **zero** overruns; IMU sampling **100 /s** driven by
 > a timer-interrupt semaphore; longest I2C critical section **2.4 ms** on a bus
 > shared by the IMU and the display; Bluetooth link at **7.5 kB/s** with a 0.5 %
 > spread over 60 s; heading error on all three acceptance trials **≤ 1°**.
 >
-> **Honest gap**: the *physical* endpoint error of the axis-aligned path has not
-> been tape-measured yet (see [Known limitations](#known-limitations)). The
-> numbers that do exist are labelled with their measurement date.
+> **Honest gaps**: the *physical* endpoint error of the axis-aligned path has not
+> been tape-measured, and **maze mode has never driven the car** (the algorithm
+> and the adapter are host-tested only). The guard runs on an **assumed** free
+> range and an uncalibrated LiDAR zero angle — see
+> [Known limitations](#known-limitations).
 
 *中文版：[README.md](README.md)*
 
@@ -47,6 +57,57 @@ the whole session, sends targets, and shows the live link byte rate, frame rate,
 heading and nearest LiDAR return. Bytes-per-second is the objective link test —
 the module LED and the Windows "connected" tile are not.*
 
+### The second command: `M`, where the route comes from a planner
+
+`G` drives two hard-coded legs (y first, then x). `M` hands the goal to
+`flood_nav`: the cross is discretised into a **3×3 grid of 700 mm cells**, the
+start is `(2,3)` (the crossing centre, i.e. the pose origin at power-up), the
+four corridor edges start as **UNKNOWN** and the four corner cells — off the
+tape — are walled off.
+
+```
+                north arm (2,1) = (0, +1400)
+                        |
+      west (1,2) -- crossing (2,2) -- east (3,2)    700 mm cells
+                        |
+                  start (2,3) = pose origin, nose north
+```
+
+| Command | Planned goal | Equivalent old command |
+|---|---|---|
+| `M` | north arm `(2,1)` | `G 0 1400` |
+| `M 2 1` | north arm `(2,1)` | `G 0 1400` |
+| `M 1 2` | west arm `(1,2)` | `G -700 700` |
+| `M 3 2` | east arm `(3,2)` | `G 700 700` |
+
+Same field, same goal, one route hard-coded and one planned — that comparison is
+the point of wiring the components in, and it is the easiest thing to explain on
+stage.
+
+The planner hands over **one cell centre at a time** (`lookahead_mm = 700`); the
+car drives the corridor, asks for the next centre when it arrives, and every leg
+waits for the guard's first **fresh** verdict before it moves. Any verdict other
+than `ALLOW` — obstacle, stale data, LiDAR not spinning — stops the car, drops
+the rest of the leg and ends the run with the reason printed on COM8. `S` always
+stops immediately (`S`/`Z` clear the path and raise STOP straight from the BT RX
+task, without waiting for the planner).
+
+### What the integration actually touched
+
+The two components are **byte-for-byte unchanged** — they are standalone C11
+modules whose 59 577 own checks must stay reproducible with one command. All the
+work is on the seam:
+
+| File | Role |
+|---|---|
+| `navigation/flood_nav/**`, `navigation/lidar_guard/**` | the pushed components + their tests, **unchanged** |
+| `Core/Inc/maze.h`, `Core/Src/maze.c` | **new adapter**: pose↔grid, the 45 mm body/axle shift, edge-observation voting, guard input. No HAL, no RTOS, so it is host-testable |
+| `Core/Src/lidar.c`, `Core/Inc/lidar.h` | **added** per-beam timestamps + `lidar_get_scan_aged()`: a rolling map cannot tell "empty" from "two revolutions old", and that distinction is the guard's whole input |
+| `Core/Src/bt_protocol.c`, `Core/Inc/bt_protocol.h` | **added** `CMD_TYPE_MAZE` and `M [col row]` (the message stays 8 bytes; the cell numbers reuse the x/y fields) |
+| `Core/Src/app_rtos.c`, `Core/Inc/app_rtos.h` | two event bits, the guard gate in the controller, `maze_run()` in PathGen, the new 1 Hz/OLED fields, two bigger stacks |
+| `.cproject` | `navigation` added to the Debug/Release source entries and include paths |
+| `tools/bt_run.ps1`, `demo/demo_4..5`, `tools/host_tests/` | `-Maze` switch, two double-click scripts, the adapter test and both component suites in the one runner |
+
 ---
 
 ## System architecture
@@ -55,17 +116,32 @@ the module LED and the Windows "connected" tile are not.*
    BT COM10 --"G 0 1400\n"--> UART5 --DMA1_S0--> bt_rx.c --semaphore--> BT RX task
                                                                           | Q_Cmd (4x8B, overwrite oldest)
                                                                           v
-                                                                   PathGen task (100 mm, axis-aligned L)
+                                                                    PathGen task
+                                                  G: hard-coded axis-aligned legs | M: flood_nav plans
                                                                           | Q_Path (16x8B, producer blocks)
                                                                           v
   TIM1/TIM8 hardware QEP --> Pose task -----------------------------> PID+Motor task (10 ms)
-  MPU-6500 --I2C1 (mutex)--> imu.c gyro --> pose.c                        | one compute, one CCR write
+  MPU-6500 --I2C1 (mutex)--> imu.c gyro --> pose.c                        | guard gate: no ALLOW, no motor write
                                                                           v
                                                               TIM4 / TIM2 H-bridges --> wheels
 
   RPLidar C1 --USART3 + DMA (circular 2x1024 B)--> lidar.c --> Q_Lidar (8x12B, drop) --> LiDAR task
+                                                  | 360-bin rolling map + per-beam timestamps
+                                                  v  once per block (~22 ms, maze mode only)
+                                            lidar_guard_evaluate -> verdict + timestamp
   Telemetry TX and OLED: 50 ms tasks; 1 Hz status block, binary frames, paged display
 ```
+
+**Why the guard runs in the LiDAR task and the control task only reads a verdict**:
+`lidar_guard_evaluate()` sweeps 360 bearings in double precision, and this FPU is
+single-precision only, so doubles are software. The control task is 11 µs inside
+a 10 ms period; putting that sweep in it would trade a **measured** margin for an
+**unmeasured** one. The LiDAR task already owns the 360-bin map (no critical
+section needed for the snapshot), runs every ~22 ms, and publishes one 32-bit
+verdict plus its timestamp; the 10 ms task reads it every cycle and treats **an
+old verdict exactly like a refusal: stop**. The price is up to ~22 ms of verdict
+latency, against the 200 ms reaction time the module's braking envelope already
+debits.
 
 **Eight threads** (a *larger* number is a *higher* priority on Cortex-M):
 
@@ -74,11 +150,16 @@ the module LED and the Windows "connected" tile are not.*
 | 1 | `pidMotor` | 40 | 1024 | 10 ms | `osDelayUntil` |
 | 2 | `imuAcq` | 37 | 1024 | 10 ms | counting semaphore (TIM6) |
 | 3 | `pose` | 36 | 768 | 10 ms | `osDelayUntil` |
-| 4 | `lidarProc` | 34 | 1536 | ~22 ms / block | `Q_Lidar` (100 ms guard) |
-| 5 | `pathGen` | 30 | 1024 | command arrival | `Q_Cmd` |
+| 4 | `lidarProc` | 34 | **2048** | ~22 ms / block | `Q_Lidar` (100 ms guard) + guard verdict |
+| 5 | `pathGen` | 30 | **1536** | command / end of leg | `Q_Cmd`, event flags |
 | 6 | `btRx` | 28 | 768 | byte arrival | counting semaphore |
 | 7 | `btTx` | 22 | 1024 | 50 ms | `osDelayUntil` |
 | 8 | `oled` | 20 | 2048 | 50 ms | `osDelayUntil` |
+
+The stacks went 1536/1024 → 2048/1536 because of the floating-point work the
+integration added (the guard's envelope maths, `flood_nav_next()`'s geometry) —
+"grow, never shave". **No thread was added**: the planner *is* PathGen, the
+replaceable producer `path.h` already documents.
 
 **Why eight and not the ten in the course reference table** — the question the
 TA always asks:
@@ -98,6 +179,16 @@ TA always asks:
 | `Q_Lidar` | 8 | 12 B block descriptor | **drop**, count `ql` (DMA overwrites anyway) |
 | `Q_Cmd` | 4 | 8 B command | **overwrite oldest**, count `qc` (the newer command is the intent) |
 | `Q_Path` | 16 | 8 B waypoint | **producer blocks** 50 ms, count `qpt` (a lost waypoint is a car that stops in the wrong place) |
+
+Plus **four event bits** (not queues: one-shot notices with no payload, and an
+existing `Q_Path` has to be discardable as a whole):
+
+| Bit | Set by | Waited on by | Meaning |
+|---|---|---|---|
+| `STOP` | BT RX (`S`/`Z`/new target) or PathGen | controller + planner | stop now, drop the current route |
+| `NEW_PATH` | producer | controller | drop the held waypoint and take the new one at once (retargets do **not** brake) |
+| `LEG_DONE` | controller (final waypoint reached) | PathGen | this cell is reached, plan the next |
+| `BLOCKED` | controller (guard veto) | PathGen | end the run, do not push the same leg again |
 
 ---
 
@@ -119,6 +210,18 @@ is greppable there.
 | Bluetooth link | **7486–7527 B/s** over 60 s, six 10 s windows, no gaps | `bt_link_check -Loop` |
 | Left/right symmetry | R/L **1.03 / 1.14** (was 1.80 / 4.74 before the encoder-filter fix) | `bench_p0 -Test symmetry` |
 | Priority inheritance | holder priority **11 → 13** under mutex, **11** under a binary semaphore | `i` key |
+| Guard evaluation time | **not measured yet** (the `G:` field prints it on the first run) | `G: <us>/<result>` |
+
+**The two newly integrated components — host verification, not a car trial:**
+
+| Check | Result | How to reproduce |
+|---|---|---|
+| `flood_nav` own suite | **55 895 checks pass** (100 random maps against an independent BFS, 21 online wall-discovery runs, 32×32) | `run_tests.cmd` |
+| `lidar_guard` own suite | **3 682 checks pass** (offset body, turning sweep, per-beam missing/stale, 120 braking trajectories) | `run_tests.cmd` |
+| Adapter `maze.c` | **57 checks pass** (pose↔grid, the 45 mm body-centre shift, observation voting, guard mapping) | `run_tests.cmd` |
+| Pre-existing host tests | protocol **65** + path **196** + odometry **18**, all pass | `run_tests.cmd` |
+| Image change | `text 91080 → 115064`, `bss 47808 → 66480` (+18.7 KB of static tables, 8 KB of it flood_nav's map) | `arm-none-eabi-size` |
+| **Maze mode on the car** | **0 runs.** Route, observation and guard were verified on the PC only | — |
 
 **Navigation — two generations, deliberately kept apart:**
 
@@ -177,19 +280,33 @@ $env:PATH = "D:\CubeIDE\STM32CubeIDE_2.1.1\STM32CubeIDE\plugins\com.st.stm32cube
 make -C Debug -j8 all
 ```
 
-Must be **0 warnings / 0 errors**. Baseline image size:
+Must be **0 warnings / 0 errors**. Current image size (after the navigation
+integration, measured 2026-11-26):
 
 ```
 text    data     bss
-91080     96   47808
+115064    96   66480
 ```
+
+`navigation/` is now part of the firmware build (one source entry and two include
+paths added to both the Debug and Release configurations in `.cproject`). The
+extra RAM is flood_nav's 8 KB map workspace plus the guard's 360-beam snapshot;
+32 768 B of that 66 480 B `bss` is the FreeRTOS heap, so the static area is about
+33.7 KB of 128 KB.
 
 Host-side unit tests (no hardware needed — any host C compiler):
 
 ```cmd
 tools\host_tests\run_tests.cmd
-:: 50 protocol checks + 196 path/geometry checks + 18 odometry checks
+:: 65 protocol + 196 path + 18 odometry
+:: + 57 adapter + 55 895 flood_nav + 3 682 lidar_guard
 ```
+
+> Each component also ships its own `tests\run_tests.ps1` with stricter flags
+> (`-Wconversion -Werror`). This machine's MinGW gcc 8.1 emits one
+> `-Wfloat-conversion` inside `lidar_guard.c`'s `isfinite()` call — a compiler
+> version difference, not a code problem — so the single runner above uses the
+> repository's existing `-Wall -Wextra`; no component check is skipped.
 
 ---
 
@@ -221,17 +338,25 @@ demo\demo_ui.cmd
 demo\demo_1_straight.cmd      :: zero pose, then G 0 1400
 demo\demo_2_left.cmd          :: zero pose, then G -700 700
 demo\demo_3_right.cmd         :: zero pose, then G 700 700
-demo\demo_0_stop.cmd          :: S
+demo\demo_4_maze_north.cmd    :: zero pose, then M 2 1 (planner, north arm)
+demo\demo_5_maze_west.cmd     :: zero pose, then M 1 2 (planner, west arm - same goal as demo_2)
+demo\demo_0_stop.cmd          :: S (also aborts a maze run immediately)
 
 :: command line equivalents
 tools\bt_run.cmd "0 1400"     :: zero + drive, one call (negative targets: keep the quotes)
+tools\bt_run.cmd -Maze "2 1"  :: zero + maze mode to cell (2,1)
+tools\bt_send.cmd "M 3 2"     :: single command (no Z: continues from the current pose)
 tools\bt_send.cmd "S"         :: single command
 tools\bt_link_check.cmd       :: prove the link (prints bytes/s, 0 B/s = dead)
 ```
 
 Frame convention: **+y is forward, +x is the car's right**, millimetres, ±5000.
-Every `G` is preceded by `Z` (zero pose and path), so the car must be standing at
-the start point with its **driven-wheel end along the tape** before you send it.
+Every `G`/`M` is preceded by `Z` (zero pose and path), so the car must be standing
+at the start point with its **driven-wheel end along the tape** before you send it.
+
+`M`'s numbers are **cells**, not millimetres: `M <col> <row>`, 1-based, columns
+grow right and rows grow down, range 1–32 (the map is 3×3). A bare `M` uses the
+compiled default goal (the north arm).
 
 ### 3. Bench tools
 
@@ -266,22 +391,22 @@ to this car's port names and this machine's toolchain layout.
 Seven lines per second, everything prefixed `[1s]`:
 
 ```
-[1s] L: blk24 q0/8 p2435 | M: per10.00 jit42 wc11 | C: q0/4
-[1s] P: eh90.0 ex0 ey0 | QP: 0 | PATH: g0 r0
+[1s] L: blk24 q0/8 p2435 | M: per10.00 jit42 wc11 | C: q0/4 | G: 0/0
+[1s] P: eh90.0 ex0 ey0 | QP: 0 | PATH: g0 r0 | MZ: - 2,1 l0
 [1s] I2C: ok2516 err0 hold2.4ms | H: 17104/32768 | WD: 0 | IMU: 100/s
 [1s] STK: 680 504 464 1280 768 576 636 1096
 [1s] T10: m10.00/42/11 p11.38/1383/12 | ov m0 p0
 [1s] T50: b51.26/1266/1116 o51.11/1114/17374 | ov b0 o0
-[1s] CNT: ql0 qc0 qpt0 imu0 bt(s0 r0 o0 u0) log0 iw0
+[1s] CNT: ql0 qc0 qpt0 imu0 bt(s0 r0 o0 u0) log0 iw0 mz(b0 s0 o0 nr0)
 ```
 | Line | Meaning |
 |---|---|
-| 1 | LiDAR block rate / `Q_Lidar` peak / worst parse time; motor period, jitter, WCET; `Q_Cmd` depth |
-| 2 | Pose `eh` (0.1°), `ex`/`ey` (mm); `Q_Path` depth; **cumulative** waypoints generated/reached |
+| 1 | LiDAR block rate / `Q_Lidar` peak / worst parse time; motor period, jitter, WCET; `Q_Cmd` depth; **guard worst-case µs / latest verdict** (0 = ALLOW) |
+| 2 | Pose `eh` (0.1°), `ex`/`ey` (mm); `Q_Path` depth; **cumulative** waypoints generated/reached; **maze**: `-` idle `R` running `D` done `B` guard-blocked `N` no path `T` timeout `E` error, goal cell, legs planned |
 | 3 | I2C ok/err/longest hold; heap; watchdog (deliberately off); measured IMU rate |
 | 4 | Free stack for the eight tasks (PID/IMU/Pose/LiDAR/Path/BTRX/BTTX/OLED) |
 | 5–6 | period/jitter/WCET and overruns for the four periodic tasks |
-| 7 | Failure counters — **all zero is healthy** |
+| 7 | Failure counters — **all zero is healthy**; the `mz(...)` group is the maze's `b` blocks / `s` guard refusals / `o` edges observed / `nr` no-echo beams |
 
 Two numbers that look bad and are not:
 
@@ -291,6 +416,11 @@ Two numbers that look bad and are not:
 - **OLED WCET is ~17 ms** with the panel fitted, against a 3 ms budget. The task
   is lowest priority and has a 50 ms slot, so it never delays the control loop —
   but it is a real number and it is in the report rather than hidden.
+
+For maze mode, watch the `MZ:` status letter, the `G:` time and verdict, and the
+`mz(...)` group in `CNT:`. If `nr` is 360 (every bearing had no echo), the guard
+is allowing motion on the assumed 2 m free range, which is exactly when to
+distrust it. COM8 also prints a `[maze] summary:` line per run.
 
 ---
 
@@ -319,6 +449,12 @@ Deliberately listed so nothing here reads as better than it is.
 | Item | State |
 |---|---|
 | **Physical endpoint error of the L path** | **not tape-measured.** Nine runs, correct shape, correct heading (≤1°), endpoint 待实测 |
+| **Maze mode on the car** | **0 runs.** Planning, observation and the guard are host-verified (57 + 55 895 + 3 682 checks); nothing has driven it |
+| **Guard evaluation time** | **not measured on the MCU.** The `G:` field exists for it; if it exceeds ~2 ms, evaluate once every N blocks (one line in `app_rtos.c`) |
+| **LiDAR zero angle** | assumed "beam 0 = straight ahead", **uncalibrated**. If a left-hand obstacle shows up on the right, flip `MAZE_LIDAR_CW` |
+| **No echo = 2 m free** | an **assumption**, not a measurement. Black, tilted or low obstacles may not return, and that assumption is the hole |
+| **The field is tape** | a 2-D LiDAR cannot see tape on the floor; the "walls" live in the 3×3 grid. Only a real obstacle reaches the `WALL` path |
+| **Cell-centre semantics** | the *body* centre (not the axle) meets the cell centre, via the 45 mm shift; that 45 mm is measured body geometry, not a trial result |
 | Wheel track width | `130 mm` is an **assumption**, never caliper-measured. It is the dominant term in the turning error |
 | IWDG | **not enabled** (`WD: 0` is deliberate). The standard asks for health-gated feeding |
 | Stall protection, battery voltage monitoring | not implemented |
@@ -341,8 +477,9 @@ Two physical facts worth stating before anyone is surprised by them:
 ## Repository layout
 
 ```
-Core/Src/app_rtos.c     8 threads, 3 queues, 1 Hz status block, role-5 demo
+Core/Src/app_rtos.c     8 threads, 3 queues, 4 event bits, 1 Hz block, role-5 demo, maze runs
 Core/Src/app.c          boot order, NVIC priority table, HAL dispatch
+Core/Src/maze.c         adapter: pose↔grid, 45 mm body shift, edge observation, guard input (no HAL)
 Core/Src/path.c         axis-aligned (straight → 90° → straight) waypoints + heading law
 Core/Src/motor.c        TIM4/TIM2 PWM + dual PID + drive-frame mapping
 Core/Src/encoder.c      TIM1/TIM8 hardware QEP (3 µs input filter)
@@ -352,6 +489,8 @@ Core/Src/i2c_bus.c      sole owner of I2C1: priority-inheritance mutex, bounded 
 Core/Src/oled.c         SSD1306 driver, 16-byte chunks so the lock stays short
 Core/Src/telemetry.c    binary frames over UART5 (Bluetooth), DMA1_Stream7
 Core/Inc/board_pins.h   single source of truth for pins/timers/DMA/NVIC
+navigation/flood_nav/   grid pathfinding component (collaborator): pure C11, 8 KB map, 55 895 own checks
+navigation/lidar_guard/ LiDAR collision guard component (collaborator): pure C11, 360 beams, 3 682 own checks
 tools/                  banner / drive_ui / bt_link_check / bt_run / bench_p0 / nav_run / host tests
 demo/                   double-click launchers (no typing needed on stage)
 Docs/                   design report, demo material, coding standards, handover
@@ -365,6 +504,9 @@ pc_app/                 PC point-cloud viewer (Python + matplotlib)
 | [`Docs/Block4.5_Part2_Design_Report_CN.docx`](Docs/Block4.5_Part2_Design_Report_CN.docx) | design report: architecture argument, measured numbers, eight bugs, open items |
 | [`Docs/Block4.5_Part2_Demo_Script_CN.docx`](Docs/Block4.5_Part2_Demo_Script_CN.docx) | demo script with Q&A |
 | [`Docs/Block4.5_Part2_Demo_Flowcard_CN.docx`](Docs/Block4.5_Part2_Demo_Flowcard_CN.docx) | one-page flowcard |
+| [`navigation/flood_nav/README.md`](navigation/flood_nav/README.md) | flood fill: interface, coordinate contract, lookahead semantics, bounded execution |
+| [`navigation/lidar_guard/README.md`](navigation/lidar_guard/README.md) | the guard: envelope, stopping distance, 360-beam state, return values |
+| [`Core/Inc/maze.h`](Core/Inc/maze.h) | the adapter contract: transforms, the 45 mm shift, observation and gating |
 | [`Docs/CODING_STANDARDS.md`](Docs/CODING_STANDARDS.md) | the rules this code was written against |
 | [`Docs/HANDOVER.md`](Docs/HANDOVER.md) | on-hardware record: bug scenes, debugging technique |
 | [`Docs/NEXT_SESSION.md`](Docs/NEXT_SESSION.md) | current state, open items, next steps |

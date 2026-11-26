@@ -32,6 +32,12 @@ uint8_t lidar_dma_buf[LIDAR_DMA_SIZE];
 /* ---- persistent scan map (written only by the parser task) --------------- */
 static uint16_t scan_dist[LIDAR_BINS];
 static uint8_t  scan_qual[LIDAR_BINS];
+/* Per-bearing evidence for the collision guard.  scan_dist keeps the last
+ * distance forever (the PC viewer depends on that), so "when was this bearing
+ * actually measured, and did it end with an echo" has to be tracked apart. */
+static uint32_t scan_stamp_ms[LIDAR_BINS];
+static uint8_t  scan_has_return[LIDAR_BINS];
+static uint32_t scan_epoch_ms;   /* HAL tick of the block being parsed */
 
 /* ---- cumulative diagnostics --------------------------------------------- */
 static lidar_stats_t stats;
@@ -103,6 +109,9 @@ void lidar_init(void)
   memset(&stats, 0, sizeof(stats));
   memset(scan_dist, 0, sizeof(scan_dist));
   memset(scan_qual, 0, sizeof(scan_qual));
+  memset(scan_stamp_ms, 0, sizeof(scan_stamp_ms));   /* 0 = never seen */
+  memset(scan_has_return, 0, sizeof(scan_has_return));
+  scan_epoch_ms = 0U;
   pend_n = 0U;
   desc_n = 0U;
   in_scan = 0U;
@@ -241,8 +250,17 @@ static void decode_packet(const uint8_t *p)
   }
   if (dist_q2 == 0U)
   {
+    /* No echo on this bearing.  The distance stays as it was (the telemetry
+     * frame and the PC viewer read a rolling map), but the timestamp and the
+     * "this bearing was looked at and saw nothing" flag are what the guard
+     * needs - see lidar_get_scan_aged(). */
     blk.no_return++;
     stats.no_return++;
+    {
+      uint16_t bin = (uint16_t)(angle_q6 >> 6);
+      scan_stamp_ms[bin] = scan_epoch_ms;
+      scan_has_return[bin] = 0U;
+    }
     return;
   }
 
@@ -253,6 +271,8 @@ static void decode_packet(const uint8_t *p)
   blk.valid++;
   scan_dist[bin] = mm;
   scan_qual[bin] = quality;
+  scan_stamp_ms[bin] = scan_epoch_ms;
+  scan_has_return[bin] = 1U;
   touch_bin(bin);
 
   if (mm < blk.min_mm) { blk.min_mm = mm; }
@@ -341,6 +361,10 @@ void lidar_parser_process(const lidar_block_desc_t *desc_in, lidar_result_t *out
 
   memset(&blk, 0, sizeof(blk));
   memset(blk_touched, 0, sizeof(blk_touched));
+  /* One timestamp for the whole block: 1024 bytes at 460800 baud are ~22 ms of
+   * stream, so a per-packet HAL_GetTick() would buy nothing but a call per
+   * packet. */
+  scan_epoch_ms = HAL_GetTick();
   for (uint8_t s = 0U; s < LIDAR_SECTORS; s++)
   {
     blk.sector_min_cm[s] = LIDAR_SECTOR_EMPTY;
@@ -481,6 +505,30 @@ void lidar_get_scan(uint16_t *dist_mm, uint8_t *quality)
 {
   memcpy(dist_mm, scan_dist, sizeof(scan_dist));
   memcpy(quality, scan_qual, sizeof(scan_qual));
+}
+
+void lidar_get_scan_aged(uint16_t *dist_mm, uint32_t *age_ms, uint8_t *have_return)
+{
+  uint32_t now = HAL_GetTick();
+  uint16_t i;
+
+  if ((dist_mm == NULL) || (age_ms == NULL) || (have_return == NULL))
+  {
+    return;
+  }
+
+  memcpy(dist_mm, scan_dist, sizeof(scan_dist));
+  memcpy(have_return, scan_has_return, sizeof(scan_has_return));
+
+  for (i = 0U; i < LIDAR_BINS; i++)
+  {
+    uint32_t stamp = scan_stamp_ms[i];
+
+    /* A zero stamp means "never measured since init".  Reporting it as a huge
+     * age is the honest answer: it is not fresh, and the guard rejects it as
+     * STALE instead of treating the empty map as a clear field. */
+    age_ms[i] = (stamp == 0U) ? 0xFFFFFFFFU : (uint32_t)(now - stamp);
+  }
 }
 
 void lidar_get_stats(lidar_stats_t *out)

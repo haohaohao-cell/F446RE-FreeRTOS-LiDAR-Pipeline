@@ -12,6 +12,8 @@
 #
 #   tools\bt_run.cmd "0 1400"      zero, then drive to (0, 1400) mm
 #   tools\bt_run.cmd "-700 700"    negative targets: keep the quotes
+#   tools\bt_run.cmd -Maze "2 1"   zero, then let flood_nav plan to CELL (col 2,
+#                                  row 1) - the north arm of the 3x3 cross
 #
 # Both commands go out on the same port handle, Z first with a short settle, so
 # ordering cannot be lost between two processes.
@@ -27,7 +29,8 @@ param(
     [Parameter(Position = 0)]
     [string]$Target = '',
     [string]$Port = 'COM10',
-    [int]$SettleMs = 700
+    [int]$SettleMs = 700,
+    [switch]$Maze
 )
 
 $ErrorActionPreference = 'Stop'
@@ -36,8 +39,9 @@ $ErrorActionPreference = 'Stop'
 
 if ($Target -eq '')
 {
-    Write-Host 'usage: bt_run.cmd "x y"     e.g. bt_run.cmd "0 1400"' -ForegroundColor Yellow
-    Write-Host '       zeroes the pose, then drives to (x, y) over Bluetooth only' -ForegroundColor DarkGray
+    Write-Host 'usage: bt_run.cmd "x y"            e.g. bt_run.cmd "0 1400"' -ForegroundColor Yellow
+    Write-Host '       bt_run.cmd -Maze "2 1"        maze run to cell (col 2, row 1)' -ForegroundColor Yellow
+    Write-Host '       zeroes the pose, then drives to the target over Bluetooth only' -ForegroundColor DarkGray
     exit 2
 }
 
@@ -90,12 +94,27 @@ try
     Write-Host 'sent: Z (twice - pose + path zeroed)' -ForegroundColor Green
     Start-Sleep -Milliseconds $SettleMs
 
-    $sp.Write(('G {0} {1}' -f $x, $y) + "`n")
-    Write-Host ('sent: G {0} {1}' -f $x, $y) -ForegroundColor Green
-    Write-Host ('      target is {0:F0} mm away; the path is axis-aligned:' -f $dist) -ForegroundColor DarkGray
-    Write-Host ('      straight {0} mm along +y, then one 90 deg turn, then {1} mm along x' -f [Math]::Abs($y), [Math]::Abs($x)) -ForegroundColor DarkGray
-    Write-Host ('      expect about {0:F0} s of driving (total path {1:F0} mm)' -f $etaLegs, $legs) -ForegroundColor DarkGray
-    Write-Host '      the car stops by itself when the path is done - do not touch it' -ForegroundColor DarkGray
+    if ($Maze)
+    {
+        # 'M <col> <row>' asks flood_nav for a route; the firmware plans it one
+        # cell at a time and the LiDAR guard may refuse the motion.  The car
+        # stops by itself at the goal cell centre, or when the guard vetoes.
+        $sp.Write(('M {0} {1}' -f $x, $y) + "`n")
+        Write-Host ('sent: M {0} {1}' -f $x, $y) -ForegroundColor Green
+        Write-Host ('      maze run to cell (col {0}, row {1}); the field is 3x3 x 700 mm' -f $x, $y) -ForegroundColor DarkGray
+        Write-Host '      goal cells: 2,1 = north arm (1.40 m) | 1,2 = west arm | 3,2 = east arm' -ForegroundColor DarkGray
+        Write-Host '      the planner drives one cell centre at a time; the LiDAR guard can stop it' -ForegroundColor DarkGray
+        Write-Host '      "NO DATA" telemetry = the guard refuses to move. Check the LiDAR.' -ForegroundColor DarkGray
+    }
+    else
+    {
+        $sp.Write(('G {0} {1}' -f $x, $y) + "`n")
+        Write-Host ('sent: G {0} {1}' -f $x, $y) -ForegroundColor Green
+        Write-Host ('      target is {0:F0} mm away; the path is axis-aligned:' -f $dist) -ForegroundColor DarkGray
+        Write-Host ('      straight {0} mm along +y, then one 90 deg turn, then {1} mm along x' -f [Math]::Abs($y), [Math]::Abs($x)) -ForegroundColor DarkGray
+        Write-Host ('      expect about {0:F0} s of driving (total path {1:F0} mm)' -f $etaLegs, $legs) -ForegroundColor DarkGray
+        Write-Host '      the car stops by itself when the path is done - do not touch it' -ForegroundColor DarkGray
+    }
 
     Start-Sleep -Milliseconds 400
     $ok = $true

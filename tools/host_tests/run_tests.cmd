@@ -7,9 +7,11 @@ rem These need ANY host C compiler (the firmware toolchain cannot run on the PC,
 rem so arm-none-eabi-gcc is useless here).  MinGW-w64 gcc is used on this machine.
 rem
 rem What is covered, and what is NOT:
-rem   covered : bt_parse_line / bt_error_text   (protocol grammar + bounds)
+rem   covered : bt_parse_line / bt_error_text   (protocol grammar + bounds, incl. 'M')
 rem             path_generate_line / path_track_step / path_arrived (geometry)
 rem             pose_update sign conventions               (odometry)
+rem             maze_plan_leg / maze_observe_scan / the guard mapping (adapter)
+rem             flood_nav and lidar_guard's own component suites
 rem   NOT     : anything that touches the HAL, DMA, the RTOS or the real panel.
 rem             Those are hardware items - see Docs\HANDOVER.md 7.1.
 rem ---------------------------------------------------------------------------
@@ -22,7 +24,7 @@ if errorlevel 1 (
   exit /b 1
 )
 
-set INC=-I hostinc -I ..\..\Core\Inc
+set INC=-I hostinc -I ..\..\Core\Inc -I ..\..\navigation\flood_nav -I ..\..\navigation\lidar_guard
 set FLAGS=-std=gnu11 -Wall -Wextra -O1
 set FAILED=0
 
@@ -37,6 +39,22 @@ test_path.exe || set FAILED=1
 echo === test_pose ===
 %CC% %FLAGS% %INC% test_pose.c ..\..\Core\Src\pose.c -o test_pose.exe -lm || goto :fail
 test_pose.exe || set FAILED=1
+
+echo === test_maze (adapter: pose<->map, flood_nav planning, edge observation, guard) ===
+%CC% %FLAGS% %INC% test_maze.c ..\..\Core\Src\maze.c ..\..\Core\Src\path.c ^
+  ..\..\navigation\flood_nav\flood_nav.c ..\..\navigation\lidar_guard\lidar_guard.c ^
+  -o test_maze.exe -lm || goto :fail
+test_maze.exe || set FAILED=1
+
+echo === flood_nav component suite (navigation\flood_nav\tests) ===
+%CC% %FLAGS% %INC% ..\..\navigation\flood_nav\tests\test_flood_nav.c ^
+  ..\..\navigation\flood_nav\flood_nav.c -o test_flood_nav.exe -lm || goto :fail
+test_flood_nav.exe || set FAILED=1
+
+echo === lidar_guard component suite (navigation\lidar_guard\tests) ===
+%CC% %FLAGS% %INC% ..\..\navigation\lidar_guard\tests\test_lidar_guard.c ^
+  ..\..\navigation\lidar_guard\lidar_guard.c -o test_lidar_guard.exe -lm || goto :fail
+test_lidar_guard.exe || set FAILED=1
 
 if "%FAILED%"=="1" (
   echo.

@@ -1,12 +1,17 @@
 # 独立洪水漫灌导航模块
 
-本目录是尚未接入固件的纯 C11 组件。仅使用标准头文件，不包含 HAL、
+> **接入状态（2026-11-26）**：已接入固件。规划跑在 PathGen 任务里，由蓝牙 `M [列 行]`
+> 命令触发；一次规划一格中心、到格心再规划下一格，运动由 `lidar_guard` 在 LiDAR 任务里
+> 逐拍判定。适配层是 `Core/Inc/maze.h` + `Core/Src/maze.c`（位姿↔格网、45 mm 车心补偿、
+> 格边观测），模块本身**一行未改**。下面的文字仍然准确描述模块自身。
+
+本目录是纯 C11 组件。仅使用标准头文件，不包含 HAL、
 FreeRTOS 或任何现有工程头文件；不创建任务、不访问外设、不执行 I/O、
 不分配动态内存。所有外部符号使用 `flood_nav_` 前缀，内部数据均为静态私有。
 
-现有 `.cproject` 的 Debug/Release source entries 仅包含 Core、Drivers、
-Middlewares，因此 navigation 不进入当前固件构建。不要把本目录或 tests
-加入固件 source entries，除非未来明确开始接入；测试文件有独立的 main。
+`navigation/` 现在通过 `.cproject` 的 Debug/Release source entry 进入固件构建，
+但**它自己的 tests 目录不进**——那些文件各有一个 `main`，只能由主机编译器链接
+（`tools\host_tests\run_tests.cmd` 会替你做这件事）。
 
 ## 配置与坐标
 
