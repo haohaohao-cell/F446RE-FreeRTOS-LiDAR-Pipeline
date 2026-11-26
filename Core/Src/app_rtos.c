@@ -1673,8 +1673,7 @@ static void ui_commit_and_start(void)
   }
   else
   {
-    dbg_printf("[ui] saved to flash (seq %lu)\r\n",
-               (unsigned long)committed->seq);
+    dbg_printf("[ui] saved to flash\r\n");
   }
 #else
   (void)rc;
@@ -1813,6 +1812,15 @@ static void oled_task(void *argument)
     buttons_poll(HAL_GetTick());
     buttons_probe_report(HAL_GetTick());
     ui_handle_buttons();
+
+    /* The editor is a setup screen: while a maze run is armed, SEL means "next
+     * field" instead of "stop", so a running car must never sit behind a menu.
+     * A run started over Bluetooth therefore closes the editor immediately. */
+    if ((ui_page == UI_PAGE_CONFIG) && (maze_guard_armed() != 0U))
+    {
+      dbg_printf("[ui] a run started - leaving the config page\r\n");
+      ui_leave_config();
+    }
 
     if (ui_page == UI_PAGE_CONFIG)
     {
