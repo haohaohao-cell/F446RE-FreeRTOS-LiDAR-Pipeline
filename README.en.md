@@ -129,7 +129,7 @@ work is on the seam:
                                                   | 360-bin rolling map + per-beam timestamps
                                                   v  once per block (~22 ms, maze mode only)
                                             lidar_guard_evaluate -> verdict + timestamp
-  Telemetry TX and OLED: 50 ms tasks; 1 Hz status block, binary frames, paged display
+  Telemetry TX and OLED/keys: 50 ms tasks; 1 Hz block, binary frames, paged display, config page (<=3 pages per slot)
 ```
 
 **Why the guard runs in the LiDAR task and the control task only reads a verdict**:
@@ -154,7 +154,7 @@ debits.
 | 5 | `pathGen` | 30 | **1536** | command / end of leg | `Q_Cmd`, event flags |
 | 6 | `btRx` | 28 | 768 | byte arrival | counting semaphore |
 | 7 | `btTx` | 22 | 1024 | 50 ms | `osDelayUntil` |
-| 8 | `oled` | 20 | 2048 | 50 ms | `osDelayUntil` |
+| 8 | `oled` | 20 | 2048 | 50 ms | `osDelayUntil` (+ key polling, config page) |
 
 The stacks went 1536/1024 → 2048/1536 because of the floating-point work the
 integration added (the guard's envelope maths, `flood_nav_next()`'s geometry) —
@@ -216,11 +216,12 @@ is greppable there.
 
 | Check | Result | How to reproduce |
 |---|---|---|
+| Config UI (presets, validation, menu) | **48 checks pass** (illegal configs refused, key state machine, scrolling window, 11 error texts) | `run_tests.cmd` |
 | `flood_nav` own suite | **55 895 checks pass** (100 random maps against an independent BFS, 21 online wall-discovery runs, 32×32) | `run_tests.cmd` |
 | `lidar_guard` own suite | **3 682 checks pass** (offset body, turning sweep, per-beam missing/stale, 120 braking trajectories) | `run_tests.cmd` |
 | Adapter `maze.c` | **57 checks pass** (pose↔grid, the 45 mm body-centre shift, observation voting, guard mapping) | `run_tests.cmd` |
 | Pre-existing host tests | protocol **65** + path **196** + odometry **18**, all pass | `run_tests.cmd` |
-| Image change | `text 91080 → 115064`, `bss 47808 → 66480` (+18.7 KB of static tables, 8 KB of it flood_nav's map) | `arm-none-eabi-size` |
+| Image change | `text 91080 → 124128`, `bss 47808 → 67000` (+19.2 KB of static tables, 8 KB of it flood_nav's map; the config UI adds ~0.4 KB) | `arm-none-eabi-size` |
 | **Maze mode on the car** | **0 runs.** Route, observation and guard were verified on the PC only | — |
 
 **Navigation — two generations, deliberately kept apart:**
@@ -285,7 +286,7 @@ integration, measured 2026-11-26):
 
 ```
 text    data     bss
-115064    96   66480
+124128   128   67000
 ```
 
 `navigation/` is now part of the firmware build (one source entry and two include
@@ -299,7 +300,7 @@ Host-side unit tests (no hardware needed — any host C compiler):
 ```cmd
 tools\host_tests\run_tests.cmd
 :: 65 protocol + 196 path + 18 odometry
-:: + 57 adapter + 55 895 flood_nav + 3 682 lidar_guard
+:: + 57 adapter + 48 config UI + 55 895 flood_nav + 3 682 lidar_guard
 ```
 
 > Each component also ships its own `tests\run_tests.ps1` with stricter flags
@@ -452,6 +453,9 @@ Deliberately listed so nothing here reads as better than it is.
 | **Maze mode on the car** | **0 runs.** Planning, observation and the guard are host-verified (57 + 55 895 + 3 682 checks); nothing has driven it |
 | **Guard evaluation time** | **not measured on the MCU.** The `G:` field exists for it; if it exceeds ~2 ms, evaluate once every N blocks (one line in `app_rtos.c`) |
 | **LiDAR zero angle** | assumed "beam 0 = straight ahead", **uncalibrated**. If a left-hand obstacle shows up on the right, flip `MAZE_LIDAR_CW` |
+| **Keys are discrete switches** | **assumed.** Only the front of the module is visible; if no pin moves in the `k` probe mode, it is a resistor ladder and only `buttons.c` changes |
+| **Key order** | the silk is not the function order. Run the `k` probe first, then set the four port/pin pairs in `board_pins.h` |
+| **Config storage** | 48 host checks pass, **not verified on the car**. Trust it only after a reboot prints `[ui] cfg ... (flash)` |
 | **No echo = 2 m free** | an **assumption**, not a measurement. Black, tilted or low obstacles may not return, and that assumption is the hole |
 | **The field is tape** | a 2-D LiDAR cannot see tape on the floor; the "walls" live in the 3×3 grid. Only a real obstacle reaches the `WALL` path |
 | **Cell-centre semantics** | the *body* centre (not the axle) meets the cell centre, via the 45 mm shift; that 45 mm is measured body geometry, not a trial result |

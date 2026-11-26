@@ -37,6 +37,9 @@
 #include "pose.h"
 #include "path.h"
 #include "maze.h"
+#include "ui_config.h"
+#include "menu.h"
+#include "buttons.h"
 #include "motor.h"
 #include "encoder.h"
 #include "log.h"
@@ -826,20 +829,21 @@ static uint8_t maze_take_command(void)
 static void maze_run(const cmd_msg_t *start)
 {
   flood_nav_config_t cfg;
+  const ui_config_t *uc;
   uint32_t waited_ms = 0U;
 
-  memset(&cfg, 0, sizeof(cfg));
-  cfg.cols = (uint16_t)MAZE_DEFAULT_COLS;
-  cfg.rows = (uint16_t)MAZE_DEFAULT_ROWS;
-  cfg.cell_mm = (uint16_t)MAZE_CELL_MM;
-  cfg.lookahead_mm = (uint16_t)MAZE_LOOKAHEAD_MM;
-  cfg.start.col = (uint16_t)MAZE_START_COL;
-  cfg.start.row = (uint16_t)MAZE_START_ROW;
-  cfg.goal.col = (start->x_mm != 0) ? (uint16_t)start->x_mm
-                                    : (uint16_t)MAZE_DEFAULT_GOAL_COL;
-  cfg.goal.row = (start->y_mm != 0) ? (uint16_t)start->y_mm
-                                    : (uint16_t)MAZE_DEFAULT_GOAL_ROW;
-  cfg.initial_heading = (flood_nav_direction_t)MAZE_INITIAL_HEADING;
+  /* The field geometry is a runtime parameter now: it comes from the OLED/keys
+   * editor (ui_config.c), with the compiled-in teaching cross as the fallback
+   * preset.  A bare 'M' therefore means "run with the stored configuration",
+   * and 'M <col> <row>' overrides only the exit cell. */
+  uc = ui_config_get();
+  ui_config_to_flood(uc, &cfg);
+
+  if ((start->x_mm != 0) || (start->y_mm != 0))
+  {
+    cfg.goal.col = (uint16_t)start->x_mm;
+    cfg.goal.row = (uint16_t)start->y_mm;
+  }
 
   if (maze_begin(&cfg) != 0)
   {
@@ -850,9 +854,10 @@ static void maze_run(const cmd_msg_t *start)
     return;
   }
 
-  dbg_printf("[maze] run %ux%u cell %lu mm: start %lu,%lu heading %u -> goal %lu,%lu\r\n",
+  dbg_printf("[maze] run %ux%u cell %lu mm (%s): start %lu,%lu heading %u -> goal %lu,%lu\r\n",
              (unsigned)cfg.cols, (unsigned)cfg.rows,
              (unsigned long)cfg.cell_mm,
+             ui_config_preset_name(uc->preset),
              (unsigned long)cfg.start.col, (unsigned long)cfg.start.row,
              (unsigned)cfg.initial_heading,
              (unsigned long)cfg.goal.col, (unsigned long)cfg.goal.row);
@@ -1246,7 +1251,18 @@ static void console_poll(void)
   {
     dbg_printf("[cmd] s=stop lidar g=restart lidar f/b=both fwd/rev "
                "l/r=left/right only x=stop c=zero enc e=read enc i=prio demo d=i2c scan "
-               "m=maze run h=help\r\n");
+               "m=maze run k=key probe h=help\r\n");
+  }
+  else if ((ch == (uint8_t)'k') || (ch == (uint8_t)'K'))
+  {
+    /* Key probe: print the raw state of the four UI keys so the wiring can be
+     * identified by pressing them (buttons.h).  Toggles, so 'k' turns it off. */
+    buttons_set_probe((buttons_get_probe() != 0U) ? 0U : 1U);
+    dbg_printf("[btn] probe %s\r\n", (buttons_get_probe() != 0U) ? "ON" : "off");
+    if (buttons_get_probe() != 0U)
+    {
+      dbg_printf("[btn] press each key; the line shows raw PREV NEXT SEL OK\r\n");
+    }
   }
   else if ((ch == (uint8_t)'m') || (ch == (uint8_t)'M'))
   {
@@ -1558,6 +1574,221 @@ static void status_line_1hz(void)
              (unsigned long)mz.no_return_bins);
 }
 
+/* ========================================================================== */
+/* UI: four keys + the OLED configuration page (Task 8 owns the panel)        */
+/* ========================================================================== */
+/* The editor itself (menu.c) is HAL-free; this block is the glue: poll the
+ * keys, feed the events, push only the rows that changed, and act on the
+ * menu's decision.
+ *
+ * THE I2C BUDGET: a full frame is 8 pages x ~1.5 ms = ~12 ms of bus time.  The
+ * status page can afford one page per slot because it changes slowly, but a
+ * menu must react to a keypress immediately - so a changed row is pushed right
+ * away, capped at UI_PUSH_MAX_PAGES per slot.  Entering the page therefore
+ * takes at most two slots (100 ms) instead of holding the bus for 12 ms in one
+ * go, which is what would push an IMU sample (100 Hz, same bus) out of its
+ * deadline. */
+#define UI_PAGE_STATUS   0U
+#define UI_PAGE_CONFIG   1U
+#define UI_PUSH_MAX_PAGES 3U
+
+static menu_t  ui_menu;
+static uint8_t ui_page;
+static uint8_t ui_status_dirty;                       /* redraw the whole status page */
+static char    ui_shown[MENU_LINES][MENU_LINE_LEN + 1U];   /* last pushed text */
+
+/* Push at most UI_PUSH_MAX_PAGES changed rows.  ui_shown is only updated for the
+ * rows actually pushed, so the rest go out on the next slot. */
+static void ui_panel_push(void)
+{
+  uint8_t row;
+  uint8_t pushed = 0U;
+
+  for (row = 0U; (row < MENU_LINES) && (pushed < UI_PUSH_MAX_PAGES); row++)
+  {
+    if (strncmp(ui_shown[row], ui_menu.line[row], MENU_LINE_LEN) == 0)
+    {
+      continue;
+    }
+    (void)oled_show_text(row, 0U, ui_menu.line[row]);
+    (void)oled_refresh_page(row);
+    memcpy(ui_shown[row], ui_menu.line[row], MENU_LINE_LEN + 1U);
+    pushed++;
+  }
+}
+
+static void ui_invalidate(void)
+{
+  uint8_t row;
+
+  for (row = 0U; row < MENU_LINES; row++)
+  {
+    ui_shown[row][0] = '\0';
+  }
+}
+
+static void ui_enter_config(void)
+{
+  menu_init(&ui_menu, ui_config_get());
+  ui_page = UI_PAGE_CONFIG;
+  ui_invalidate();   /* every row is new: pushed 3 per slot, so 2-3 slots */
+  dbg_printf("[ui] config page: %s %ux%u %umm start %u,%u exit %u,%u\r\n",
+             ui_config_preset_name(ui_menu.cfg.preset),
+             (unsigned)ui_menu.cfg.cols, (unsigned)ui_menu.cfg.rows,
+             (unsigned)ui_menu.cfg.cell_mm,
+             (unsigned)ui_menu.cfg.start_col, (unsigned)ui_menu.cfg.start_row,
+             (unsigned)ui_menu.cfg.goal_col, (unsigned)ui_menu.cfg.goal_row);
+}
+
+static void ui_leave_config(void)
+{
+  ui_page = UI_PAGE_STATUS;
+  ui_status_dirty = 1U;
+}
+
+/* Validate, persist, and start a run with the committed parameters. */
+static void ui_commit_and_start(void)
+{
+  const ui_config_t *committed;
+  int rc;
+
+  rc = ui_config_commit(&ui_menu.cfg);
+  if (rc != (int)UI_CONFIG_OK)
+  {
+    ui_menu.error = (int8_t)rc;
+    dbg_printf("[ui] config rejected: %s\r\n", ui_config_error_text(rc));
+    return;
+  }
+
+  committed = ui_config_get();
+
+#if UI_CONFIG_FLASH
+  rc = ui_config_store_save(committed);
+  if (rc != (int)UI_CONFIG_OK)
+  {
+    /* The RAM copy is already live, so the car can still run this session -
+     * but the operator must be told the setting will not survive a power cut. */
+    dbg_printf("[ui] saved to RAM only, flash write failed: %s\r\n",
+               ui_config_error_text(rc));
+  }
+  else
+  {
+    dbg_printf("[ui] saved to flash (seq %lu)\r\n",
+               (unsigned long)committed->seq);
+  }
+#else
+  (void)rc;
+  dbg_printf("[ui] flash persistence disabled, RAM only\r\n");
+#endif
+
+  {
+    cmd_msg_t cmd;
+
+    /* Same message a bare 'M' produces, so the run takes exactly the same path
+     * as one started over Bluetooth. */
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.type = (uint8_t)CMD_TYPE_MAZE;
+
+    if (cmd_sink(&cmd) != BT_OK)
+    {
+      dbg_printf("[ui] run not queued: command buffer full\r\n");
+    }
+    else
+    {
+      dbg_printf("[ui] run queued: %ux%u %umm start %u,%u exit %u,%u %s\r\n",
+                 (unsigned)committed->cols, (unsigned)committed->rows,
+                 (unsigned)committed->cell_mm,
+                 (unsigned)committed->start_col, (unsigned)committed->start_row,
+                 (unsigned)committed->goal_col, (unsigned)committed->goal_row,
+                 ui_config_preset_short(committed->preset));
+    }
+  }
+
+  ui_leave_config();
+}
+
+/* Start a run with the stored configuration - the same message a bare 'M'
+ * produces, so the panel and the radio share one path. */
+static void ui_start_run(void)
+{
+  const ui_config_t *uc = ui_config_get();
+  cmd_msg_t cmd;
+
+  memset(&cmd, 0, sizeof(cmd));
+  cmd.type = (uint8_t)CMD_TYPE_MAZE;
+
+  if (cmd_sink(&cmd) != BT_OK)
+  {
+    dbg_printf("[ui] run not queued: command buffer full\r\n");
+    return;
+  }
+  dbg_printf("[ui] run queued: %s %ux%u %umm exit %u,%u\r\n",
+             ui_config_preset_short(uc->preset),
+             (unsigned)uc->cols, (unsigned)uc->rows, (unsigned)uc->cell_mm,
+             (unsigned)uc->goal_col, (unsigned)uc->goal_row);
+}
+
+static void ui_handle_buttons(void)
+{
+  btn_id_t key;
+  uint8_t  ev;
+
+  while (buttons_pop(&key, &ev) != 0U)
+  {
+    if (ui_page == UI_PAGE_CONFIG)
+    {
+      menu_key(&ui_menu, key, ev);
+    }
+    else if ((key == BTN_OK) && (ev == BTN_EV_LONG))
+    {
+      /* Hold OK to configure.  Four keys have to carry start, stop, mode and
+       * editing, so the status page uses: short OK = start, long OK = setup,
+       * short SEL = stop.  The legend on the panel says so. */
+      ui_enter_config();
+    }
+    else if ((key == BTN_OK) && (ev == BTN_EV_DOWN))
+    {
+      ui_start_run();
+    }
+    else if ((key == BTN_SEL) && (ev == BTN_EV_DOWN))
+    {
+      /* The emergency stop has to be one unambiguous press from the panel:
+       * reuse the same message a Bluetooth 'S' produces, so the planner, the
+       * controller and the guard all take the path they already know. */
+      cmd_msg_t stop;
+
+      memset(&stop, 0, sizeof(stop));
+      stop.type = (uint8_t)CMD_TYPE_STOP;
+      (void)cmd_sink(&stop);
+      dbg_printf("[ui] STOP from the panel\r\n");
+    }
+    else
+    {
+      /* PREV/NEXT have no meaning outside the editor (the potentiometer will
+       * take the speed trim in WP6). */
+    }
+  }
+
+  if (ui_page == UI_PAGE_CONFIG)
+  {
+    uint8_t action = menu_take_action(&ui_menu);
+
+    if (action == (uint8_t)MENU_ACTION_SAVE_START)
+    {
+      ui_commit_and_start();
+    }
+    else if (action == (uint8_t)MENU_ACTION_CANCEL)
+    {
+      dbg_printf("[ui] config cancelled, stored values kept\r\n");
+      ui_leave_config();
+    }
+    else
+    {
+      /* nothing pending */
+    }
+  }
+}
+
 static void oled_task(void *argument)
 {
   uint32_t tick = osKernelGetTickCount();
@@ -1576,27 +1807,54 @@ static void oled_task(void *argument)
     tick += APP_PERIOD_SLOW_MS;
     timing_begin(APP_TIMING_OLED, APP_PERIOD_SLOW_MS * 1000U);
 
-    pose_get(&p);
-    i2c_bus_get_stats(&bs);
-    maze_get_stats(&mz);
+    /* Keys are sampled here because this is the only 50 ms task that does not
+     * touch the control path: the poll period doubles as the debounce window
+     * (see buttons.h), and no interrupt is added. */
+    buttons_poll(HAL_GetTick());
+    buttons_probe_report(HAL_GetTick());
+    ui_handle_buttons();
 
-    /* One page per slot: 8 slots = 400 ms for a full frame, which is why the
-     * content must be a status screen and not a live trace. */
-    oled_row(0U, "NAV v0.4 MZ%c", maze_state_letter(mz.state));
-    oled_row(1U, "X%6ld Y%6ld", (long)lroundf(p.x_mm), (long)lroundf(p.y_mm));
-    oled_row(2U, "H%6ld QP%3lu", (long)lroundf(p.heading_deg),
-             (unsigned long)osMessageQueueGetCount(q_path));
-    oled_row(3U, "G%u,%u L%lu", (unsigned)mz.goal_col, (unsigned)mz.goal_row,
-             (unsigned long)mz.legs);
-    oled_row(4U, "I2C ok%lu e%lu", (unsigned long)bs.ok, (unsigned long)bs.err);
-    oled_row(5U, "OLED %s", (oled_is_present() != 0U) ? "ok" : "absent");
-    oled_row(6U, "H src %s", (p.heading_src == 0U) ? "gyro" : "wheel");
-    oled_row(7U, "t%lu s%lu", (unsigned long)osKernelGetTickCount(),
-             (unsigned long)slot);
+    if (ui_page == UI_PAGE_CONFIG)
+    {
+      menu_render(&ui_menu);
+      ui_panel_push();
+    }
+    else
+    {
+      pose_get(&p);
+      i2c_bus_get_stats(&bs);
+      maze_get_stats(&mz);
 
-    /* A missing panel is not an error here: oled.c returns OLED_ERR_ABSENT and
-     * the framebuffer stays usable, so the display code is identical either way. */
-    (void)oled_refresh_next(&page);
+      /* One page per slot: 8 slots = 400 ms for a full frame, which is why the
+       * content must be a status screen and not a live trace. */
+      oled_row(0U, "NAV v0.5 MZ%c >CFG", maze_state_letter(mz.state));
+      oled_row(1U, "X%6ld Y%6ld", (long)lroundf(p.x_mm), (long)lroundf(p.y_mm));
+      oled_row(2U, "H%6ld QP%3lu", (long)lroundf(p.heading_deg),
+               (unsigned long)osMessageQueueGetCount(q_path));
+      oled_row(3U, "MAP %ux%u %umm", (unsigned)ui_config_get()->cols,
+               (unsigned)ui_config_get()->rows,
+               (unsigned)ui_config_get()->cell_mm);
+      oled_row(4U, "I2C ok%lu e%lu", (unsigned long)bs.ok, (unsigned long)bs.err);
+      oled_row(5U, "OLED %s", (oled_is_present() != 0U) ? "ok" : "absent");
+      oled_row(6U, "H src %s", (p.heading_src == 0U) ? "gyro" : "wheel");
+      oled_row(7U, "OK=GO SEL=STOP");
+
+      if (ui_status_dirty != 0U)
+      {
+        /* Coming back from the config page: push the whole status frame once
+         * (a one-off setup-screen refresh, ~12 ms, car parked) instead of
+         * letting it trickle in over 400 ms. */
+        ui_status_dirty = 0U;
+        (void)oled_refresh_all();
+        page = 0U;
+      }
+      else
+      {
+        /* A missing panel is not an error here: oled.c returns OLED_ERR_ABSENT
+         * and the framebuffer stays usable, so the code is identical either way. */
+        (void)oled_refresh_next(&page);
+      }
+    }
 
     slot++;
 

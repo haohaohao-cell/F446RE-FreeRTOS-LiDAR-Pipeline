@@ -11,6 +11,8 @@
 #include "log.h"
 #include "i2c_bus.h"
 #include "oled.h"
+#include "ui_config.h"
+#include "buttons.h"
 #include "bt_rx.h"
 #include "pose.h"
 
@@ -203,6 +205,7 @@ void app_init(void)
   int bt_status;
   int i2c_status;
   int log_status;
+  uint8_t cfg_from_flash = 0U;
   tim_cal_result_t cal_motor;
   tim_cal_result_t cal_fast;
 
@@ -231,6 +234,28 @@ void app_init(void)
   imu_status = imu_init();
   oled_status = oled_init();
 
+  /* UI: the four keys moulded into the OLED module, and the map parameters
+   * stored in flash.  A cold board with no stored record starts from the
+   * compiled-in preset, so the firmware behaves exactly as before until
+   * somebody edits the configuration on the panel. */
+  buttons_init();
+  {
+    ui_config_t stored;
+    int cfg_rc = ui_config_store_load(&stored);
+
+    if (cfg_rc == (int)UI_CONFIG_OK)
+    {
+      ui_config_commit(&stored);
+      cfg_from_flash = 1U;
+    }
+    else
+    {
+      ui_config_preset(&stored, (uint8_t)UI_CONFIG_DEFAULT_PRESET);
+      ui_config_commit(&stored);
+      cfg_from_flash = 0U;
+    }
+  }
+
   pose_init();
 
   bt_status = bt_rx_init();
@@ -257,6 +282,18 @@ void app_init(void)
 
   dbg_printf("\r\nBlock4.5 Part2 ready imu=%d oled=%d i2c=%d bt=%d log=%d\r\n",
              imu_status, oled_status, i2c_status, bt_status, log_status);
+
+  {
+    const ui_config_t *uc = ui_config_get();
+
+    dbg_printf("[ui] cfg %s %ux%u %umm start %u,%u exit %u,%u heading %u (%s)\r\n",
+               ui_config_preset_name(uc->preset),
+               (unsigned)uc->cols, (unsigned)uc->rows, (unsigned)uc->cell_mm,
+               (unsigned)uc->start_col, (unsigned)uc->start_row,
+               (unsigned)uc->goal_col, (unsigned)uc->goal_row,
+               (unsigned)uc->heading,
+               (cfg_from_flash != 0U) ? "flash" : "preset");
+  }
 
   dbg_printf("timebase: psc=%lu arr=%lu calib=%lu/%lu timpre=%lu\r\n",
              (unsigned long)(TIM7->PSC),

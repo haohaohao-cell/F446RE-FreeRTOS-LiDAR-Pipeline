@@ -356,15 +356,50 @@ _Static_assert(BOARD_PRIO_BT_TX_DMA >= BOARD_MAX_SYSCALL_PRIO, "DMA TX must not 
 _Static_assert(BOARD_PRIO_KERNEL   == 15U, "SysTick/PendSV must stay lowest");
 
 /* ========================================================================== */
+/* 8b. UI: the four keys on the OLED module + the potentiometer               */
+/* ========================================================================== */
+/* The 0.96" OLED module carries four tactile keys on its own PCB.  They are
+ * assumed DISCRETE switches to GND (not a resistor ladder) - the module's silk
+ * shows no "KEY/AD" pin.  "Assumed" is deliberate: the 'k' probe mode in
+ * buttons.c prints the raw state of all four pads, so the real wiring and order
+ * can be confirmed by pressing each key instead of unscrewing the module.
+ *
+ * These are the pins board_pins.h had already reserved for lessonProgram keys
+ * and never used (section 9).  Active low, internal pull-up, POLLED from the
+ * 50 ms display slot - no EXTI, for the reason stated in section 9.
+ *
+ * Logical roles, not silk order: value -, value +, next field, confirm.
+ * If the probe shows a different arrangement, swap these four pairs. */
+#define BOARD_KEY_PREV_PORT   GPIOB
+#define BOARD_KEY_PREV_PIN    GPIO_PIN_1
+#define BOARD_KEY_NEXT_PORT   GPIOB
+#define BOARD_KEY_NEXT_PIN    GPIO_PIN_13
+#define BOARD_KEY_SEL_PORT    GPIOB
+#define BOARD_KEY_SEL_PIN     GPIO_PIN_14
+#define BOARD_KEY_OK_PORT     GPIOB
+#define BOARD_KEY_OK_PIN      GPIO_PIN_15
+#define BOARD_KEY_ACTIVE_LOW  1
+_Static_assert((BOARD_KEY_PREV_PIN != BOARD_KEY_NEXT_PIN) &&
+               (BOARD_KEY_NEXT_PIN != BOARD_KEY_SEL_PIN) &&
+               (BOARD_KEY_SEL_PIN  != BOARD_KEY_OK_PIN),
+               "each key needs its own pin");
+
+/* Potentiometer for the cruise-speed trim: PA7 = ADC1_IN7 is free and ADC
+ * capable.  PA0 is the left motor's TIM2_CH1 now, and PA4/PB0 are the old
+ * bit-banged OLED pins that section 9 forbids touching again.  Not implemented
+ * yet - see WP6 in Docs/AMR_Project_Plan_CN.md. */
+#define BOARD_POT_PORT        GPIOA
+#define BOARD_POT_PIN         GPIO_PIN_7
+#define BOARD_POT_ADC_CHANNEL ADC_CHANNEL_7
+
+/* ========================================================================== */
 /* 9. Reserved / do-not-touch                                                */
 /* ========================================================================== */
 
 /* PA13/PA14  SWDIO/SWCLK.  Never reconfigure (CODING_STANDARDS 0.1).
  * PA5        LD2, optional status LED (Board_SetLed in lessonProgram).
- * PB1,PB13/14/15  lessonProgram buttons + EXTI.  NOT brought up in Part 2:
- *            no Part 2 acceptance item uses them, and every extra EXTI IRQ
- *            is another chance to violate the priority rule.
- * PA0        ADC1_IN0 in lessonProgram (battery/pot).  Not in Part 2.
+ * PB1,PB13/14/15  now the four UI keys (section 8b), still polled, no EXTI.
+ * PA0        ADC1_IN0 in lessonProgram (battery/pot).  Now left motor TIM2_CH1.
  * PB10       buzzer in lessonProgram.  Not in Part 2.
  * PA4 / PB0  lessonProgram's bit-banged OLED I2C.  Freed once the OLED is
  *            moved onto I2C1; must NOT be initialised as GPIO any more.

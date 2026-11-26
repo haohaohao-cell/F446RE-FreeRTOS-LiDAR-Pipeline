@@ -46,6 +46,10 @@ echo === test_maze (adapter: pose<->map, flood_nav planning, edge observation, g
   -o test_maze.exe -lm || goto :fail
 test_maze.exe || set FAILED=1
 
+echo === test_ui (map parameters: ui_config + menu editor) ===
+%CC% %FLAGS% %INC% test_ui.c ..\..\Core\Src\ui_config.c ..\..\Core\Src\menu.c -o test_ui.exe -lm || goto :fail
+test_ui.exe || set FAILED=1
+
 echo === flood_nav component suite (navigation\flood_nav\tests) ===
 %CC% %FLAGS% %INC% ..\..\navigation\flood_nav\tests\test_flood_nav.c ^
   ..\..\navigation\flood_nav\flood_nav.c -o test_flood_nav.exe -lm || goto :fail
