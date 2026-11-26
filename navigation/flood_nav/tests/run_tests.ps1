@@ -7,7 +7,7 @@ $floodExe = Join-Path $floodOutputDir 'test_flood_nav.exe'
 $floodSource = Join-Path $floodTestDir '..\flood_nav.c'
 $floodInclude = Join-Path $floodTestDir '..'
 $floodTest = Join-Path $floodTestDir 'test_flood_nav.c'
-& $Compiler '-std=c11' '-Wall' '-Wextra' '-Werror' '-Wpedantic' '-Wconversion' '-Wshadow' '-O2' "-I$floodInclude" $floodSource $floodTest '-o' $floodExe
+& $Compiler '-std=c11' '-Wall' '-Wextra' '-Werror' '-Wpedantic' '-Wconversion' '-Wshadow' '-O1' "-I$floodInclude" $floodSource $floodTest '-o' $floodExe
 if ($LASTEXITCODE -ne 0) { throw 'Independent module compilation failed.' }
 $floodStdout = Join-Path $floodOutputDir 'stdout.txt'
 $floodStderr = Join-Path $floodOutputDir 'stderr.txt'

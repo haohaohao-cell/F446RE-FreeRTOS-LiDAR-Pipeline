@@ -32,6 +32,7 @@ typedef struct {
     uint16_t cols;
     uint16_t rows;
     uint16_t cell_mm; /* Square cells; must be nonzero. */
+    uint16_t lookahead_mm; /* Farthest candidate cell center to track continuously. */
     flood_nav_cell_t start;
     flood_nav_cell_t goal;
     flood_nav_direction_t initial_heading; /* Actual vehicle heading at start. */
@@ -40,8 +41,10 @@ typedef struct {
 typedef struct {
     flood_nav_cell_t cell;
     flood_nav_direction_t heading;
-    uint8_t at_center; /* Exactly 0/1; caller establishes physical tolerance. */
-    uint8_t stopped;   /* Exactly 0/1; caller verifies wheel speed has settled. */
+    int32_t east_mm;  /* Continuous position relative to start-cell center. */
+    int32_t north_mm;
+    uint8_t at_goal_center; /* Caller verifies chassis-center target tolerance. */
+    uint8_t stopped;        /* Used only to report final completion. */
 } flood_nav_location_t;
 
 typedef struct {
@@ -50,16 +53,15 @@ typedef struct {
     int32_t east_mm;  /* Relative to START CELL CENTER; positive RIGHT/east. */
     int32_t north_mm; /* Relative to START CELL CENTER; positive UP/north. */
     uint8_t is_goal;
+    uint16_t unknown_edges; /* Provisional edges on the route to this target. */
 } flood_nav_step_t;
 
 typedef enum {
     FLOOD_NAV_READY = 0,
     FLOOD_NAV_NEED_LOCATION = 1,
-    FLOOD_NAV_WAIT_CENTER = 2,
-    FLOOD_NAV_WAIT_STOP = 3,
-    FLOOD_NAV_NEED_OBSERVATION = 4,
-    FLOOD_NAV_NO_PATH = 5,
-    FLOOD_NAV_FINISHED = 6,
+    FLOOD_NAV_NO_PATH = 2,
+    FLOOD_NAV_FINISHED = 3,
+    FLOOD_NAV_READY_UNVERIFIED = 4,
     FLOOD_NAV_ERR_ARGUMENT = -1,
     FLOOD_NAV_ERR_NOT_INITIALIZED = -2,
     FLOOD_NAV_ERR_BOUNDARY = -3
@@ -81,13 +83,16 @@ flood_nav_result_t flood_nav_observe(flood_nav_cell_t cell,
 
 flood_nav_result_t flood_nav_set_location(const flood_nav_location_t *location);
 
-/* Recomputes reverse BFS using OPEN and UNKNOWN edges, selects a strictly
- * decreasing distance, preferring heading for equal distances then N/E/S/W.
- * READY is the ONLY permission to execute the returned step. UNKNOWN next
- * edges return NEED_OBSERVATION with a candidate to inspect, never permission
- * to drive. Output is written only for READY or NEED_OBSERVATION.
- * Planning requires stopped at current cell center. FINISHED requires goal
- * center AND stopped, not merely entering the goal cell. No waiting or I/O.
+/* Recomputes reverse BFS using OPEN and UNKNOWN edges, then returns the farthest
+ * cell center on the decreasing-distance route within lookahead_mm and with a
+ * straight segment from the continuous position that crosses no known WALL.
+ * Transit does not require the vehicle to stop or pass through cell centers.
+ * READY means every crossed route edge is confirmed OPEN. READY_UNVERIFIED
+ * means the candidate crosses UNKNOWN edges. In either case the caller must
+ * gate the motion through lidar_guard before execution. FINISHED requires the
+ * chassis center at the goal-cell center and the vehicle stopped. Output is
+ * written for READY, READY_UNVERIFIED, and a non-finished goal-cell approach.
+ * Bounded BFS and grid traversal only; no waiting or I/O.
  */
 flood_nav_result_t flood_nav_next(flood_nav_step_t *out);
 

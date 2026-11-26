@@ -17,6 +17,7 @@ static unsigned long checks;
 static uint8_t truth[TEST_MAX][4];
 static int reference_distance[TEST_MAX];
 static unsigned int reference_queue[TEST_MAX];
+static flood_nav_config_t active_config;
 static uint32_t random_state = UINT32_C(0x3b9a71);
 static const int dc[4] = {0, 1, 0, -1};
 static const int dr[4] = {-1, 0, 1, 0};
@@ -33,6 +34,7 @@ static flood_nav_config_t config_of(uint16_t cols, uint16_t rows)
     config.cols = cols;
     config.rows = rows;
     config.cell_mm = 600U;
+    config.lookahead_mm = 600U;
     config.start.col = 1U;
     config.start.row = rows;
     config.goal.col = cols;
@@ -49,13 +51,24 @@ static flood_nav_cell_t cell_of(unsigned int index, unsigned int cols)
     return cell;
 }
 
+static flood_nav_result_t test_init(const flood_nav_config_t *config)
+{
+    flood_nav_result_t result = flood_nav_init(config);
+    if (result == FLOOD_NAV_READY) { active_config = *config; }
+    return result;
+}
+
 static void locate(flood_nav_cell_t cell, flood_nav_direction_t heading,
                    uint8_t center, uint8_t stopped)
 {
     flood_nav_location_t location = {0};
     location.cell = cell;
     location.heading = heading;
-    location.at_center = center;
+    location.east_mm = ((int32_t)cell.col - (int32_t)active_config.start.col)
+                       * (int32_t)active_config.cell_mm;
+    location.north_mm = ((int32_t)active_config.start.row - (int32_t)cell.row)
+                        * (int32_t)active_config.cell_mm;
+    location.at_goal_center = center;
     location.stopped = stopped;
     CHECK(flood_nav_set_location(&location) == FLOOD_NAV_READY);
 }
@@ -87,7 +100,7 @@ static void test_api_and_directions(void)
     CHECK(flood_nav_observe(config.start, FLOOD_NAV_NORTH, FLOOD_NAV_OPEN) == FLOOD_NAV_ERR_NOT_INITIALIZED);
     CHECK(flood_nav_set_location(&invalid) == FLOOD_NAV_ERR_NOT_INITIALIZED);
     CHECK(flood_nav_init(NULL) == FLOOD_NAV_ERR_ARGUMENT);
-    CHECK(flood_nav_init(&config) == FLOOD_NAV_READY);
+    CHECK(test_init(&config) == FLOOD_NAV_READY);
     CHECK(flood_nav_next(NULL) == FLOOD_NAV_ERR_ARGUMENT);
     CHECK(flood_nav_next(&step) == FLOOD_NAV_NEED_LOCATION);
     CHECK(memcmp(&step, &sentinel, sizeof(step)) == 0);
@@ -99,11 +112,11 @@ static void test_api_and_directions(void)
     CHECK(flood_nav_observe(config.start, FLOOD_NAV_SOUTH, FLOOD_NAV_UNKNOWN) == FLOOD_NAV_ERR_BOUNDARY);
     CHECK(flood_nav_observe(config.start, FLOOD_NAV_SOUTH, FLOOD_NAV_WALL) == FLOOD_NAV_READY);
     locate(config.start, config.initial_heading, 0U, 0U);
-    CHECK(flood_nav_next(&step) == FLOOD_NAV_WAIT_CENTER);
+    CHECK(flood_nav_next(&step) == FLOOD_NAV_READY_UNVERIFIED);
     locate(config.start, config.initial_heading, 1U, 0U);
-    CHECK(flood_nav_next(&step) == FLOOD_NAV_WAIT_STOP);
+    CHECK(flood_nav_next(&step) == FLOOD_NAV_READY_UNVERIFIED);
     locate(config.start, config.initial_heading, 1U, 1U);
-    CHECK(flood_nav_next(&step) == FLOOD_NAV_NEED_OBSERVATION);
+    CHECK(flood_nav_next(&step) == FLOOD_NAV_READY_UNVERIFIED);
     CHECK(step.direction == FLOOD_NAV_NORTH);
     CHECK(flood_nav_observe(config.start, step.direction, FLOOD_NAV_OPEN) == FLOOD_NAV_READY);
     CHECK(flood_nav_next(&step) == FLOOD_NAV_READY);
@@ -122,6 +135,9 @@ static void test_api_and_directions(void)
     config.cell_mm = 0U;
     CHECK(flood_nav_init(&config) == FLOOD_NAV_ERR_ARGUMENT);
     config = config_of(3U, 3U);
+    config.lookahead_mm = 0U;
+    CHECK(flood_nav_init(&config) == FLOOD_NAV_ERR_ARGUMENT);
+    config = config_of(3U, 3U);
     config.goal.col = 0U;
     CHECK(flood_nav_init(&config) == FLOOD_NAV_ERR_ARGUMENT);
     config.goal.col = 4U;
@@ -137,7 +153,7 @@ static void test_api_and_directions(void)
         config.goal.col = (uint16_t)(2 + dc[d]);
         config.goal.row = (uint16_t)(2 + dr[d]);
         config.initial_heading = (flood_nav_direction_t)d;
-        CHECK(flood_nav_init(&config) == FLOOD_NAV_READY);
+        CHECK(test_init(&config) == FLOOD_NAV_READY);
         locate(config.start, config.initial_heading, 1U, 1U);
         CHECK(flood_nav_observe(config.start, (flood_nav_direction_t)d, FLOOD_NAV_OPEN) == FLOOD_NAV_READY);
         CHECK(flood_nav_next(&step) == FLOOD_NAV_READY);
@@ -146,16 +162,16 @@ static void test_api_and_directions(void)
         CHECK(step.east_mm == dc[d] * 600 && step.north_mm == -dr[d] * 600);
         CHECK(step.is_goal == 1U);
         locate(config.goal, config.initial_heading, 0U, 0U);
-        CHECK(flood_nav_next(&step) == FLOOD_NAV_WAIT_CENTER);
+        CHECK(flood_nav_next(&step) == FLOOD_NAV_READY);
         locate(config.goal, config.initial_heading, 1U, 0U);
-        CHECK(flood_nav_next(&step) == FLOOD_NAV_WAIT_STOP);
+        CHECK(flood_nav_next(&step) == FLOOD_NAV_READY);
         locate(config.goal, config.initial_heading, 1U, 1U);
         step = sentinel;
         CHECK(flood_nav_next(&step) == FLOOD_NAV_FINISHED);
         CHECK(memcmp(&step, &sentinel, sizeof(step)) == 0);
     }
     config = config_of(1U, 1U);
-    CHECK(flood_nav_init(&config) == FLOOD_NAV_READY);
+    CHECK(test_init(&config) == FLOOD_NAV_READY);
     locate(config.start, FLOOD_NAV_NORTH, 1U, 1U);
     CHECK(flood_nav_next(&step) == FLOOD_NAV_FINISHED);
 }
@@ -164,18 +180,18 @@ static void test_symmetry_and_replanning(void)
 {
     flood_nav_config_t config = config_of(2U, 1U);
     flood_nav_step_t step;
-    CHECK(flood_nav_init(&config) == FLOOD_NAV_READY);
+    CHECK(test_init(&config) == FLOOD_NAV_READY);
     locate(config.start, FLOOD_NAV_EAST, 1U, 1U);
-    CHECK(flood_nav_next(&step) == FLOOD_NAV_NEED_OBSERVATION);
+    CHECK(flood_nav_next(&step) == FLOOD_NAV_READY_UNVERIFIED);
     /* Observe from the OTHER side; both directions must change. */
     CHECK(flood_nav_observe(config.goal, FLOOD_NAV_WEST, FLOOD_NAV_WALL) == FLOOD_NAV_READY);
     CHECK(flood_nav_next(&step) == FLOOD_NAV_NO_PATH);
     CHECK(flood_nav_observe(config.goal, FLOOD_NAV_WEST, FLOOD_NAV_OPEN) == FLOOD_NAV_READY);
     CHECK(flood_nav_next(&step) == FLOOD_NAV_READY);
     CHECK(flood_nav_observe(config.goal, FLOOD_NAV_WEST, FLOOD_NAV_UNKNOWN) == FLOOD_NAV_READY);
-    CHECK(flood_nav_next(&step) == FLOOD_NAV_NEED_OBSERVATION);
+    CHECK(flood_nav_next(&step) == FLOOD_NAV_READY_UNVERIFIED);
     config = config_of(2U, 2U);
-    CHECK(flood_nav_init(&config) == FLOOD_NAV_READY);
+    CHECK(test_init(&config) == FLOOD_NAV_READY);
     open_map(&config);
     locate(config.start, FLOOD_NAV_NORTH, 1U, 1U);
     CHECK(flood_nav_next(&step) == FLOOD_NAV_READY && step.direction == FLOOD_NAV_NORTH);
@@ -183,9 +199,78 @@ static void test_symmetry_and_replanning(void)
     CHECK(flood_nav_next(&step) == FLOOD_NAV_READY && step.direction == FLOOD_NAV_EAST);
     locate(config.start, FLOOD_NAV_EAST, 1U, 1U);
     CHECK(flood_nav_next(&step) == FLOOD_NAV_READY && step.direction == FLOOD_NAV_EAST);
-    CHECK(flood_nav_init(&config) == FLOOD_NAV_READY);
+    CHECK(test_init(&config) == FLOOD_NAV_READY);
     locate(config.start, FLOOD_NAV_EAST, 1U, 1U);
-    CHECK(flood_nav_next(&step) == FLOOD_NAV_NEED_OBSERVATION);
+    CHECK(flood_nav_next(&step) == FLOOD_NAV_READY_UNVERIFIED);
+}
+
+static void test_continuous_lookahead(void)
+{
+    flood_nav_config_t config = config_of(4U, 1U);
+    flood_nav_step_t step;
+    flood_nav_location_t location = {0};
+    CHECK(test_init(&config) == FLOOD_NAV_READY);
+    open_map(&config);
+    config.lookahead_mm = 2400U;
+    /* Reinitialize and restore edges to exercise a 3-cell lookahead. */
+    CHECK(test_init(&config) == FLOOD_NAV_READY);
+    open_map(&config);
+    location.cell = config.start;
+    location.heading = FLOOD_NAV_EAST;
+    location.east_mm = 200;
+    location.north_mm = 0;
+    CHECK(flood_nav_set_location(&location) == FLOOD_NAV_READY);
+    CHECK(flood_nav_next(&step) == FLOOD_NAV_READY);
+    CHECK(step.cell.col == 4U && step.cell.row == 1U);
+    CHECK(step.east_mm == 1800 && step.north_mm == 0);
+    CHECK(step.is_goal == 1U);
+    CHECK(step.unknown_edges == 0U);
+
+    /* An unknown straight corridor remains a provisional rolling target. */
+    config = config_of(4U, 1U);
+    config.lookahead_mm = 2400U;
+    CHECK(test_init(&config) == FLOOD_NAV_READY);
+    location.cell = config.start;
+    location.heading = FLOOD_NAV_EAST;
+    location.east_mm = 0;
+    location.north_mm = 0;
+    location.at_goal_center = 0U;
+    location.stopped = 0U;
+    CHECK(flood_nav_set_location(&location) == FLOOD_NAV_READY);
+    CHECK(flood_nav_next(&step) == FLOOD_NAV_READY_UNVERIFIED);
+    CHECK(step.cell.col == 4U && step.unknown_edges == 3U);
+
+    /* Keep the nearest route target when it lies beyond the lookahead radius. */
+    config = config_of(3U, 1U);
+    config.lookahead_mm = 100U;
+    CHECK(test_init(&config) == FLOOD_NAV_READY);
+    CHECK(flood_nav_observe(config.start, FLOOD_NAV_EAST, FLOOD_NAV_OPEN) == FLOOD_NAV_READY);
+    location.cell = config.start;
+    location.heading = FLOOD_NAV_EAST;
+    location.east_mm = 250;
+    location.north_mm = 0;
+    CHECK(flood_nav_set_location(&location) == FLOOD_NAV_READY);
+    CHECK(flood_nav_next(&step) == FLOOD_NAV_READY);
+    CHECK(step.cell.col == 2U);
+
+    /* Flood Fill routes around a wall, but lookahead may not cut through it. */
+    config = config_of(3U, 2U);
+    config.start.col = 1U;
+    config.start.row = 2U;
+    config.goal.col = 3U;
+    config.goal.row = 2U;
+    config.lookahead_mm = 3000U;
+    CHECK(test_init(&config) == FLOOD_NAV_READY);
+    open_map(&config);
+    CHECK(flood_nav_observe(config.start, FLOOD_NAV_EAST, FLOOD_NAV_WALL) == FLOOD_NAV_READY);
+    location.cell = config.start;
+    location.heading = FLOOD_NAV_NORTH;
+    location.east_mm = 0;
+    location.north_mm = 0;
+    CHECK(flood_nav_set_location(&location) == FLOOD_NAV_READY);
+    CHECK(flood_nav_next(&step) == FLOOD_NAV_READY);
+    CHECK(step.cell.col == 1U && step.cell.row == 1U);
+    CHECK(step.direction == FLOOD_NAV_NORTH);
 }
 
 /* Independent reverse BFS in row/column arithmetic, against a truth graph. */
@@ -260,7 +345,7 @@ static void test_reference_maps(void)
         unsigned int i;
         build_truth(&config, 0U);
         reference_bfs(&config);
-        CHECK(flood_nav_init(&config) == FLOOD_NAV_READY);
+        CHECK(test_init(&config) == FLOOD_NAV_READY);
         for (i = 0U; i < count; i++) { reveal(&config, cell_of(i, config.cols)); }
         for (i = 0U; i < count; i++) {
             flood_nav_step_t step;
@@ -300,10 +385,11 @@ static void test_online_and_maximum(void)
             config.goal.col = 1U;
             config.goal.row = config.rows;
             config.cell_mm = UINT16_MAX;
+            config.lookahead_mm = UINT16_MAX;
         }
         current = config.start;
         build_truth(&config, maximum);
-        CHECK(flood_nav_init(&config) == FLOOD_NAV_READY);
+        CHECK(test_init(&config) == FLOOD_NAV_READY);
         for (steps = 0U; steps < limit; steps++) {
             flood_nav_step_t step;
             unsigned int index;
@@ -331,7 +417,7 @@ static void test_online_and_maximum(void)
     {
         flood_nav_config_t config = config_of(FLOOD_NAV_MAX_COLS, FLOOD_NAV_MAX_ROWS);
         flood_nav_step_t step;
-        CHECK(flood_nav_init(&config) == FLOOD_NAV_READY);
+        CHECK(test_init(&config) == FLOOD_NAV_READY);
         open_map(&config); /* Entire BFS queue capacity is exercised. */
         locate(config.start, FLOOD_NAV_NORTH, 1U, 1U);
         CHECK(flood_nav_next(&step) == FLOOD_NAV_READY);
@@ -342,6 +428,7 @@ int main(void)
 {
     test_api_and_directions();
     test_symmetry_and_replanning();
+    test_continuous_lookahead();
     test_reference_maps();
     test_online_and_maximum();
     printf("PASS: %lu checks; 100 reference maps, 21 online runs, maximum 32x32 snake.\n", checks);
