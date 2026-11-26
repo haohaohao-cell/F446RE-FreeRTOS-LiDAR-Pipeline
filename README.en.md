@@ -105,7 +105,7 @@ work is on the seam:
 | `Core/Src/lidar.c`, `Core/Inc/lidar.h` | **added** per-beam timestamps + `lidar_get_scan_aged()`: a rolling map cannot tell "empty" from "two revolutions old", and that distinction is the guard's whole input |
 | `Core/Src/bt_protocol.c`, `Core/Inc/bt_protocol.h` | **added** `CMD_TYPE_MAZE` and `M [col row]` (the message stays 8 bytes; the cell numbers reuse the x/y fields) |
 | `Core/Src/app_rtos.c`, `Core/Inc/app_rtos.h` | two event bits, the guard gate in the controller, `maze_run()` in PathGen, the new 1 Hz/OLED fields, two bigger stacks |
-| `.cproject` | `navigation` added to the Debug/Release source entries and include paths |
+| `.cproject` | both `navigation/` module folders added to the Debug/Release source entries (`excluding="tests"`) and include paths |
 | `tools/bt_run.ps1`, `demo/demo_4..5`, `tools/host_tests/` | `-Maze` switch, two double-click scripts, the adapter test and both component suites in the one runner |
 
 ---
@@ -344,7 +344,7 @@ demo\demo_0_stop.cmd          :: S (also aborts a maze run immediately)
 
 :: command line equivalents
 tools\bt_run.cmd "0 1400"     :: zero + drive, one call (negative targets: keep the quotes)
-tools\bt_run.cmd -Maze "2 1"  :: zero + maze mode to cell (2,1)
+tools\maze_run.cmd "2 1"     :: zero + maze mode to cell (2,1)
 tools\bt_send.cmd "M 3 2"     :: single command (no Z: continues from the current pose)
 tools\bt_send.cmd "S"         :: single command
 tools\bt_link_check.cmd       :: prove the link (prints bytes/s, 0 B/s = dead)

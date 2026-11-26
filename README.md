@@ -86,7 +86,7 @@ PID 闭环，到点自己停。激光流水线、OLED 面板和二进制遥测**
 | `Core/Src/lidar.c`、`Core/Inc/lidar.h` | **新增**每束时间戳 + `lidar_get_scan_aged()`：滚动图分不清"空"和"两圈前的旧值"，这个函数是判定的前提 |
 | `Core/Src/bt_protocol.c`、`Core/Inc/bt_protocol.h` | **新增** `CMD_TYPE_MAZE` 与 `M [列 行]` 语法（`cmd_msg_t` 仍是 8 字节，格子号复用 x/y 字段） |
 | `Core/Src/app_rtos.c`、`Core/Inc/app_rtos.h` | 两个事件位、控制器里的防撞门、PathGen 里的 `maze_run()`、1 Hz/OLED 新增字段、两个栈加大 |
-| `.cproject` | `navigation` 加进 Debug/Release 的 source entry 与 include path |
+| `.cproject` | `navigation` 的两个模块目录加进 Debug/Release 的 source entry（`excluding="tests"`）与 include path |
 | `tools/bt_run.ps1`、`demo/demo_4..5`、`tools/host_tests/` | `-Maze` 开关、两个双击脚本、适配层测试 + 两个组件测试并进统一入口 |
 
 ---
@@ -253,8 +253,11 @@ text    data     bss
 115064    96   66480
 ```
 
-`navigation/` 已经进了固件构建（`.cproject` 的 Debug/Release 各加了一条 source entry 和两条
-include path）。RAM 里多出来的是 `flood_nav` 的 8 KB 地图工作区 + 防撞的 360 束快照；
+`navigation/` 已经进了固件构建（`.cproject` 的 Debug/Release 各加了两条 source entry 和两条
+include path）。**tests 子目录用 `excluding="tests"` 排除了**：它们各有一个 `main`，被链进固件
+会直接重复定义。这条已经验证过——用 CubeIDE 的 headless build 重新生成 makefile，`sources.mk`
+里只有 `navigation/flood_nav` 和 `navigation/lidar_guard` 两个目录，镜像同样是 115 064 B。
+RAM 里多出来的是 `flood_nav` 的 8 KB 地图工作区 + 防撞的 360 束快照；
 66 480 B 的 bss 里有 32 768 B 是 FreeRTOS 堆，静态区约 33.7 KB / 128 KB。
 
 主机侧单元测试（不需要硬件，任意主机 C 编译器）：
@@ -305,7 +308,7 @@ demo\demo_0_stop.cmd          :: S 急停（迷宫跑着也立刻停）
 
 :: 命令行等价物
 tools\bt_run.cmd "0 1400"            :: 清零 + 走，一条命令（负坐标要带引号）
-tools\bt_run.cmd -Maze "2 1"         :: 清零 + 迷宫模式去格子 (2,1)
+tools\maze_run.cmd "2 1"             :: 清零 + 迷宫模式去格子 (2,1)
 tools\bt_send.cmd "M 3 2"            :: 单条命令（不加 Z 的话就是接着当前位姿跑）
 tools\bt_send.cmd "S"                :: 单条命令
 tools\bt_link_check.cmd              :: 证明链路通（打印字节率，0 B/s = 死了）
