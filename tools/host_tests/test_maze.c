@@ -247,6 +247,58 @@ static void test_observe(void)
 }
 
 /* ------------------------------------------------------------------------- */
+/* 4b. the field the project actually runs in: 5x5, 700 mm, real walls      */
+/* ------------------------------------------------------------------------- */
+/* The shipped 3x3 cross is a teaching field whose walls are pre-seeded from
+ * MAZE_CROSS_COL/ROW.  A 5x5 is a DIFFERENT field: nothing is pre-seeded, and
+ * every edge has to come from the LiDAR.  These checks exist because the
+ * observer used to gate on "is this cell on the cross?", which is a property of
+ * the 3x3 layout only - so a 5x5 could not learn its map at all. */
+static void five_by_five_cfg(flood_nav_config_t *cfg)
+{
+  memset(cfg, 0, sizeof(*cfg));
+  cfg->cols = 5U;
+  cfg->rows = 5U;
+  cfg->cell_mm = (uint16_t)MAZE_CELL_MM;
+  cfg->lookahead_mm = (uint16_t)MAZE_LOOKAHEAD_MM;
+  cfg->start.col = 1U;
+  cfg->start.row = 5U;
+  cfg->goal.col = 5U;
+  cfg->goal.row = 1U;
+  cfg->initial_heading = FLOOD_NAV_NORTH;
+}
+
+static void test_observe_5x5(void)
+{
+  flood_nav_config_t cfg;
+  pose_t pose;
+  uint16_t submitted;
+
+  /* Cell (4,4) is neither on column 2 nor on row 2, i.e. outside the old
+   * "cross".  With start (1,5) and heading N, map (east,north) == pose (x,y):
+   *   east = (4-1)*700 = 2100, north = (5-4)*700 = 700. */
+  five_by_five_cfg(&cfg);
+  check(maze_begin(&cfg) == 0, "5x5 config accepted");
+
+  pose = make_pose(2100.0f, 700.0f, 90.0f, 0.0f, 0.0f);
+
+  /* A wall right in front of a cell that is nowhere near the old cross. */
+  fill_scan(350U, 1U, 0U);
+  submitted = maze_observe_scan(&pose, scan_dist, scan_age, scan_ret);
+  printf("5x5 observe (wall in a corner cell): submitted=%u\n", (unsigned)submitted);
+  check(submitted > 0U, "5x5: an edge outside the old cross is observable at all");
+
+  /* Open floor must be learnable in the same place: without it the planner can
+   * never grow a route beyond the pre-seeded 3x3 shape. */
+  five_by_five_cfg(&cfg);
+  check(maze_begin(&cfg) == 0, "5x5 config accepted again");
+  fill_scan(5000U, 1U, 0U);
+  submitted = maze_observe_scan(&pose, scan_dist, scan_age, scan_ret);
+  printf("5x5 observe (open, same cell): submitted=%u\n", (unsigned)submitted);
+  check(submitted > 0U, "5x5: a free edge is observable outside the old cross");
+}
+
+/* ------------------------------------------------------------------------- */
 /* 5. wheel RPM -> the units the guard speaks                               */
 /* ------------------------------------------------------------------------- */
 static void test_motion(void)
@@ -349,6 +401,7 @@ int main(void)
   test_west_run();
   test_mid_cell();
   test_observe();
+  test_observe_5x5();
   test_motion();
   test_guard();
   test_config();

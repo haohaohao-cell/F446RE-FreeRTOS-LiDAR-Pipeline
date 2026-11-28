@@ -164,6 +164,49 @@ static uint8_t maze_in_cross(flood_nav_cell_t cell)
   return ((cell.col == MAZE_CROSS_COL) || (cell.row == MAZE_CROSS_ROW)) ? 1U : 0U;
 }
 
+/* One bit per (row, direction, column): row -> 4 bytes, one byte per direction,
+ * bit (col - 1) inside it.  32 x 32 x 4 bits = 128 bytes.
+ *
+ * WHY A BITMAP AND NOT "IS THE CELL ON THE CROSS"
+ * -----------------------------------------------
+ * The observer used to skip every edge whose two cells were not both on the
+ * cross, as a way of protecting the pre-seeded field layout from a 5 m ray that
+ * would otherwise "confirm OPEN" over the open floor beyond the tape.  That
+ * test is a property of the 3x3 teaching field: MAZE_CROSS_COL/ROW are literal
+ * 2s, so on the 5x5 the project actually runs in, every edge outside column 2
+ * and row 2 was silently dropped and the map could never be learned at all
+ * (tools/host_tests/test_maze.c: test_observe_5x5()).
+ *
+ * So the gate is now exactly what it always meant: "the field layout already
+ * decided this edge".  Nothing else is protected, and a grid that seeds nothing
+ * (any size other than the shipped cross) can learn every edge it sees.
+ *
+ * The column has to be in the index, not just the row: a first version kept 4
+ * bits per row and immediately marked the start cell's corridor edge too,
+ * because some other cell in the same row was seeded.  That is what
+ * test_observe() caught. */
+static uint8_t s_seeded_edge[FLOOD_NAV_MAX_ROWS][4];
+
+static void maze_seed_mark(flood_nav_cell_t cell, unsigned int d)
+{
+  if ((cell.row < 1U) || (cell.row > FLOOD_NAV_MAX_ROWS) ||
+      (cell.col < 1U) || (cell.col > FLOOD_NAV_MAX_COLS) || (d > 3U))
+  {
+    return;
+  }
+  s_seeded_edge[cell.row - 1U][d] |= (uint8_t)(1U << (cell.col - 1U));
+}
+
+static uint8_t maze_seed_marked(flood_nav_cell_t cell, unsigned int d)
+{
+  if ((cell.row < 1U) || (cell.row > FLOOD_NAV_MAX_ROWS) ||
+      (cell.col < 1U) || (cell.col > FLOOD_NAV_MAX_COLS) || (d > 3U))
+  {
+    return 0U;
+  }
+  return ((s_seeded_edge[cell.row - 1U][d] & (uint8_t)(1U << (cell.col - 1U))) != 0U) ? 1U : 0U;
+}
+
 /* Wall off every edge that leaves the cross, so the planner cannot cut a
  * diagonal across the four corner cells - which are outside the tape and lead
  * straight off the field.  Corridor edges are left UNKNOWN on purpose: the
@@ -176,6 +219,11 @@ static void maze_seed_field(void)
 {
   uint16_t row;
   uint16_t col;
+
+  /* Nothing is protected until this function says so.  A grid other than the
+   * shipped cross therefore leaves the bitmap empty and every edge observable,
+   * which is what a real maze needs. */
+  memset(s_seeded_edge, 0, sizeof(s_seeded_edge));
 
   if ((s_maze.cfg.cols != MAZE_DEFAULT_COLS) ||
       (s_maze.cfg.rows != MAZE_DEFAULT_ROWS) ||
@@ -212,6 +260,11 @@ static void maze_seed_field(void)
         {
           (void)flood_nav_observe(cell, (flood_nav_direction_t)d,
                                   FLOOD_NAV_WALL);
+          /* BOTH sides: the observer walks every cell and every direction, so
+           * marking only the inside would let the outside cell rewrite the
+           * edge on the very next scan. */
+          maze_seed_mark(cell, d);
+          maze_seed_mark(neighbour, (d + 2U) & 3U);
         }
       }
     }
@@ -500,15 +553,16 @@ uint16_t maze_observe_scan(const pose_t *pose, const uint16_t *dist_mm,
     {
       continue;   /* perimeter edge: no cell behind it to confirm */
     }
-    if ((maze_in_cross(cell) == 0U) || (maze_in_cross(neighbour) == 0U))
+    if (maze_seed_marked(cell, d) != 0U)
     {
       /* The field layout already decided this edge (maze_seed_field).  A 5 m
        * ray over the open floor beyond the tape would happily "confirm" it
        * OPEN and send the car off the field, so the field layout wins: the
-       * LiDAR may only refine edges the map deliberately left UNKNOWN. */
+       * LiDAR may only refine edges the map deliberately left UNKNOWN.
+       * See s_seeded_edge for why this is a bitmap and not "is the cell on
+       * the cross". */
       continue;
     }
-
     /* Midpoint of this edge, relative to the start cell centre (the frame
      * flood_nav uses). */
     mx = (((float)cell.col - (float)s_maze.cfg.start.col) * cell_mm) +
