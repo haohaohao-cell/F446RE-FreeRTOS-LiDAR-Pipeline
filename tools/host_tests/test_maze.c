@@ -417,6 +417,28 @@ static void test_guard(void)
   r = maze_guard_evaluate(&pose, 5000.0f, 0.0f, scan_dist, scan_age, scan_ret, 1004U);
   check(r == (int32_t)LIDAR_GUARD_ERR_ARGUMENT, "a request above the speed limit is rejected");
 
+  /* ---- self-occlusion pre-filter (2026-11-28) ---------------------------
+   * The sensor sees the robot's own bracket at 81-94 mm.  Those returns are
+   * inside MAZE_BODY_RADIUS_MM, so feeding them as obstacles vetoed every
+   * motion in every direction and the car could not drive at all. */
+  fill_scan(90U, 1U, 0U);
+  r = maze_guard_evaluate(&pose, 120.0f, 0.0f, scan_dist, scan_age, scan_ret, 1005U);
+  check(r == (int32_t)LIDAR_GUARD_ALLOW,
+        "own chassis at 90 mm -> ALLOW (inside the body shell, not an obstacle)");
+
+  fill_scan(119U, 1U, 0U);
+  r = maze_guard_evaluate(&pose, 120.0f, 0.0f, scan_dist, scan_age, scan_ret, 1006U);
+  check(r == (int32_t)LIDAR_GUARD_ALLOW, "119 mm is still inside the self shell");
+
+  fill_scan(200U, 1U, 0U);
+  r = maze_guard_evaluate(&pose, 120.0f, 0.0f, scan_dist, scan_age, scan_ret, 1007U);
+  check(r == (int32_t)LIDAR_GUARD_STOP_OBSTACLE,
+        "a real 200 mm obstacle still stops the car (the filter is not a bypass)");
+
+  /* The next block below deliberately reuses the scan left in the buffers, so
+   * restore the clear one this test arrived with. */
+  fill_scan(5000U, 1U, 0U);
+
   /* The last call published nothing usable; publish an ALLOW and read it. */
   r = maze_guard_evaluate(&pose, 120.0f, 0.0f, scan_dist, scan_age, scan_ret, 2000U);
   check(r == (int32_t)LIDAR_GUARD_ALLOW, "clear scan -> ALLOW again");

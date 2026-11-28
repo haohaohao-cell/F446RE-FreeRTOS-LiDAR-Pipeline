@@ -275,6 +275,21 @@ void maze_note_guard_us(uint32_t us); /* measured evaluation time          */
  * batteries; this cap only stops a pathological ping-pong. */
 #define MAZE_MAX_ABANDONS  12U
 
+/* Returns closer than this are the robot itself, not the world.
+ *
+ * The LiDAR is mounted inside the chassis and sees its own bracket, screws and
+ * ribbon cable at 81-94 mm (measured 2026-11-28 with tools/scan_dump.cmd).
+ * MAZE_BODY_RADIUS_MM is 100, so anything nearer than that comes from inside
+ * the volume the robot already occupies and carries nothing a collision gate
+ * can act on.  120 = body radius + the module's clearance: a thin shell just
+ * outside the car.
+ *
+ * Consequence, recorded on purpose: a GENUINE external obstacle closer than
+ * 120 mm is invisible to the gate.  That is acceptable because the gate decides
+ * at ~150 mm and stops the car well before anything is that close - but it is a
+ * blind zone and it belongs in the documentation, not in someone's memory. */
+#define MAZE_SELF_RANGE_MM  120.0f
+
 /* A leg was abandoned because the collision guard refused the motion.  Records
  * that edge as a wall so the next plan routes around it, and counts refusals per
  * cell.  Returns 1 when this refusal sealed the cell (all four edges walled), so

@@ -827,14 +827,31 @@ int32_t maze_guard_evaluate(const pose_t *pose, float req_v_mm_s,
      * one-line fix if a left-hand obstacle is reported as a right-hand one. */
     uint32_t gun = (MAZE_LIDAR_CW != 0) ? ((LIDAR_GUARD_BINS - i) % LIDAR_GUARD_BINS) : i;
 
-    if ((has_return[i] != 0U) && (dist_mm[i] != 0U))
+    if ((has_return[i] != 0U) && (dist_mm[i] != 0U) &&
+        ((float)dist_mm[i] >= MAZE_SELF_RANGE_MM))
     {
       s_guard_scan.state[gun] = (uint8_t)LIDAR_GUARD_HIT;
       s_guard_scan.range_mm[gun] = (float)dist_mm[i];
     }
     else
     {
-      /* No echo: CLEAR with an assumed free range (maze.h section 3a). */
+      /* No echo, OR an echo from inside the shell the robot already occupies.
+       *
+       * WHY THE SECOND CASE IS GROUPED WITH "NO ECHO" (2026-11-28)
+       * ---------------------------------------------------------
+       * The sensor sits inside the chassis and sees its own bracket, screws and
+       * ribbon cable at 81-94 mm.  Those returns are closer than
+       * MAZE_BODY_RADIUS_MM (100), i.e. they come from inside the volume the
+       * robot already fills, so they carry nothing a collision gate can act on:
+       * by the time something external is that close, contact has happened.
+       * Feeding them as HIT made the guard veto EVERY motion in EVERY
+       * direction, and the car could not drive at all.
+       *
+       * They are therefore handled exactly like a no-return bin - CLEAR with
+       * the assumed free range of maze.h section 3a - so the component keeps
+       * its normal behaviour for everything the robot can actually hit.  This
+       * is scan pre-processing (brief section 5a) in the ADAPTER; do not "fix"
+       * it by widening body_radius and do not edit lidar_guard. */
       s_guard_scan.state[gun] = (uint8_t)LIDAR_GUARD_CLEAR;
       s_guard_scan.range_mm[gun] = MAZE_NORETURN_FREE_MM;
       no_return++;
