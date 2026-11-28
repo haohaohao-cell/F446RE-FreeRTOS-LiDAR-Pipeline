@@ -22,8 +22,10 @@ FRAME (Core/Src/telemetry.c, Core/Inc/telemetry.h):
 Usage:
     python scan_dump.py --port COM10 --frames 5
     python scan_dump.py --port COM10 --sectors 24
+    python scan_dump.py --port COM10 --save a.json      # raw bins for later
 """
 import argparse
+import json
 import statistics
 import sys
 
@@ -87,6 +89,8 @@ def main():
     ap.add_argument("--frames", type=int, default=5)
     ap.add_argument("--sectors", type=int, default=24,
                     help="how many angular sectors to summarise (24 = 15 deg)")
+    ap.add_argument("--save", default="",
+                    help="write the last frame's raw bins to this JSON file")
     args = ap.parse_args()
 
     try:
@@ -137,6 +141,11 @@ def main():
 
     win = [d for d in dist if d > 0]
     print(f"\nall returns: median {statistics.median(win):.0f} mm, min {min(win)} mm, max {max(win)} mm")
+
+    if args.save:
+        with open(args.save, "w", encoding="utf-8") as f:
+            json.dump({"heading": heading, "gz": gz, "x": x, "y": y, "dist": dist}, f)
+        print(f"saved {n} bins -> {args.save}")
     return 0
 
 
