@@ -123,6 +123,43 @@ static volatile float guard_req_w_dps;
  * instead of every 10 ms. */
 static uint8_t guard_block_reported;
 
+/* Who armed the collision guard: 0 = nothing running, 1 = maze_run().
+ *
+ * WHY THIS EXISTS (2026-11-28)
+ * ----------------------------
+ * 'G' used to run entirely outside the LiDAR guard, and that hole is what let
+ * a 1.4 m run drive into a wall: the guard would have stopped the car about
+ * 275 mm short.  'G' now arms the same guard, so the control task can no
+ * longer assume "guard armed" means "a maze run is in progress" - and it must
+ * NOT disarm on going idle while a maze run is merely between two legs.
+ * One owner (this variable) tells the two cases apart. */
+static volatile uint8_t guard_run_owner;
+
+/* Block until the LiDAR has published a verdict at least once, or give up
+ * after MAZE_GUARD_WARMUP_MS.  Shared by maze_run() and the 'G' path so both
+ * modes start from the same state: without it the control task's very first
+ * cycle sees "no verdict since arming" (age = never) and vetoes before the
+ * sensor had any chance to speak.  Runs in the PathGen task, which is below
+ * the 100 ms LiDAR cadence and does nothing else while a path is being
+ * accepted. */
+static void guard_wait_first_verdict(const char *what)
+{
+  uint32_t warm_start = osKernelGetTickCount();
+  uint32_t verdict_age = 0xFFFFFFFFU;
+
+  while (verdict_age > MAZE_GUARD_MAX_AGE_MS)
+  {
+    if ((uint32_t)(osKernelGetTickCount() - warm_start) > MAZE_GUARD_WARMUP_MS)
+    {
+      dbg_printf("[guard] no LiDAR verdict after %lu ms: %s will be refused\r\n",
+                 (unsigned long)MAZE_GUARD_WARMUP_MS, what);
+      break;
+    }
+    osDelay(APP_PERIOD_SLOW_MS);
+    (void)maze_guard_last(HAL_GetTick(), &verdict_age);
+  }
+}
+
 /* ========================================================================== */
 /* task attributes                                                            */
 /* ========================================================================== */
@@ -545,11 +582,14 @@ static void pid_motor_task(void *argument)
         guard_req_v_mm_s = req_v;
         guard_req_w_dps = req_w;
 
-        /* ---- collision gate (maze runs only) -----------------------------
-         * Disarmed outside a maze run, so 'G' keeps the exact behaviour it had
-         * before the guard existed.  While armed, a verdict that is older than
-         * MAZE_GUARD_MAX_AGE_MS is not permission - it is silence (LiDAR
-         * stopped, stream lost, task starved) - and silence means stop. */
+        /* ---- collision gate (every motion mode) --------------------------
+         * 2026-11-28: this used to be armed by 'M' only, on the reasoning that
+         * 'G' should keep the exact behaviour it had before the guard existed.
+         * A 'G 0 1400' then drove into a wall at full speed.  Both modes now
+         * arm it, so an unguarded waypoint follower no longer exists.  While
+         * armed, a verdict older than MAZE_GUARD_MAX_AGE_MS is not permission -
+         * it is silence (LiDAR stopped, stream lost, task starved) - and
+         * silence means stop. */
         if (maze_guard_armed() != 0U)
         {
           uint32_t g_age = 0xFFFFFFFFU;
@@ -564,7 +604,7 @@ static void pid_motor_task(void *argument)
               guard_block_reported = 1U;
               maze_note_blocked();
               (void)osEventFlagsSet(evt_nav, APP_NAV_EVT_BLOCKED);
-              dbg_printf("[maze] guard veto: result %d age %lu ms -> stopped\r\n",
+              dbg_printf("[guard] veto: result %d age %lu ms -> stopped\r\n",
                          (int)g, (unsigned long)g_age);
             }
           }
@@ -609,6 +649,15 @@ static void pid_motor_task(void *argument)
            * still-measured speed, which is exactly what the module documents. */
           guard_req_v_mm_s = 0.0f;
           guard_req_w_dps = 0.0f;
+
+          /* A veto ends a 'G' run for good, and the "ran out of waypoints"
+           * branch cannot release the guard from here (stopped is already 1),
+           * so do it now - otherwise the guard would stay armed with the car
+           * parked, which also keeps the panel's config page locked out. */
+          if (guard_run_owner == 0U)
+          {
+            maze_guard_arm(0U);
+          }
         }
       }
       else if (stopped == 0U)
@@ -618,6 +667,15 @@ static void pid_motor_task(void *argument)
         stopped = 1U;
         guard_req_v_mm_s = 0.0f;
         guard_req_w_dps = 0.0f;
+
+        /* A 'G' run ends exactly here (nothing consumes LEG_DONE in that mode),
+         * so this is the one place that can release a guard armed by 'G'.
+         * A maze run must stay armed between its legs, which is why the owner
+         * has to be asked instead of disarming unconditionally. */
+        if (guard_run_owner == 0U)
+        {
+          maze_guard_arm(0U);
+        }
       }
     }
 
@@ -864,31 +922,15 @@ static void maze_run(const cmd_msg_t *start)
 
   (void)osEventFlagsClear(evt_nav, APP_NAV_EVT_BLOCKED | APP_NAV_EVT_LEG_DONE);
   guard_block_reported = 0U;
+  guard_run_owner = 1U;
   maze_guard_arm(1U);
 
-  /* ---- wait for the guard's first fresh verdict --------------------------
-   * Without this the very first 10 ms cycle after the leg is pushed would find
-   * "no verdict" (the guard has not evaluated since it was armed) and veto the
-   * run before the LiDAR had any chance to speak.  A full revolution at 10 Hz
-   * is 100 ms, so one second is a generous ceiling for "the sensor is alive".
-   * If it expires, the first motion is refused for the right reason: no data. */
-  {
-    uint32_t warm_start = osKernelGetTickCount();
-    uint32_t verdict_age = 0xFFFFFFFFU;
-
-    while (verdict_age > MAZE_GUARD_MAX_AGE_MS)
-    {
-      if ((uint32_t)(osKernelGetTickCount() - warm_start) > MAZE_GUARD_WARMUP_MS)
-      {
-        dbg_printf("[maze] no LiDAR verdict after %lu ms: the first leg will be refused\r\n",
-                   (unsigned long)MAZE_GUARD_WARMUP_MS);
-        break;
-      }
-      osDelay(APP_PERIOD_SLOW_MS);
-      (void)maze_guard_last(HAL_GetTick(), &verdict_age);
-    }
-    guard_block_reported = 0U;
-  }
+  /* Wait for the guard's first fresh verdict before the first leg is pushed.
+   * See guard_wait_first_verdict() for why; one second is a generous ceiling
+   * for "the sensor is alive".  If it expires the first motion is refused for
+   * the right reason: no data. */
+  guard_wait_first_verdict("the first leg");
+  guard_block_reported = 0U;
 
   for (;;)
   {
@@ -998,8 +1040,9 @@ static void maze_run(const cmd_msg_t *start)
     waited_ms = 0U;   /* LEG_DONE: plan the next one */
   }
 
-  /* Disarm before returning: from here on the 'G' path must be untouched by
-   * the guard again. */
+  /* Disarm before returning: from here on no mode is driving on a guard that
+   * belongs to a run which has already ended. */
+  guard_run_owner = 0U;
   maze_guard_arm(0U);
   guard_req_v_mm_s = 0.0f;
   guard_req_w_dps = 0.0f;
@@ -1064,6 +1107,17 @@ static void path_task(void *argument)
         continue;
       }
 
+      /* 'G' is guarded from 2026-11-28 (it was not, and a 1.4 m run drove into
+       * a wall).  Arm first and wait for a verdict, exactly like a maze leg:
+       * arming without waiting would make the control task veto on its first
+       * cycle simply because no verdict exists yet.  Nothing is armed here if
+       * the path does not fit, because that case returned above. */
+      (void)osEventFlagsClear(evt_nav, APP_NAV_EVT_BLOCKED);
+      guard_block_reported = 0U;
+      maze_guard_arm(1U);
+      guard_wait_first_verdict("the 'G' run");
+      guard_block_reported = 0U;
+
       /* A new target replaces the old one entirely.  The queue is filled FIRST
        * and the notification is raised afterwards, so the PID task can never
        * wake up to "new path" and find Q_Path still empty (it is the higher
@@ -1114,6 +1168,11 @@ static void path_task(void *argument)
       (void)osMessageQueueReset(q_path);
       (void)osEventFlagsSet(evt_nav, APP_NAV_EVT_STOP);
       path_note_aborted();
+      /* An explicit stop ends whatever owned the guard.  The control task also
+       * disarms when it runs out of waypoints, but that branch does not run if
+       * the car was already stopped, so a stop must release it here too. */
+      guard_run_owner = 0U;
+      maze_guard_arm(0U);
       dbg_printf("[nav] STOP: Q_Path cleared, PWM to 0\r\n");
     }
     else if (cmd.type == (uint8_t)CMD_TYPE_ZERO)
@@ -1126,6 +1185,8 @@ static void path_task(void *argument)
       (void)osMessageQueueReset(q_path);
       (void)osEventFlagsSet(evt_nav, APP_NAV_EVT_STOP);
       path_note_aborted();
+      guard_run_owner = 0U;
+      maze_guard_arm(0U);
       g_pose_reset_req = 1U;
       dbg_printf("[nav] ZERO: Q_Path cleared, pose + encoders will zero\r\n");
     }
