@@ -292,7 +292,7 @@ text    data     bss
 ```cmd
 tools\banner.cmd            :: SWD 复位 + 打印开机信息（不烧录）
 tools\flash_and_monitor.cmd :: 烧录 + 校验 + 抓 15 s
-tools\serial_console.cmd    :: 实时 1 Hz 终端，按键 s/g/f/b/l/r/x/c/e/i/d/k/m/h
+tools\serial_console.cmd    :: 实时 1 Hz 终端，按键 s/g/f/b/l/r/x/c/e/i/d/k/m/u/h
 tools\console_key.cmd "d"   :: 脚本化发单键并落日志（"c:400,e:300,f:1500,e:600"）
 tools\scan_dump.cmd         :: 读蓝牙遥测，打印 360 束距离表（离线诊断，只读）
 ```

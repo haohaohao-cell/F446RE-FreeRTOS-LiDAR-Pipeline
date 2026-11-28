@@ -135,6 +135,22 @@ static uint8_t guard_block_reported;
  * One owner (this variable) tells the two cases apart. */
 static volatile uint8_t guard_run_owner;
 
+/* FOR BENCH AND FIELD DEBUGGING ONLY: while this is set the collision guard is
+ * not armed, which means the car will drive into walls.
+ *
+ * It exists because on 2026-11-28 the guard refused every motion - it was
+ * seeing the robot's own bracket at 81-94 mm - which left no way to exercise
+ * anything else in the pipeline (planning, tracking, observation, replanning).
+ *
+ * Deliberately NOT a silent bypass:
+ *   - defaults to 0 and lives in .bss, so every reset clears it;
+ *   - toggled by an explicit console key ('u') that prints a loud warning;
+ *   - reported in the 1 Hz block, so a log always shows which mode it ran in;
+ *   - with the gate off the leg timeout is the only protection, so a leg that
+ *     makes no progress is abandoned and replanned (see maze_run) instead of
+ *     the car sitting against a wall until the battery dies. */
+static volatile uint8_t guard_bypass;
+
 /* Block until the LiDAR has published a verdict at least once, or give up
  * after MAZE_GUARD_WARMUP_MS.  Shared by maze_run() and the 'G' path so both
  * modes start from the same state: without it the control task's very first
@@ -924,13 +940,15 @@ static void maze_run(const cmd_msg_t *start)
   (void)osEventFlagsClear(evt_nav, APP_NAV_EVT_BLOCKED | APP_NAV_EVT_LEG_DONE);
   guard_block_reported = 0U;
   guard_run_owner = 1U;
-  maze_guard_arm(1U);
-
-  /* Wait for the guard's first fresh verdict before the first leg is pushed.
-   * See guard_wait_first_verdict() for why; one second is a generous ceiling
-   * for "the sensor is alive".  If it expires the first motion is refused for
-   * the right reason: no data. */
-  guard_wait_first_verdict("the first leg");
+  if (guard_bypass == 0U)
+  {
+    maze_guard_arm(1U);
+    guard_wait_first_verdict("the first leg");
+  }
+  else
+  {
+    dbg_printf("[guard] BYPASS: running with no collision gate\r\n");
+  }
   guard_block_reported = 0U;
 
   for (;;)
@@ -1020,12 +1038,32 @@ static void maze_run(const cmd_msg_t *start)
 
     if ((flags & 0x80000000U) != 0U)
     {
-      /* No event at all: nothing is driving the car, so retrying would just
-       * wait for the same timeout.  This one still ends the run. */
-      maze_stop(MAZE_STATE_TIMEOUT);
-      dbg_printf("[maze] leg timeout after %lu ms\r\n",
+      /* No event at all: this leg made no measurable progress.  Two causes,
+       * same response.  With the gate armed it is the car pressed against
+       * something the guard cannot see; with guard_bypass set (debug) it is
+       * the ONLY protection there is, and a car stalling against a wall must
+       * not sit there until the battery dies.  Either way: blame the edge the
+       * planner wanted and try a different one, bounded by MAZE_MAX_ABANDONS. */
+      dbg_printf("[maze] leg timeout after %lu ms - replanning\r\n",
                  (unsigned long)MAZE_LEG_TIMEOUT_MS);
-      break;
+
+      if (maze_abandon_leg() != 0U)
+      {
+        dbg_printf("[maze] cell sealed after %u refusals, rerouting\r\n",
+                   (unsigned)MAZE_FAIL_LIMIT);
+      }
+      (void)osEventFlagsClear(evt_nav, (uint32_t)APP_NAV_EVT_BLOCKED);
+      guard_block_reported = 0U;
+
+      if (++abandoned >= (uint32_t)MAZE_MAX_ABANDONS)
+      {
+        maze_stop(MAZE_STATE_TIMEOUT);
+        dbg_printf("[maze] giving up after %lu abandoned legs\r\n",
+                   (unsigned long)abandoned);
+        break;
+      }
+      osDelay(APP_PERIOD_SLOW_MS);
+      continue;
     }
     if ((flags & (uint32_t)APP_NAV_EVT_BLOCKED) != 0U)
     {
@@ -1142,8 +1180,15 @@ static void path_task(void *argument)
        * the path does not fit, because that case returned above. */
       (void)osEventFlagsClear(evt_nav, APP_NAV_EVT_BLOCKED);
       guard_block_reported = 0U;
-      maze_guard_arm(1U);
-      guard_wait_first_verdict("the 'G' run");
+      if (guard_bypass == 0U)
+      {
+        maze_guard_arm(1U);
+        guard_wait_first_verdict("the 'G' run");
+      }
+      else
+      {
+        dbg_printf("[guard] BYPASS: 'G' run accepted with no collision gate\r\n");
+      }
       guard_block_reported = 0U;
 
       /* A new target replaces the old one entirely.  The queue is filled FIRST
@@ -1310,6 +1355,25 @@ static void console_poll(void)
     bench_duty_r = 0;
     dbg_printf("[bench] stop requested\r\n");
   }
+  else if ((ch == (uint8_t)'u') || (ch == (uint8_t)'U'))
+  {
+    /* Collision-gate bypass, for bench and field debugging only.  See the
+     * comment on guard_bypass for why it exists and what it costs.  It is
+     * deliberately loud: two lines now, and " BP" on every 1 Hz line, so no
+     * log can be mistaken for a guarded run. */
+    guard_bypass = (guard_bypass != 0U) ? 0U : 1U;
+
+    if (guard_bypass != 0U)
+    {
+      maze_guard_arm(0U);
+      dbg_printf("[guard] *** BYPASS ON - THE CAR WILL NOT STOP FOR OBSTACLES ***\r\n");
+      dbg_printf("[guard] *** press 'u' again to restore, or reset the board   ***\r\n");
+    }
+    else
+    {
+      dbg_printf("[guard] bypass off - the collision gate is active again\r\n");
+    }
+  }
   else if ((ch == (uint8_t)'c') || (ch == (uint8_t)'C'))
   {
     /* Zero the odometry.  Deliberately NOT done here: the Pose task owns the
@@ -1340,7 +1404,7 @@ static void console_poll(void)
   {
     dbg_printf("[cmd] s=stop lidar g=restart lidar f/b=both fwd/rev "
                "l/r=left/right only x=stop c=zero enc e=read enc i=prio demo d=i2c scan "
-               "m=maze run k=key probe h=help\r\n");
+               "m=maze run k=key probe u=collision gate bypass (UNSAFE) h=help\r\n");
   }
   else if ((ch == (uint8_t)'k') || (ch == (uint8_t)'K'))
   {
@@ -1567,7 +1631,7 @@ static void status_line_1hz(void)
 
   /* ---- line 1: LiDAR, motor task, Q_Cmd, guard ------------------------- */
   per_us = rs.timing[APP_TIMING_PID_MOTOR].period_us_max;
-  dbg_printf("[1s] L: blk%lu q%lu/%u p%lu | M: per%lu.%02lu jit%lu wc%lu | C: q%lu/%u | G: %lu/%d\r\n",
+  dbg_printf("[1s] L: blk%lu q%lu/%u p%lu | M: per%lu.%02lu jit%lu wc%lu | C: q%lu/%u | G: %lu/%d%s\r\n",
              (unsigned long)blk,
              (unsigned long)rs.q_lidar_peak,
              (unsigned)APP_Q_LIDAR_LEN,
@@ -1579,7 +1643,8 @@ static void status_line_1hz(void)
              (unsigned long)osMessageQueueGetCount(q_cmd),
              (unsigned)APP_Q_CMD_LEN,
              (unsigned long)mz.guard_us_max,
-             (int)mz.guard_result);
+             (int)mz.guard_result,
+             (guard_bypass != 0U) ? " BP" : "");
 
   /* ---- line 2: pose, Q_Path, path progress, maze ----------------------- */
   h10 = (int32_t)lroundf(p.heading_deg * 10.0f);
