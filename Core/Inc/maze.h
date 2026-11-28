@@ -277,18 +277,26 @@ void maze_note_guard_us(uint32_t us); /* measured evaluation time          */
 
 /* Returns closer than this are the robot itself, not the world.
  *
- * The LiDAR is mounted inside the chassis and sees its own bracket, screws and
- * ribbon cable at 81-94 mm (measured 2026-11-28 with tools/scan_dump.cmd).
- * MAZE_BODY_RADIUS_MM is 100, so anything nearer than that comes from inside
- * the volume the robot already occupies and carries nothing a collision gate
- * can act on.  120 = body radius + the module's clearance: a thin shell just
- * outside the car.
+ * MEASURED, not derived.  tools/scan_dump.cmd on the real chassis returns
+ * 81-142 mm from the robot's own bracket, screws and ribbon cable, and a
+ * rotation test (car turned 62.6 deg with its position unchanged, closest
+ * return stayed in the same bin) proved those returns are body-fixed.  The
+ * value is the measured maximum rounded up: 150 mm.
+ *
+ * The first attempt used 120 (= body radius 100 + clearance 20), on the theory
+ * that anything inside the body radius must be the chassis.  That theory was
+ * wrong for this build: the sensor is not at the geometric centre of the
+ * chassis, so its own structure extends past the nominal 100 mm radius.  With
+ * 120 the gate still vetoed, because a turn-in-place inflates the envelope
+ * (padding grows with yaw) to ~200 mm and caught the 140 mm returns.
  *
  * Consequence, recorded on purpose: a GENUINE external obstacle closer than
- * 120 mm is invisible to the gate.  That is acceptable because the gate decides
- * at ~150 mm and stops the car well before anything is that close - but it is a
- * blind zone and it belongs in the documentation, not in someone's memory. */
-#define MAZE_SELF_RANGE_MM  120.0f
+ * 150 mm is invisible to the gate.  That is tolerable only because the gate
+ * decides at ~150-200 mm and stops the car before anything is that close - and
+ * it is a blind zone, so it belongs in the documentation rather than in
+ * someone's memory.  Raising the LiDAR above the chassis remains the clean fix
+ * and removes the blind zone entirely. */
+#define MAZE_SELF_RANGE_MM  150.0f
 
 /* A leg was abandoned because the collision guard refused the motion.  Records
  * that edge as a wall so the next plan routes around it, and counts refusals per

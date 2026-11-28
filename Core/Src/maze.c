@@ -642,6 +642,19 @@ uint16_t maze_observe_scan(const pose_t *pose, const uint16_t *dist_mm,
         continue;   /* corner or a neighbouring edge, not this one */
       }
 
+      if ((has_return[b] != 0U) && ((float)dist_mm[b] < MAZE_SELF_RANGE_MM))
+      {
+        /* The robot's own chassis (see MAZE_SELF_RANGE_MM): this ray never
+         * left the body, so it says nothing about the edge either way.
+         *
+         * Without this the observer treats a 94 mm self-return as "an echo
+         * before the 350 mm edge plane" and votes WALL - which, on 2026-11-28,
+         * walled off the start cell's only exit and made maze_run() report
+         * "no route to 5,1" before the car had moved a millimetre.
+         * The guard applies the same rule; the two paths must agree. */
+        continue;
+      }
+
       if (has_return[b] != 0U)
       {
         float range = (float)dist_mm[b];

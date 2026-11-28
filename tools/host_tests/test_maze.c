@@ -244,6 +244,20 @@ static void test_observe(void)
   check(submitted == 1U, "no-return bins beyond the cell still confirm OPEN");
   n = maze_plan_leg(&pose, pts, Q_PATH_CAPACITY, &kind);
   check((kind == MAZE_LEG_PATH) && (n == 7), "route still exists after an OPEN vote");
+
+  /* (e) the robot's own chassis must vote NOTHING.  2026-11-28: a 94 mm
+   * self-return in front of the start cell's only exit was voted WALL, which
+   * walled the exit off and made maze_run() report "no route" before the car
+   * had moved a millimetre. */
+  default_cfg(&cfg, 2U, 1U);
+  check(maze_begin(&cfg) == 0, "observe: config accepted fifth time");
+  fill_scan(95U, 1U, 0U);
+  submitted = maze_observe_scan(&pose, scan_dist, scan_age, scan_ret);
+  printf("observe (self returns only): submitted=%u\n", (unsigned)submitted);
+  check(submitted == 0U, "returns inside the body shell vote nothing");
+  n = maze_plan_leg(&pose, pts, Q_PATH_CAPACITY, &kind);
+  check((kind == MAZE_LEG_PATH) && (n == 7),
+        "the corridor edge survives a scan that only sees the robot itself");
 }
 
 /* ------------------------------------------------------------------------- */
