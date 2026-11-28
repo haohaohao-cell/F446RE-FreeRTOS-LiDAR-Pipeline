@@ -975,6 +975,31 @@ static void maze_run(const cmd_msg_t *start)
     taskEXIT_CRITICAL();
     (void)maze_observe_scan(&pose, obs_dist, obs_age, obs_ret);
 
+    /* Say what the observation decided.  On 2026-11-28 the car drove one
+     * perfect leg and then stopped with "no route" because that run's own
+     * observations had walled four edges - and the log said nothing about
+     * which ones, so the next session could only guess.  Bits are N/E/S/W. */
+    {
+      uint8_t oc = 0U;
+      uint8_t orow = 0U;
+      uint8_t ow = 0U;
+      uint8_t oo = 0U;
+
+      if ((maze_observe_last(&oc, &orow, &ow, &oo) != 0U) && ((ow | oo) != 0U))
+      {
+        dbg_printf("[maze] obs @%u,%u wall=%s%s%s%s open=%s%s%s%s\r\n",
+                   (unsigned)oc, (unsigned)orow,
+                   ((ow & 1U) != 0U) ? "N" : "-",
+                   ((ow & 2U) != 0U) ? "E" : "-",
+                   ((ow & 4U) != 0U) ? "S" : "-",
+                   ((ow & 8U) != 0U) ? "W" : "-",
+                   ((oo & 1U) != 0U) ? "N" : "-",
+                   ((oo & 2U) != 0U) ? "E" : "-",
+                   ((oo & 4U) != 0U) ? "S" : "-",
+                   ((oo & 8U) != 0U) ? "W" : "-");
+      }
+    }
+
     n = maze_plan_leg(&pose, maze_pts, Q_PATH_CAPACITY, &kind);
 
     if (n < 0)
@@ -1102,6 +1127,12 @@ static void maze_run(const cmd_msg_t *start)
       dbg_printf("[maze] run stopped on request\r\n");
       break;
     }
+
+    /* Nothing was refused and nothing stopped: LEG_DONE.  The car has just
+     * driven across the edge the planner asked for, so record that as proof
+     * it is open - before the next observation gets a chance to call it a
+     * wall, which is exactly what happened on the first field run. */
+    maze_note_traversed();
 
     waited_ms = 0U;   /* LEG_DONE: plan the next one */
   }

@@ -222,6 +222,43 @@ static uint8_t maze_seed_marked(flood_nav_cell_t cell, unsigned int d)
   return ((s_seeded_edge[cell.row - 1U][d] & (uint8_t)(1U << (cell.col - 1U))) != 0U) ? 1U : 0U;
 }
 
+/* Edges the car has actually DRIVEN ACROSS, same layout as s_seeded_edge.
+ *
+ * WHY (2026-11-28, first field session)
+ * -------------------------------------
+ * After a successful leg the run reported, at the cell it had just reached,
+ * "west is a wall" - about the very edge it had crossed a second earlier.  The
+ * contradiction sealed the path back, and the next cell then came out with
+ * three walls, so the planner reported NO_PATH after two perfect legs.
+ *
+ * Driving across an edge is the strongest evidence that exists about it: the
+ * chassis physically fitted through.  A single scan is comparatively weak - the
+ * car stops 45 mm short of the cell centre and its heading carries a few
+ * degrees of residue, which is enough to aim rays at the wrong edge.  So a
+ * traversed edge is recorded as OPEN and the observer is not allowed to
+ * overwrite it, exactly like the pre-seeded edges. */
+static uint8_t s_traversed_edge[FLOOD_NAV_MAX_ROWS][4];
+
+static uint8_t maze_traversed_marked(flood_nav_cell_t cell, unsigned int d)
+{
+  if ((cell.row < 1U) || (cell.row > FLOOD_NAV_MAX_ROWS) ||
+      (cell.col < 1U) || (cell.col > FLOOD_NAV_MAX_COLS) || (d > 3U))
+  {
+    return 0U;
+  }
+  return ((s_traversed_edge[cell.row - 1U][d] & (uint8_t)(1U << (cell.col - 1U))) != 0U) ? 1U : 0U;
+}
+
+static void maze_traversed_mark(flood_nav_cell_t cell, unsigned int d)
+{
+  if ((cell.row < 1U) || (cell.row > FLOOD_NAV_MAX_ROWS) ||
+      (cell.col < 1U) || (cell.col > FLOOD_NAV_MAX_COLS) || (d > 3U))
+  {
+    return;
+  }
+  s_traversed_edge[cell.row - 1U][d] |= (uint8_t)(1U << (cell.col - 1U));
+}
+
 /* Wall off every edge that leaves the cross, so the planner cannot cut a
  * diagonal across the four corner cells - which are outside the tape and lead
  * straight off the field.  Corridor edges are left UNKNOWN on purpose: the
@@ -294,6 +331,7 @@ void maze_init(void)
   memset(&s_maze, 0, sizeof(s_maze));
   memset(&s_stats, 0, sizeof(s_stats));
   memset(s_cell_fail, 0, sizeof(s_cell_fail));
+  memset(s_traversed_edge, 0, sizeof(s_traversed_edge));
   s_last_valid = 0U;
   s_maze.state = MAZE_STATE_IDLE;
   s_maze.goal_col = (uint8_t)MAZE_DEFAULT_GOAL_COL;
@@ -328,6 +366,7 @@ int maze_begin(const flood_nav_config_t *cfg)
   /* A new run starts with a fresh failure record: the map it inherits is the
    * one flood_nav_init() just built, so old refusals no longer apply. */
   memset(s_cell_fail, 0, sizeof(s_cell_fail));
+  memset(s_traversed_edge, 0, sizeof(s_traversed_edge));
   s_last_valid = 0U;
   s_maze.goal_col = (uint8_t)cfg->goal.col;
   s_maze.goal_row = (uint8_t)cfg->goal.row;
@@ -339,6 +378,31 @@ int maze_begin(const flood_nav_config_t *cfg)
 
   maze_seed_field();
   return 0;
+}
+
+/* Called by the run loop when a leg completes: the edge the planner crossed is
+ * now known OPEN with the strongest evidence available (the chassis went
+ * through it).  Recorded in both directions, because flood_nav stores an edge
+ * once per side. */
+void maze_note_traversed(void)
+{
+  flood_nav_cell_t neighbour;
+
+  if (s_last_valid == 0U)
+  {
+    return;
+  }
+  if (maze_neighbor(s_last_cell, s_last_dir, &neighbour) == 0U)
+  {
+    return;
+  }
+  maze_traversed_mark(s_last_cell, s_last_dir);
+  maze_traversed_mark(neighbour, (s_last_dir + 2U) & 3U);
+  (void)flood_nav_observe(s_last_cell, (flood_nav_direction_t)s_last_dir,
+                          FLOOD_NAV_OPEN);
+  (void)flood_nav_observe(neighbour,
+                          (flood_nav_direction_t)((s_last_dir + 2U) & 3U),
+                          FLOOD_NAV_OPEN);
 }
 
 void maze_stop(maze_state_t reason)
@@ -531,6 +595,14 @@ int maze_plan_leg(const pose_t *pose, path_point_t *pts, uint16_t max_points,
 /* ========================================================================== */
 /* public: confirm cell edges from one LiDAR snapshot                         */
 /* ========================================================================== */
+/* What the last observation wrote, so the console can say which edges it
+ * decided and the next field session does not have to guess (see maze.h). */
+static uint16_t s_obs_col;
+static uint16_t s_obs_row;
+static uint8_t  s_obs_wall;
+static uint8_t  s_obs_open;
+static uint8_t  s_obs_valid;
+
 uint16_t maze_observe_scan(const pose_t *pose, const uint16_t *dist_mm,
                            const uint32_t *age_ms, const uint8_t *has_return)
 {
@@ -539,6 +611,8 @@ uint16_t maze_observe_scan(const pose_t *pose, const uint16_t *dist_mm,
   float north;
   float cell_mm;
   float forward_deg;
+  uint8_t wall_mask = 0U;
+  uint8_t open_mask = 0U;
   uint16_t submitted = 0U;
   unsigned int d;
 
@@ -581,14 +655,13 @@ uint16_t maze_observe_scan(const pose_t *pose, const uint16_t *dist_mm,
     {
       continue;   /* perimeter edge: no cell behind it to confirm */
     }
-    if (maze_seed_marked(cell, d) != 0U)
+    if ((maze_seed_marked(cell, d) != 0U) || (maze_traversed_marked(cell, d) != 0U))
     {
-      /* The field layout already decided this edge (maze_seed_field).  A 5 m
-       * ray over the open floor beyond the tape would happily "confirm" it
-       * OPEN and send the car off the field, so the field layout wins: the
-       * LiDAR may only refine edges the map deliberately left UNKNOWN.
-       * See s_seeded_edge for why this is a bitmap and not "is the cell on
-       * the cross". */
+      /* Decided already, by the field layout or by driving through it.  A 5 m
+       * ray over open floor would happily "confirm" the first kind OPEN, and a
+       * scan with a few degrees of heading residue would flip the second kind
+       * to WALL and seal the path the car just used.  Both win over the scan.
+       * See s_seeded_edge and s_traversed_edge. */
       continue;
     }
     /* Midpoint of this edge, relative to the start cell centre (the frame
@@ -692,6 +765,7 @@ uint16_t maze_observe_scan(const pose_t *pose, const uint16_t *dist_mm,
       {
         submitted++;
         s_stats.walls_seen++;
+        wall_mask |= (uint8_t)(1U << d);
       }
     }
     else if ((open >= MAZE_OBS_MIN_VOTES) && (wall == 0U))
@@ -700,6 +774,7 @@ uint16_t maze_observe_scan(const pose_t *pose, const uint16_t *dist_mm,
           == FLOOD_NAV_READY)
       {
         submitted++;
+        open_mask |= (uint8_t)(1U << d);
       }
     }
     else
@@ -708,8 +783,31 @@ uint16_t maze_observe_scan(const pose_t *pose, const uint16_t *dist_mm,
     }
   }
 
+  if (submitted > 0U)
+  {
+    s_obs_col = cell.col;
+    s_obs_row = cell.row;
+    s_obs_wall = wall_mask;
+    s_obs_open = open_mask;
+    s_obs_valid = 1U;
+  }
+
   s_stats.observations += submitted;
   return submitted;
+}
+
+uint8_t maze_observe_last(uint8_t *col, uint8_t *row,
+                          uint8_t *wall_mask, uint8_t *open_mask)
+{
+  if (s_obs_valid == 0U)
+  {
+    return 0U;
+  }
+  if (col != NULL)       { *col = (uint8_t)s_obs_col; }
+  if (row != NULL)       { *row = (uint8_t)s_obs_row; }
+  if (wall_mask != NULL) { *wall_mask = s_obs_wall; }
+  if (open_mask != NULL) { *open_mask = s_obs_open; }
+  return 1U;
 }
 
 /* ========================================================================== */

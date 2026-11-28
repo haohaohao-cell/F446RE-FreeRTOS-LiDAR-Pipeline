@@ -225,6 +225,17 @@ int maze_plan_leg(const pose_t *pose, path_point_t *pts, uint16_t max_points,
 uint16_t maze_observe_scan(const pose_t *pose, const uint16_t *dist_mm,
                            const uint32_t *age_ms, const uint8_t *has_return);
 
+/* What the LAST maze_observe_scan() actually decided, for the console.
+ *
+ * Why this exists: on 2026-11-28 the car drove one perfect leg and then stopped
+ * with "no route", because the same run's observations had walled four edges.
+ * Nothing in the log said WHICH edges or why, so the next field session could
+ * only guess.  Direction bit d is flood_nav's (0=N, 1=E, 2=S, 3=W); the masks
+ * are the edges this scan wrote as WALL / OPEN, and `votes` is how many rays
+ * were counted in total.  Returns 0 when nothing has been observed yet. */
+uint8_t maze_observe_last(uint8_t *col, uint8_t *row,
+                          uint8_t *wall_mask, uint8_t *open_mask);
+
 /* Minimum agreeing rays before an edge is written into the map. */
 #define MAZE_OBS_MIN_VOTES      3U
 /* A return within this band of the edge plane counts as "the edge is a wall";
@@ -306,6 +317,12 @@ void maze_note_guard_us(uint32_t us); /* measured evaluation time          */
  * CALLED FROM THE PATHGEN TASK ONLY: it feeds flood_nav, whose owner is that
  * task.  The PID task's maze_note_blocked() above deliberately only counts. */
 uint8_t maze_abandon_leg(void);
+
+/* The leg just completed: the edge the planner crossed is OPEN, with the
+ * strongest evidence there is (the chassis fitted through it).  Recorded in
+ * both directions and protected from being overwritten by a later scan.
+ * CALLED FROM THE PATHGEN TASK ONLY. */
+void maze_note_traversed(void);
 
 void maze_get_stats(maze_stats_t *out);
 
