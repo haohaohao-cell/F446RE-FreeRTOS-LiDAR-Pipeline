@@ -756,9 +756,19 @@ uint16_t maze_observe_scan(const pose_t *pose, const uint16_t *dist_mm,
       }
     }
 
-    /* Asymmetric on purpose: a wrong WALL costs a detour, a wrong OPEN sends
-     * the car into it, so OPEN needs three votes AND zero contrary evidence. */
-    if (wall >= MAZE_OBS_MIN_VOTES)
+    /* MAJORITY, not "any dissent vetoes" (2026-11-28, first field session).
+     *
+     * The old rule was: OPEN needs three votes and ZERO wall votes.  On the
+     * real maze that turned a clearly open edge into a wall - 68 rays said the
+     * beam got past the edge and 8 said it did not, and the 8 won.  Those 8
+     * were corner returns landing within MAZE_OBS_BAND_MM of the edge plane
+     * (walls of the neighbouring cell, seen past the corner), which happen on
+     * every real edge and are not evidence that the edge is closed.
+     *
+     * A pure majority still keeps the asymmetry that matters: a tie writes
+     * nothing, so a genuinely ambiguous edge stays UNKNOWN and the planner has
+     * to treat it as unverified rather than trusting it. */
+    if ((wall >= MAZE_OBS_MIN_VOTES) && (wall > open))
     {
       if (flood_nav_observe(cell, (flood_nav_direction_t)d, FLOOD_NAV_WALL)
           == FLOOD_NAV_READY)
@@ -768,7 +778,7 @@ uint16_t maze_observe_scan(const pose_t *pose, const uint16_t *dist_mm,
         wall_mask |= (uint8_t)(1U << d);
       }
     }
-    else if ((open >= MAZE_OBS_MIN_VOTES) && (wall == 0U))
+    else if ((open >= MAZE_OBS_MIN_VOTES) && (open > wall))
     {
       if (flood_nav_observe(cell, (flood_nav_direction_t)d, FLOOD_NAV_OPEN)
           == FLOOD_NAV_READY)
