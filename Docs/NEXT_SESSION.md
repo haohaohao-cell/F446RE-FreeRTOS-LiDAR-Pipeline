@@ -390,9 +390,26 @@ burst（`f/b/l/r`）在固件里是 **1500 ms**，想在轮子还转着的时候
 验收：`test_observe()` 原 4 项行为不变（3×3 的 `submitted=1`），新增 `test_observe_5x5()`
 4 项（5×5 角格 `submitted=4`）。主机测试 **57 → 61 项全过**，固件 0 warning。
 
-**② 没有失败记忆** — `app_rtos.c` 的 `maze_run()` 在 `BLOCKED` / `TIMEOUT` 分支里，
-把**最后一条腿的目标方向那条边**记成 WALL（`flood_nav_observe()`），再规划就会绕开。
-建议配一个"同一格失败 3 次就永久封"的上限，防止来回震荡。
+**② 没有失败记忆 —— 已修（2026-11-28）**
+
+原来 `maze_run()` 在 `BLOCKED` 分支直接 `break`，也就是**一次防撞否决就结束整趟**。
+在未知地图上这意味着"撞第一堵墙就收工"——因为规划器一开始并不知道墙在哪，它是乐观的。
+
+现在的行为（`maze_abandon_leg()`，`maze.c` + `maze_run()`）：
+
+| 事件 | 处理 |
+|---|---|
+| 防撞否决一条腿 | 把**规划器想走的那条边**记成 WALL（否决就是证据：那边不空），清 `BLOCKED` 标志，**回去重新规划** |
+| 同一格被拒 3 次（`MAZE_FAIL_LIMIT`） | 把该格四条边全部封闭，规划器绕开它，不再来回震荡 |
+| 一整趟被拒 12 次（`MAZE_MAX_ABANDONS`） | 才真正放弃并停车 |
+| 腿超时（没有任何事件） | 仍然结束这趟 —— 没人开车时重试只会再等一次超时 |
+
+所有权：`maze_abandon_leg()` 只从 PathGen 任务调用（它喂 `flood_nav`，那个组件只有一个所有者）；
+PID 任务里的 `maze_note_blocked()` 仍然只计数。
+
+验收（`test_abandon()`，新增 7 项）：5×5 内部格里
+"第一条腿朝 N" → 一次拒绝后"改朝 E" → 3 次拒绝后封格 → `NO_PATH`。
+代价：`+1 KB bss`（`s_cell_fail[32][32]`）。
 
 **③ 每趟清图** — `maze_run()` 一进来就 `maze_begin()` → `flood_nav_init()`。
 注意：`flood_nav` 的 goal 是 **init 时固定**的、运行中不能改，所以"保留地图 + 换 goal"

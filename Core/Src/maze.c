@@ -187,8 +187,23 @@ static uint8_t maze_in_cross(flood_nav_cell_t cell)
  * test_observe() caught. */
 static uint8_t s_seeded_edge[FLOOD_NAV_MAX_ROWS][4];
 
-static void maze_seed_mark(flood_nav_cell_t cell, unsigned int d)
-{
+/* ---- abandoned legs (2026-11-28) -----------------------------------------
+ * The collision guard only vetoes motion; it never says "this edge is a wall".
+ * Without recording that somewhere, a run ends at the first veto - which on an
+ * unknown map means the very first wall the planner optimistically drove at.
+ * maze_abandon_leg() turns one veto into one piece of map evidence, and a cell
+ * that keeps getting refused into a cell that is not worth trying again.
+ *
+ * Ownership: the last-leg record is written by maze_plan_leg() and read by
+ * maze_abandon_leg(); both are called from the PathGen task.  flood_nav_observe
+ * is only ever called from that task, which is the same rule the rest of this
+ * file follows. */
+static flood_nav_cell_t s_last_cell;
+static uint8_t          s_last_dir;
+static uint8_t          s_last_valid;
+static uint8_t          s_cell_fail[FLOOD_NAV_MAX_ROWS][FLOOD_NAV_MAX_COLS];
+
+static void maze_seed_mark(flood_nav_cell_t cell, unsigned int d){
   if ((cell.row < 1U) || (cell.row > FLOOD_NAV_MAX_ROWS) ||
       (cell.col < 1U) || (cell.col > FLOOD_NAV_MAX_COLS) || (d > 3U))
   {
@@ -278,6 +293,8 @@ void maze_init(void)
 {
   memset(&s_maze, 0, sizeof(s_maze));
   memset(&s_stats, 0, sizeof(s_stats));
+  memset(s_cell_fail, 0, sizeof(s_cell_fail));
+  s_last_valid = 0U;
   s_maze.state = MAZE_STATE_IDLE;
   s_maze.goal_col = (uint8_t)MAZE_DEFAULT_GOAL_COL;
   s_maze.goal_row = (uint8_t)MAZE_DEFAULT_GOAL_ROW;
@@ -308,6 +325,10 @@ int maze_begin(const flood_nav_config_t *cfg)
   s_maze.cfg = *cfg;
   s_maze.initialized = 1U;
   s_maze.state = MAZE_STATE_RUNNING;
+  /* A new run starts with a fresh failure record: the map it inherits is the
+   * one flood_nav_init() just built, so old refusals no longer apply. */
+  memset(s_cell_fail, 0, sizeof(s_cell_fail));
+  s_last_valid = 0U;
   s_maze.goal_col = (uint8_t)cfg->goal.col;
   s_maze.goal_row = (uint8_t)cfg->goal.row;
 
@@ -447,6 +468,13 @@ int maze_plan_leg(const pose_t *pose, path_point_t *pts, uint16_t max_points,
     default:
       return -1;
   }
+
+  /* Remember what the planner asked for, so a leg the collision guard refuses
+   * can be recorded as a wall in the direction it was going (see
+   * maze_abandon_leg).  Both writers live in the PathGen task, so no lock. */
+  s_last_cell = cell;
+  s_last_dir = (uint8_t)step.direction;
+  s_last_valid = 1U;
 
   /* flood_nav names a CELL CENTRE for the BODY centre, in map millimetres
    * relative to the start cell centre.  Two conversions are needed before it
@@ -669,6 +697,58 @@ uint16_t maze_observe_scan(const pose_t *pose, const uint16_t *dist_mm,
 
   s_stats.observations += submitted;
   return submitted;
+}
+
+/* ========================================================================== */
+/* public: abandoned legs                                                     */
+/* ========================================================================== */
+uint8_t maze_abandon_leg(void)
+{
+  flood_nav_cell_t cell;
+  unsigned int d;
+  uint8_t sealed = 0U;
+
+  if (s_last_valid == 0U)
+  {
+    return 0U;   /* nothing planned yet: no direction to blame */
+  }
+
+  cell = s_last_cell;
+
+  /* The motion the planner asked for was refused, so that edge is not free.
+   * This is weaker evidence than a LiDAR vote - the obstacle may be an
+   * obstacle rather than a wall - but flood_nav only has two states, and
+   * "do not drive into it again" is the useful one. */
+  (void)flood_nav_observe(cell, (flood_nav_direction_t)s_last_dir,
+                          FLOOD_NAV_WALL);
+
+  if ((cell.row >= 1U) && (cell.row <= FLOOD_NAV_MAX_ROWS) &&
+      (cell.col >= 1U) && (cell.col <= FLOOD_NAV_MAX_COLS))
+  {
+    uint8_t *fails = &s_cell_fail[cell.row - 1U][cell.col - 1U];
+
+    if (*fails < 255U)
+    {
+      (*fails)++;
+    }
+
+    if (*fails >= (uint8_t)MAZE_FAIL_LIMIT)
+    {
+      /* Refused MAZE_FAIL_LIMIT times from the same cell: stop spending the
+       * battery on it.  Sealing all four edges makes flood_nav route around it
+       * instead of oscillating between two equally bad choices. */
+      for (d = 0U; d < 4U; d++)
+      {
+        (void)flood_nav_observe(cell, (flood_nav_direction_t)d,
+                                FLOOD_NAV_WALL);
+      }
+      sealed = 1U;
+    }
+  }
+
+  s_stats.blocked++;
+  s_last_valid = 0U;   /* one refusal, one wall: do not reuse it */
+  return sealed;
 }
 
 /* ========================================================================== */

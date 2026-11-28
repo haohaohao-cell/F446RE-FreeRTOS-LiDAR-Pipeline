@@ -267,6 +267,23 @@ int32_t maze_guard_last(uint32_t now_ms, uint32_t *age_ms);
 void maze_note_blocked(void);       /* PID task refused a motion          */
 void maze_note_guard_us(uint32_t us); /* measured evaluation time          */
 
+/* Refusals from the same cell that seal it (see maze_abandon_leg). */
+#define MAZE_FAIL_LIMIT  3U
+
+/* How many times one run may have a leg refused before giving up.  Each refusal
+ * adds one wall to the map, so the number is bounded by the map, not by the
+ * batteries; this cap only stops a pathological ping-pong. */
+#define MAZE_MAX_ABANDONS  12U
+
+/* A leg was abandoned because the collision guard refused the motion.  Records
+ * that edge as a wall so the next plan routes around it, and counts refusals per
+ * cell.  Returns 1 when this refusal sealed the cell (all four edges walled), so
+ * the caller can say so on the console.
+ *
+ * CALLED FROM THE PATHGEN TASK ONLY: it feeds flood_nav, whose owner is that
+ * task.  The PID task's maze_note_blocked() above deliberately only counts. */
+uint8_t maze_abandon_leg(void);
+
 void maze_get_stats(maze_stats_t *out);
 
 #endif /* MAZE_H */

@@ -889,6 +889,7 @@ static void maze_run(const cmd_msg_t *start)
   flood_nav_config_t cfg;
   const ui_config_t *uc;
   uint32_t waited_ms = 0U;
+  uint32_t abandoned = 0U;   /* legs the guard refused in this run */
 
   /* The field geometry is a runtime parameter now: it comes from the OLED/keys
    * editor (ui_config.c), with the compiled-in teaching cross as the fallback
@@ -1019,6 +1020,8 @@ static void maze_run(const cmd_msg_t *start)
 
     if ((flags & 0x80000000U) != 0U)
     {
+      /* No event at all: nothing is driving the car, so retrying would just
+       * wait for the same timeout.  This one still ends the run. */
       maze_stop(MAZE_STATE_TIMEOUT);
       dbg_printf("[maze] leg timeout after %lu ms\r\n",
                  (unsigned long)MAZE_LEG_TIMEOUT_MS);
@@ -1026,9 +1029,34 @@ static void maze_run(const cmd_msg_t *start)
     }
     if ((flags & (uint32_t)APP_NAV_EVT_BLOCKED) != 0U)
     {
-      maze_stop(MAZE_STATE_BLOCKED);
-      dbg_printf("[maze] run stopped by the LiDAR guard\r\n");
-      break;
+      /* The guard refused this leg's motion.  On an unknown map that is the
+       * NORMAL first contact with a wall: the planner is optimistic until it
+       * has evidence.  Ending the run here (the pre-2026-11-28 behaviour)
+       * meant one wall ended the whole attempt, so instead record the refused
+       * edge as a wall and plan again from where the car actually is.
+       *
+       * The flag MUST be cleared: leaving it set makes the next
+       * osEventFlagsWait return immediately with the same BLOCKED and the loop
+       * would spin without ever planning. */
+      if (maze_abandon_leg() != 0U)
+      {
+        dbg_printf("[maze] cell sealed after %u refusals, rerouting\r\n",
+                   (unsigned)MAZE_FAIL_LIMIT);
+      }
+      (void)osEventFlagsClear(evt_nav, (uint32_t)APP_NAV_EVT_BLOCKED);
+      guard_block_reported = 0U;
+
+      if (++abandoned >= (uint32_t)MAZE_MAX_ABANDONS)
+      {
+        maze_stop(MAZE_STATE_BLOCKED);
+        dbg_printf("[maze] giving up after %lu refused legs\r\n",
+                   (unsigned long)abandoned);
+        break;
+      }
+      dbg_printf("[maze] leg refused by the guard (%lu) - replanning\r\n",
+                 (unsigned long)abandoned);
+      osDelay(APP_PERIOD_SLOW_MS);
+      continue;
     }
     if ((flags & (uint32_t)APP_NAV_EVT_STOP) != 0U)
     {

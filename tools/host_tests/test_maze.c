@@ -299,6 +299,69 @@ static void test_observe_5x5(void)
 }
 
 /* ------------------------------------------------------------------------- */
+/* 4c. a refused leg becomes a wall (what turns "one wall ends the run" into  */
+/*     exploration), and a cell that keeps being refused gets sealed.        */
+/* ------------------------------------------------------------------------- */
+static int first_step_dir(const pose_t *pose, const path_point_t *p0)
+{
+  float dx = (float)p0->x_mm - pose->x_mm;
+  float dy = (float)p0->y_mm - pose->y_mm;
+
+  if (fabsf(dy) >= fabsf(dx))
+  {
+    return (dy > 0.0f) ? 0 : 2;   /* N : S */
+  }
+  return (dx > 0.0f) ? 1 : 3;     /* E : W */
+}
+
+static void test_abandon(void)
+{
+  flood_nav_config_t cfg;
+  path_point_t pts[Q_PATH_CAPACITY];
+  maze_leg_result_t kind = MAZE_LEG_ERROR;
+  pose_t pose;
+  uint8_t sealed = 0U;
+  int n;
+  int d1;
+  int d2;
+  unsigned i;
+
+  five_by_five_cfg(&cfg);
+  check(maze_begin(&cfg) == 0, "abandon: 5x5 accepted");
+  /* Cell (3,3), not a corner: a corner has only two usable edges, so it runs
+   * out of route before MAZE_FAIL_LIMIT refusals can be reached. */
+  pose = make_pose(1400.0f, 1400.0f, 90.0f, 0.0f, 0.0f);
+
+  n = maze_plan_leg(&pose, pts, Q_PATH_CAPACITY, &kind);
+  check((n > 0) && (kind == MAZE_LEG_PATH), "abandon: a leg is planned");
+  d1 = first_step_dir(&pose, &pts[0]);
+  printf("abandon: first leg heads %c\n", "NESW"[d1]);
+
+  sealed = maze_abandon_leg();
+  check(sealed == 0U, "abandon: one refusal does not seal the cell");
+
+  n = maze_plan_leg(&pose, pts, Q_PATH_CAPACITY, &kind);
+  check((n > 0) && (kind == MAZE_LEG_PATH), "abandon: a route still exists");
+  d2 = first_step_dir(&pose, &pts[0]);
+  printf("abandon: after one refusal it heads %c\n", "NESW"[d2]);
+  check(d2 != d1, "abandon: the refused direction is not proposed again");
+
+  /* Two more refusals reach MAZE_FAIL_LIMIT and seal the cell. */
+  for (i = 0U; i < 2U; i++)
+  {
+    n = maze_plan_leg(&pose, pts, Q_PATH_CAPACITY, &kind);
+    if (n > 0)
+    {
+      sealed = maze_abandon_leg();
+    }
+  }
+  check(sealed == 1U, "abandon: MAZE_FAIL_LIMIT refusals seal the cell");
+
+  n = maze_plan_leg(&pose, pts, Q_PATH_CAPACITY, &kind);
+  check(kind == MAZE_LEG_NO_PATH, "abandon: a sealed start cell has no route");
+}
+
+/* ------------------------------------------------------------------------- */
 /* 5. wheel RPM -> the units the guard speaks                               */
 /* ------------------------------------------------------------------------- */
 static void test_motion(void)
@@ -402,6 +465,7 @@ int main(void)
   test_mid_cell();
   test_observe();
   test_observe_5x5();
+  test_abandon();
   test_motion();
   test_guard();
   test_config();
