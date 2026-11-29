@@ -484,6 +484,8 @@ pc_app/                    PC 点云窗口（Python + matplotlib，只做可视�
 | [`Docs/AMR_Project_Plan_CN.md`](Docs/AMR_Project_Plan_CN.md) | **项目方案**：要求拆解、工作包、排期、风险、验证计划、交付物大纲 |
 | [`Docs/BRIEF_COMPLIANCE.md`](Docs/BRIEF_COMPLIANCE.md) | **对照 brief v2 的完成度审计**：§5 逐条证据与缺口、§7.2 基准、§8 交付物、与字面要求的偏差（D1–D5）、按分数排序的差距清单 |
 | [`Docs/ISSUE_LIDAR_SELF_OCCLUSION.md`](Docs/ISSUE_LIDAR_SELF_OCCLUSION.md) | **当前阻塞项的单页说明**（给队友看的）：雷达看得见车自己 → 防撞门否决一切运动；证据、判据算术、两条出路（抬高/掩膜）与验收判据 |
+| [`Docs/PANEL_KEYS_GUIDE.md`](Docs/PANEL_KEYS_GUIDE.md) | **面板操作手册**：四键实测键位、状态页/配置页怎么按、把预设切到 `MAZE5` 并存 flash 的完整步骤、8 个常见问题、键位怎么自己测 |
+| [`Docs/TEAMMATE_CHANGES_2026-11-28.md`](Docs/TEAMMATE_CHANGES_2026-11-28.md) | **给导航组件作者的说明**：那趟的车参数 + 对他的组件在适配层的 8 处改动 + 3 个需要他判断的问题 |
 | [`navigation/flood_nav/README.md`](navigation/flood_nav/README.md) | 洪水漫灌：接口、坐标约定、前瞻语义、有界执行 |
 | [`navigation/lidar_guard/README.md`](navigation/lidar_guard/README.md) | 雷达防撞：包络、刹车距离、360 束状态、返回值 |
 | [`Core/Inc/maze.h`](Core/Inc/maze.h) | 适配层契约：坐标变换、45 mm 补偿、观测与门控 |
