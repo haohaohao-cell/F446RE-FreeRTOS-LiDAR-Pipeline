@@ -120,8 +120,8 @@ S edge  wall=77  open=0   →  WALL     ← 只有这条是对的
 
 ```cmd
 :: 全部自测（含你那两套）
-tools\host_tests\run_tests.cmd                     → 65/196/18/110/48/55895/3682 全过
-                                                   （74→110 是 2026-11-29 加的返程闭环测试）
+tools\host_tests\run_tests.cmd                     → 65/196/18/111/48/55895/3682 全过
+                                                   （74→111 是 2026-11-29 加的返程闭环测试与终点停稳检查）
 
 :: 把一段真实扫描喂给真代码，看观测怎么判
 tools\host_tests\gen_probe.py                      → 生成 probe_obs.c

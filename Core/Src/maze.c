@@ -697,9 +697,16 @@ int maze_plan_leg(const pose_t *pose, path_point_t *pts, uint16_t max_points,
       /* In the goal cell, at the goal centre, but still rolling.  flood_nav's
        * FINISHED rule also needs `stopped`, so this case fell through to
        * "drive to the goal centre" - a target about 45 mm ahead - and the next
-       * cycle did the same thing again.  On 2026-11-28 that kept the car
-       * creeping at the exit for ~30 s and printed 30 identical one-waypoint
-       * legs while it was standing still.
+       * cycle did the same thing again.
+       *
+       * MEASURED, from tools/logs/console_20261128_185544.txt: the 2026-11-28
+       * run emitted "leg -> 2756,2793 (1 waypoints)" 29 times in a row at the
+       * exit, and the whole burst lasted one second (seven lines of the 1 Hz
+       * block, i.e. one block, sit inside it).  The axle crept 16 mm over those
+       * 29 legs.  Note it was NOT the 30 mm centre tolerance that failed: at
+       * (2746,2790) with the body centre 45 mm ahead, the body was ~10 mm from
+       * the goal centre.  What failed was `stopped`, and every re-plan then
+       * commanded 40 mm/s at a target 45 mm ahead - a loop that feeds itself.
        *
        * Nothing has to be driven: the previous leg's last waypoint has already
        * been reached, so the controller is braking.  Report WAIT, let it settle,

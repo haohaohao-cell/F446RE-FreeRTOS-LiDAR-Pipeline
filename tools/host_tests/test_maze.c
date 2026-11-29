@@ -797,6 +797,7 @@ static void test_goal_settle(void)
   maze_leg_result_t  kind;
   pose_t             rolling;
   pose_t             still;
+  pose_t             yawing;
   pose_t             short_of_goal;
   pose_t             off_centre;
   int n;
@@ -811,6 +812,9 @@ static void test_goal_settle(void)
    * rolling when the planner looked. */
   rolling = make_pose(2746.0f, 2790.0f, 5.3f, 40.0f, 0.0f);
   still = make_pose(2746.0f, 2790.0f, 5.3f, 0.0f, 0.0f);
+  /* `stopped` is BOTH v and w: a car that has finished translating but is still
+   * yawing after the final turn is not finished either. */
+  yawing = make_pose(2746.0f, 2790.0f, 5.3f, 0.0f, 40.0f);
   short_of_goal = make_pose(2600.0f, 2790.0f, 5.3f, 0.0f, 0.0f);
   off_centre = make_pose(2450.0f, 2790.0f, 5.3f, 40.0f, 0.0f);
 
@@ -818,6 +822,11 @@ static void test_goal_settle(void)
   n = maze_plan_leg(&rolling, pts, Q_PATH_CAPACITY, &kind);
   check((kind == MAZE_LEG_WAIT) && (n == 0),
         "settle: at the goal centre and still rolling -> WAIT, not another leg");
+
+  kind = MAZE_LEG_ERROR;
+  n = maze_plan_leg(&yawing, pts, Q_PATH_CAPACITY, &kind);
+  check((kind == MAZE_LEG_WAIT) && (n == 0),
+        "settle: at the goal centre and still yawing -> WAIT as well");
 
   kind = MAZE_LEG_ERROR;
   n = maze_plan_leg(&still, pts, Q_PATH_CAPACITY, &kind);

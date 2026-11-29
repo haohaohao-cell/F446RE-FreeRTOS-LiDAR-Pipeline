@@ -246,9 +246,9 @@ void maze_stop(maze_state_t reason);
  * MAZE_LEG_WAIT also covers "in the goal cell, at the goal centre, still
  * rolling": the car has arrived, it just has not finished braking.  Without
  * that case the coast-down read as "not finished yet, drive another
- * millimetre" - on 2026-11-28 the log printed "leg -> 2756,2793 (1 waypoints)"
- * thirty times while the car was effectively standing still, and only then
- * declared the goal reached.
+ * millimetre" - the 2026-11-28 log has 29 consecutive
+ * "leg -> 2756,2793 (1 waypoints)" lines at the exit inside the space of one
+ * second, with the axle creeping 16 mm, before the goal was declared.
  *
  * Thread: PathGen task only.  flood_nav is single-owner and not reentrant. */
 int maze_plan_leg(const pose_t *pose, path_point_t *pts, uint16_t max_points,
