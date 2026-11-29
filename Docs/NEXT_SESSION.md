@@ -104,6 +104,24 @@ return: end of leg 2 is 45 mm from the start cell centre   ← 45 mm 是车心/�
 
 ## 2. 下一步（按顺序，带验收判据）
 
+> **时间锚**（brief §9，2026-11-29 首次核对到原文）：项目 Week 8 开工，**Week 11 周五进度检查**，
+> **Week 15 周五提交 QMPlus**，Week 16 live demo + interview。按"Week 8 = 2026-11-23 那周"推定：
+> 现在 = Week 8 末，进度检查 ≈ **12-18**，提交 ≈ **2027-01-15**（**校历待确认**）。
+> **完整排期见 `Docs/AMR_Project_Plan_CN.md` §4**；这里只列本周三件事。
+
+### 本周（Week 9）：一天换 28 分的那条路 + 抬雷达 + `ogm.c`
+
+1. **返程实车 + 双程计时**（1 天）→ P0-1；
+2. **抬雷达 40–50 mm、关掉 `u` 旁路**（0.5–1 天）→ P0-2；
+3. **`ogm.c` 主机骨架**（2–3 天）→ 纯 C、不占板子、和场地实验并行；参数照方案 §5.1
+   （课程参考仿真 `EBU6475_AMR_Python` 给的那套：5 cm 建图、`l_occ=+0.85 / l_free=−0.4`、
+   钳位 ±4.0、`p≥0.65` 判占据）。
+
+> **A\* 的护栏（别忘）**：`flood_nav` 一行不动，A\* 是**并行开关**、默认不切；
+> 先在主机上用真车数据对比，**赢了才切默认**。单程 2/2 是现在唯一的成绩资产。
+>
+> **ICP 的死线**：Week 11 内 3 天原型，过不了按 R1 降级（仅航向修正 / 地标重定位）并写进局限。
+
 ### P0-1 实车把往返跑通并计时（**最高优先级**）
 
 ```cmd
@@ -321,11 +339,14 @@ tools\bt_link_check.cmd               :: 链路是否活着（~7500 B/s）
 | 文档 | 内容 |
 |---|---|
 | `README.md` | 项目总览、逐条完成度、1 Hz 字段、已知限制、仓库结构（**§5.5 = 跨趟地图**） |
-| `Docs/BRIEF_COMPLIANCE.md` | **对照 brief 的完成度审计**：§5 逐条证据/缺口、§7.2、§8、D1–D5 偏差、按分数排序的清单 |
+| `Docs/AMR_Project_Plan_CN.md` | **方案与排期**：WP0–WP9、§4 周次排期、§5 决策 D1–D10、**§5.1 参考仿真参数**、§6 风险 R1–R13、§7 验证、§8 视频分镜、§10 裁剪顺序 |
+| `Docs/BRIEF_COMPLIANCE.md` | **对照 brief 的完成度审计**：**§0 与原文核对**、§5 逐条证据/缺口、§7.2、§8、D1–D5 偏差、按分数排序的清单 |
+| `course_materials\amr_sim\EBU6475_AMR_Python` | **课程提供的参考仿真**（算法核 `embedded_algorithm.py`）；参数与移植边界见方案 §5.1 |
+| `course_materials\SLAM Materials` | tinySLAM 三篇论文（ICP + 栅格 SLAM 的算法出处与引用） |
+| `course_materials\RPlidarc1 Python Demonstration` | C1 的主机驱动/查看器（对照 `lidar.c`、quality 字段） |
 | `Docs/ISSUE_LIDAR_SELF_OCCLUSION.md` | 自遮挡问题的单页说明（证据、判据算术、两条出路） |
 | `Docs/PANEL_KEYS_GUIDE.md` | 面板操作手册（含 `PREV` = 回原点） |
 | `Docs/TEAMMATE_CHANGES_2026-11-28.md` | 给导航组件作者的说明 |
-| `Docs/AMR_Project_Plan_CN.md` | 方案（WP0–WP9、排期、风险、验收） |
 | `Docs/CODING_STANDARDS.md` | 代码规范 |
 | `navigation/*/README.md` | 两个队友组件的接口与语义 |
 

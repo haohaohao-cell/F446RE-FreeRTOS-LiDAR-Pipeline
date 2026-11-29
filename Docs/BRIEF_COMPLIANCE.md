@@ -9,6 +9,39 @@
 
 ---
 
+## 0. 与 brief 原文的核对（2026-11-29 首次拿到 PDF）
+
+此前这份审计引用的 §5/§7.2/§8 全部来自项目文档的转述。取得 PDF 后逐条核对，结论如下。
+
+**转述准确**（可继续引用，不必重查）：§5 a–g 的条目与措辞要点；§7.2 的
+`P = clamp(100·(T_zero−T)/(T_zero−T_full), 0, 100)`、`T_full = 30 s`、`T_zero = 120 s`、
+`S = 0.5·(P_exit+P_return)`，以及原文自带算例（90 s→33、60 s→67、S=50）；
+§7.1 Table 1 权重 10/10/20/40/10/10 与 80/20 拆分；§8 五份交付物与页数/时长上限。
+
+**原文有、这份审计原来没有的**：
+
+| # | 位置 | 内容 | 影响 |
+|---|---|---|---|
+| 1 | §9 | Week 8 开工、**Week 11 周五进度检查**、**Week 15 周五提交 QMPlus**、Week 16 live demo | 排期锚点，见 `AMR_Project_Plan_CN.md` §4 |
+| 2 | §6 | QMplus 提供 **Python AMR 参考仿真**（LiDAR / OGM / ICP / frontier / A\* / 局部控制），并鼓励"先仿真后嵌入式" | **认知层最大的降风险项**，见方案 §5.1 |
+| 3 | §8.2 | 产品视频必须出现**成员姓名 + BUPT ID**；强调可观察功能与实测数据，"不要代码讲解" | 分镜与拍摄清单要补 |
+| 4 | §7.1 Table 2 | 等级带 A+ 95 / A 75 / B 65 / C 55 / D 45 / F 35 | 档位由**证据质量**决定，不是功能多少 |
+| 5 | §4 + Criterion 5 | **AI 使用本身**被评价（"effective and efficient AI use"） | 周志/反思里要记 AI 用在哪、怎么验证 |
+| 6 | §2 | 课堂活动参与率 ≥80% | 不计分但是硬要求 |
+
+**需要修正的转述**：
+
+| # | 原文 | 修正 |
+|---|---|---|
+| 1 | "local obstacle avoidance / navigation control, **such as** DWA **or an equivalent approach**" | 原来写成"给了 or an equivalent approach 的口子"。其实 **DWA 只是举例**，要求本身是"必须有局部避障/导航控制"——论证空间更大，但不能完全没有 |
+| 2 | "the **potentiometers** ... such as control gains **or** speed limits" | 原文是**复数**。我们只预留 PA7 一路（PA0 已是 TIM2_CH1）：要么加一路 ADC，要么论证"一路限速够" |
+| 3 | MPU-6500 "to support motion estimation **and system monitoring**" | 我们只做了 motion estimation，system monitoring 未做（加振动/姿态异常计数成本很低） |
+| 4 | §5b 末条 "Start → Exit ... followed by ... Exit → Start, **meeting the Product Performance Benchmark requirements**" | 双程不只是"能跑"，必须满足 §7.2 时间要求；文档里应合并表述 |
+
+> PDF 本体不入库（课程材料）；核对用的全文抽取在 `D:\嵌入式小车\_scratch\brief_full.txt`（仓库外）。
+
+---
+
 ## 1. §5 产品要求逐条
 
 ### a) Sense —— 嵌入式感知
