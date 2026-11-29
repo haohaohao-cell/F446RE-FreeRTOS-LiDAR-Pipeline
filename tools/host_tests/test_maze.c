@@ -494,6 +494,350 @@ static void test_config(void)
   check(st.runs == 0U, "maze_init() clears the counters");
 }
 
+/* ------------------------------------------------------------------------- */
+/* 8. the map across runs: Exit->Start without re-exploring (brief 5b)       */
+/* ------------------------------------------------------------------------- */
+/* WHY A SIMULATION, AND WHAT IT DOES NOT PROVE
+ * --------------------------------------------
+ * The field needs both legs end to end, but a host test cannot move the car.
+ * What it CAN do is close the same loop the firmware closes (maze_run in
+ * app_rtos.c):
+ *
+ *     plan_leg -> collision guard says yes/no -> LEG_DONE or a refused leg
+ *
+ * The guard is replaced by a world map the test owns: a leg is refused when the
+ * edge the planner picked is a wall there, and completed (with
+ * maze_note_traversed()) when it is not.  No scan is synthesised, so this says
+ * nothing about the observer - it tests the PLANNER + ADAPTER, which is where
+ * the return leg lives.  The observer has its own tests above.
+ *
+ * The claim being tested is the one that matters for the benchmark: a second
+ * run over the same field inherits the first run's map, so it does not have to
+ * drive into walls to learn where they are. */
+#define WORLD_CELLS 5U
+
+typedef struct
+{
+  uint8_t wall[WORLD_CELLS + 2U][WORLD_CELLS + 2U][4];
+} world_t;
+
+static void world_clear(world_t *w)
+{
+  memset(w, 0, sizeof(*w));
+}
+
+static void world_add_wall(world_t *w, uint8_t col, uint8_t row, unsigned int d)
+{
+  static const int8_t de[4] = { 0, 1, 0, -1 };
+  static const int8_t dn[4] = { 1, 0, -1, 0 };
+  int nc = (int)col + (int)de[d & 3U];
+  int nr = (int)row + (int)dn[d & 3U];
+
+  w->wall[row][col][d & 3U] = 1U;
+  if ((nc >= 1) && (nc <= (int)WORLD_CELLS) &&
+      (nr >= 1) && (nr <= (int)WORLD_CELLS))
+  {
+    w->wall[nr][nc][(d + 2U) & 3U] = 1U;
+  }
+}
+
+static uint8_t world_has_wall(const world_t *w, uint8_t col, uint8_t row,
+                              unsigned int d)
+{
+  return w->wall[row][col][d & 3U];
+}
+
+/* For this world's geometry (700 mm cells, start (1,5), heading north at
+ * power-up) the pose frame IS the map frame, which is why these two helpers can
+ * be this short. */
+static void cell_from_pose(float x, float y, uint8_t *col, uint8_t *row)
+{
+  *col = (uint8_t)(1 + lroundf(x / 700.0f));
+  *row = (uint8_t)(5 - lroundf(y / 700.0f));
+}
+
+static float heading_for_dir(unsigned int d)
+{
+  static const float hd[4] = { 90.0f, 0.0f, -90.0f, 180.0f };
+
+  return hd[d & 3U];
+}
+
+static unsigned int dir_from_delta(float dx, float dy)
+{
+  if (fabsf(dy) >= fabsf(dx))
+  {
+    return (dy > 0.0f) ? 0U : 2U;
+  }
+  return (dx > 0.0f) ? 1U : 3U;
+}
+
+typedef struct
+{
+  uint32_t legs;      /* legs driven                                  */
+  uint32_t refused;   /* legs the "guard" refused (walls it hit)      */
+  pose_t   end;
+  uint8_t  finished;
+  uint8_t  no_path;
+} trip_t;
+
+/* One trip = the maze_run loop, with the guard replaced by the world. */
+static trip_t drive_trip(const world_t *w, pose_t start, uint32_t max_steps)
+{
+  path_point_t      pts[Q_PATH_CAPACITY];
+  maze_leg_result_t kind;
+  trip_t            t;
+
+  memset(&t, 0, sizeof(t));
+  t.end = start;
+
+  while ((t.legs + t.refused) < max_steps)
+  {
+    uint8_t col = 0U;
+    uint8_t row = 0U;
+    unsigned int d;
+    int n;
+
+    kind = MAZE_LEG_ERROR;
+    n = maze_plan_leg(&t.end, pts, Q_PATH_CAPACITY, &kind);
+    if (n < 0) { t.no_path = 1U; break; }
+    if (kind == MAZE_LEG_FINISHED) { t.finished = 1U; break; }
+    if (kind == MAZE_LEG_NO_PATH) { t.no_path = 1U; break; }
+    if (kind == MAZE_LEG_NEED_LOCATION) { break; }
+    if (kind == MAZE_LEG_WAIT)
+    {
+      /* The model car is always stopped, so this must not happen; if it does,
+       * do not spin here (the firmware bounds it with MAZE_LEG_TIMEOUT_MS). */
+      t.end.v_mm_s = 0.0f;
+      t.end.w_dps = 0.0f;
+      t.refused++;
+      continue;
+    }
+    if ((kind != MAZE_LEG_PATH) || (n <= 0))
+    {
+      break;
+    }
+
+    cell_from_pose(t.end.x_mm, t.end.y_mm, &col, &row);
+    d = dir_from_delta((float)pts[n - 1].x_mm - t.end.x_mm,
+                       (float)pts[n - 1].y_mm - t.end.y_mm);
+
+    if (world_has_wall(w, col, row, d) != 0U)
+    {
+      /* The guard saw the wall and refused; the adapter turns one refusal into
+       * one wall and the planner tries again. */
+      (void)maze_abandon_leg();
+      t.refused++;
+    }
+    else
+    {
+      t.end = make_pose((float)pts[n - 1].x_mm, (float)pts[n - 1].y_mm,
+                        heading_for_dir(d), 0.0f, 0.0f);
+      maze_note_traversed();
+      t.legs++;
+    }
+  }
+  return t;
+}
+
+/* The walls of the test maze: one that the direct route hits first (so run 1
+ * has to learn it the hard way) and one in the east corridor. */
+static void return_leg_world(world_t *w)
+{
+  world_clear(w);
+  world_add_wall(w, 1U, 5U, (unsigned int)FLOOD_NAV_NORTH);
+  world_add_wall(w, 3U, 5U, (unsigned int)FLOOD_NAV_EAST);
+}
+
+static void test_return_leg(void)
+{
+  flood_nav_config_t cfg;
+  maze_stats_t       st;
+  world_t            world;
+  trip_t             out;
+  trip_t             back;
+  float              dx;
+  float              dy;
+
+  maze_forget_map();
+  return_leg_world(&world);
+  five_by_five_cfg(&cfg);
+  check(maze_begin(&cfg) == 0, "return: 5x5 field accepted");
+
+  /* ---- leg 1: Start (1,5) -> Exit (5,1), exploring ---------------------- */
+  out = drive_trip(&world, make_pose(0.0f, 0.0f, 90.0f, 0.0f, 0.0f), 200U);
+  printf("return: leg 1 -> %u legs, %u refused, finished=%u\n",
+         (unsigned)out.legs, (unsigned)out.refused, (unsigned)out.finished);
+  check(out.finished == 1U, "return: leg 1 reaches the exit");
+  check(out.refused > 0U, "return: leg 1 has to hit a wall to learn it");
+  check((out.end.x_mm > 2700.0f) && (out.end.y_mm > 2700.0f),
+        "return: leg 1 ends at the exit cell");
+
+  maze_stop(MAZE_STATE_DONE);
+  maze_get_stats(&st);
+  check(st.map_inherited_edges == 0U, "return: leg 1 started on an empty map");
+
+  /* ---- leg 2: Exit (5,1) -> Start (1,5), on the map leg 1 built -------- */
+  cfg.goal.col = 1U;
+  cfg.goal.row = 5U;
+  check(maze_begin(&cfg) == 0, "return: the second run is accepted");
+  maze_get_stats(&st);
+  printf("return: leg 2 inherits %u edges (carried=%u)\n",
+         (unsigned)st.map_inherited_edges, (unsigned)st.map_carried);
+  check(st.map_carried == 1U, "return: leg 2 carries the map over");
+  check(st.map_inherited_edges > 0U, "return: leg 2 inherits the known edges");
+
+  back = drive_trip(&world, out.end, 200U);
+  printf("return: leg 2 -> %u legs, %u refused, finished=%u, end=(%d,%d)\n",
+         (unsigned)back.legs, (unsigned)back.refused, (unsigned)back.finished,
+         (int)back.end.x_mm, (int)back.end.y_mm);
+  check(back.finished == 1U, "return: leg 2 reaches the start cell");
+  check(back.refused == 0U, "return: leg 2 never drives into a known wall");
+  /* The leg count alone is the route length on both legs (8 cells across a
+   * 5x5), so the honest claim is about the PLANNING STEPS: leg 1 pays for the
+   * walls it has to hit, leg 2 pays for the route only.  On the real field the
+   * same mechanism shows up as 41 legs out and ~8-16 back, because there a leg
+   * also ends at every cell centre where the observer re-plans. */
+  check((back.legs + back.refused) < (out.legs + out.refused),
+        "return: the return trip needs fewer planning steps than the outward one");
+  check(back.legs <= out.legs, "return: leg 2 drives no more cells than leg 1");
+
+  /* Within 100 mm of the start cell centre (X = 0, Y = 0): the acceptance
+   * criterion the handover asks for on the real field. */
+  dx = back.end.x_mm;
+  dy = back.end.y_mm;
+  printf("return: end of leg 2 is %.0f mm from the start cell centre\n",
+         sqrt((double)((dx * dx) + (dy * dy))));
+  check(sqrt((double)((dx * dx) + (dy * dy))) <= 100.0,
+        "return: leg 2 stops within 100 mm of the start cell centre");
+
+  /* ---- control: forget the map and the same trip explores again -------- */
+  maze_forget_map();
+  check(maze_begin(&cfg) == 0, "return: control run accepted");
+  maze_get_stats(&st);
+  check((st.map_carried == 0U) && (st.map_inherited_edges == 0U),
+        "return: after maze_forget_map() nothing is carried over");
+  back = drive_trip(&world, out.end, 200U);
+  check(back.refused > 0U,
+        "return: without the map the same return leg has to re-learn walls");
+}
+
+/* Which begins keep the map.  Same field + a moved goal is the return leg; a
+ * moved origin (start cell / heading / cell size / grid) is not. */
+static void test_map_policy(void)
+{
+  flood_nav_config_t cfg;
+  maze_stats_t       st;
+  pose_t             pose = make_pose(0.0f, 0.0f, 90.0f, 0.0f, 0.0f);
+
+  maze_forget_map();
+  five_by_five_cfg(&cfg);
+  check(maze_begin(&cfg) == 0, "policy: 5x5 accepted");
+
+  /* Learn one edge: a wall 350 mm straight ahead of the start cell. */
+  fill_scan(5000U, 1U, 0U);
+  {
+    uint16_t b;
+
+    for (b = 0U; b < 10U; b++)
+    {
+      scan_dist[b] = 350U;
+    }
+  }
+  (void)maze_observe_scan(&pose, scan_dist, scan_age, scan_ret);
+  check(maze_map_edges() > 0U, "policy: an observation is recorded in the map");
+  check(maze_map_edges() <= 4U, "policy: only the four edges of one cell can change");
+
+  cfg.goal.col = 1U;
+  cfg.goal.row = 5U;
+  check(maze_begin(&cfg) == 0, "policy: different goal accepted");
+  maze_get_stats(&st);
+  check((st.map_carried == 1U) && (st.map_inherited_edges > 0U),
+        "policy: only the goal changed, so the map is carried");
+
+  cfg.cols = 6U;
+  check(maze_begin(&cfg) == 0, "policy: a wider grid is accepted");
+  maze_get_stats(&st);
+  check((st.map_carried == 0U) && (st.map_inherited_edges == 0U),
+        "policy: a different grid drops the map");
+  cfg.cols = 5U;
+
+  cfg.cell_mm = 600U;
+  check(maze_begin(&cfg) == 0, "policy: a smaller cell is accepted");
+  maze_get_stats(&st);
+  check(st.map_carried == 0U, "policy: a different cell size drops the map");
+  cfg.cell_mm = (uint16_t)MAZE_CELL_MM;
+
+  cfg.start.col = 2U;
+  check(maze_begin(&cfg) == 0, "policy: a moved start cell is accepted");
+  maze_get_stats(&st);
+  check(st.map_carried == 0U, "policy: a moved pose origin drops the map");
+  cfg.start.col = 1U;
+
+  cfg.initial_heading = FLOOD_NAV_EAST;
+  check(maze_begin(&cfg) == 0, "policy: a different heading is accepted");
+  maze_get_stats(&st);
+  check(st.map_carried == 0U, "policy: a different heading drops the map");
+  cfg.initial_heading = FLOOD_NAV_NORTH;
+
+  /* Back to the known field: the map was dropped by the runs above, so this is
+   * a fresh one - which is the safe direction. */
+  check(maze_begin(&cfg) == 0, "policy: the original field is accepted again");
+  maze_get_stats(&st);
+  check(st.map_carried == 0U, "policy: after a dropped map nothing comes back");
+}
+
+/* ------------------------------------------------------------------------- */
+/* 9. the goal settle: arrived is not the same as finished braking            */
+/* ------------------------------------------------------------------------- */
+static void test_goal_settle(void)
+{
+  flood_nav_config_t cfg;
+  path_point_t       pts[Q_PATH_CAPACITY];
+  maze_leg_result_t  kind;
+  pose_t             rolling;
+  pose_t             still;
+  pose_t             short_of_goal;
+  pose_t             off_centre;
+  int n;
+
+  maze_forget_map();
+  five_by_five_cfg(&cfg);
+  check(maze_begin(&cfg) == 0, "settle: 5x5 accepted");
+
+  /* The goal centre is (2800, 2800); the axle stops 45 mm short of it, so the
+   * measured end pose of the 2026-11-28 run was (2746, 2790) - body centre
+   * (2791, 2794), i.e. well inside the 30 mm tolerance, but the car was still
+   * rolling when the planner looked. */
+  rolling = make_pose(2746.0f, 2790.0f, 5.3f, 40.0f, 0.0f);
+  still = make_pose(2746.0f, 2790.0f, 5.3f, 0.0f, 0.0f);
+  short_of_goal = make_pose(2600.0f, 2790.0f, 5.3f, 0.0f, 0.0f);
+  off_centre = make_pose(2450.0f, 2790.0f, 5.3f, 40.0f, 0.0f);
+
+  kind = MAZE_LEG_ERROR;
+  n = maze_plan_leg(&rolling, pts, Q_PATH_CAPACITY, &kind);
+  check((kind == MAZE_LEG_WAIT) && (n == 0),
+        "settle: at the goal centre and still rolling -> WAIT, not another leg");
+
+  kind = MAZE_LEG_ERROR;
+  n = maze_plan_leg(&still, pts, Q_PATH_CAPACITY, &kind);
+  check((kind == MAZE_LEG_FINISHED) && (n == 0),
+        "settle: the same pose at rest is FINISHED");
+
+  /* Not at the centre yet: it must still drive. */
+  kind = MAZE_LEG_ERROR;
+  n = maze_plan_leg(&short_of_goal, pts, Q_PATH_CAPACITY, &kind);
+  check((kind == MAZE_LEG_PATH) && (n > 0),
+        "settle: short of the goal centre it still emits a path");
+
+  /* In the goal CELL but far from its centre, and rolling: still a path.  The
+   * WAIT shortcut must key on the centre, not on the cell. */
+  kind = MAZE_LEG_ERROR;
+  n = maze_plan_leg(&off_centre, pts, Q_PATH_CAPACITY, &kind);
+  check((kind == MAZE_LEG_PATH) && (n > 0),
+        "settle: in the goal cell but off its centre still drives");
+}
+
 int main(void)
 {
   test_north_run();
@@ -504,8 +848,10 @@ int main(void)
   test_abandon();
   test_motion();
   test_guard();
+  test_return_leg();
+  test_map_policy();
+  test_goal_settle();
   test_config();
-
   printf("\n%s: %d checks, %d failures\n",
          (failures == 0) ? "PASS" : "FAIL", checks, failures);
   return (failures == 0) ? 0 : 1;

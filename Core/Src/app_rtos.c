@@ -937,6 +937,20 @@ static void maze_run(const cmd_msg_t *start)
              (unsigned)cfg.initial_heading,
              (unsigned long)cfg.goal.col, (unsigned long)cfg.goal.row);
 
+  /* Say where the map came from.  The return leg (brief 5b) is exactly a second
+   * run over the map the first one built, so "carried over" vs "starts empty"
+   * is the line that tells an operator whether the two legs were joined up -
+   * and, on the field, whether a 'Z' or a power cycle broke the chain. */
+  {
+    maze_stats_t ms0;
+
+    maze_get_stats(&ms0);
+    dbg_printf("[maze] map: %lu edges %s\r\n",
+               (unsigned long)ms0.edges_known,
+               (ms0.map_carried != 0U) ? "carried over from the previous run" :
+                                         "starts empty (new field or pose zeroed)");
+  }
+
   (void)osEventFlagsClear(evt_nav, APP_NAV_EVT_BLOCKED | APP_NAV_EVT_LEG_DONE);
   guard_block_reported = 0U;
   guard_run_owner = 1U;
@@ -1147,8 +1161,8 @@ static void maze_run(const cmd_msg_t *start)
   {
     maze_stats_t ms;
     maze_get_stats(&ms);
-    dbg_printf("[maze] summary: legs %lu | obs %lu (%lu wall) | guard %lu veto / %lu checks, wc %lu us | blocked %lu\r\n",
-               (unsigned long)ms.legs,
+    dbg_printf("[maze] summary: legs %lu this run / %lu total | obs %lu (%lu wall) | guard %lu veto / %lu checks, wc %lu us | blocked %lu\r\n",
+               (unsigned long)ms.run_legs, (unsigned long)ms.legs,
                (unsigned long)ms.observations, (unsigned long)ms.walls_seen,
                (unsigned long)ms.guard_stops, (unsigned long)ms.guard_checks,
                (unsigned long)ms.guard_us_max, (unsigned long)ms.blocked);
@@ -1291,8 +1305,14 @@ static void path_task(void *argument)
       path_note_aborted();
       guard_run_owner = 0U;
       maze_guard_arm(0U);
+      /* The pose origin is about to move to wherever the car is standing, so
+       * every edge in the kept map is suddenly in the wrong place.  Drop it
+       * here, in the planner's own task: maze_forget_map() must not be called
+       * from the command sink, which runs at a lower priority and could be
+       * preempted in the middle of the update. */
+      maze_forget_map();
       g_pose_reset_req = 1U;
-      dbg_printf("[nav] ZERO: Q_Path cleared, pose + encoders will zero\r\n");
+      dbg_printf("[nav] ZERO: Q_Path cleared, pose + encoders will zero, maze map dropped\r\n");
     }
     else
     {
@@ -1407,12 +1427,26 @@ static void console_poll(void)
   }
   else if ((ch == (uint8_t)'c') || (ch == (uint8_t)'C'))
   {
-    /* Zero the odometry.  Deliberately NOT done here: the Pose task owns the
-     * encoder counters (CODING_STANDARDS 0.3), so this only raises a request and
-     * the Pose task performs pose_reset() at the top of its next cycle.  That is
-     * the difference between a clean zero and a torn 32-bit total. */
-    g_pose_reset_req = 1U;
-    dbg_printf("[enc] zero requested (pose + both encoder totals)\r\n");
+    /* Zero the odometry - via the command queue, not by poking the Pose task's
+     * request directly.  'Z' over Bluetooth already travels this path, and
+     * since 2026-11-29 it also drops the kept maze map (the pose origin moves,
+     * so the map is in the wrong place).  Going through cmd_sink() means the
+     * console key and the radio command cannot drift apart.
+     *
+     * The Pose task still owns the encoder counters (CODING_STANDARDS 0.3):
+     * cmd_sink only raises the request, exactly as before. */
+    cmd_msg_t z;
+
+    memset(&z, 0, sizeof(z));
+    z.type = (uint8_t)CMD_TYPE_ZERO;
+    if (cmd_sink(&z) == BT_OK)
+    {
+      dbg_printf("[enc] zero queued (pose + both encoder totals, maze map dropped)\r\n");
+    }
+    else
+    {
+      dbg_printf("[enc] zero refused: Q_Cmd full\r\n");
+    }
   }
   else if ((ch == (uint8_t)'e') || (ch == (uint8_t)'E'))
   {
@@ -1434,7 +1468,7 @@ static void console_poll(void)
   else if ((ch == (uint8_t)'h') || (ch == (uint8_t)'H') || (ch == (uint8_t)'?'))
   {
     dbg_printf("[cmd] s=stop lidar g=restart lidar f/b=both fwd/rev "
-               "l/r=left/right only x=stop c=zero enc e=read enc i=prio demo d=i2c scan "
+               "l/r=left/right only x=stop c=zero enc+map e=read enc i=prio demo d=i2c scan "
                "m=maze run k=key probe u=collision gate bypass (UNSAFE) h=help\r\n");
   }
   else if ((ch == (uint8_t)'k') || (ch == (uint8_t)'K'))
@@ -1679,7 +1713,7 @@ static void status_line_1hz(void)
 
   /* ---- line 2: pose, Q_Path, path progress, maze ----------------------- */
   h10 = (int32_t)lroundf(p.heading_deg * 10.0f);
-  dbg_printf("[1s] P: eh%ld.%ld ex%ld ey%ld | QP: %lu | PATH: g%lu r%lu | MZ: %c %lu,%lu l%lu\r\n",
+  dbg_printf("[1s] P: eh%ld.%ld ex%ld ey%ld | QP: %lu | PATH: g%lu r%lu | MZ: %c %lu,%lu l%lu e%lu\r\n",
              (long)(h10 / 10),
              (long)((h10 % 10 < 0) ? -(h10 % 10) : (h10 % 10)),
              (long)lroundf(p.x_mm),
@@ -1690,7 +1724,8 @@ static void status_line_1hz(void)
              maze_state_letter(mz.state),
              (unsigned long)mz.goal_col,
              (unsigned long)mz.goal_row,
-             (unsigned long)mz.legs);
+             (unsigned long)mz.legs,
+             (unsigned long)mz.edges_known);
 
   /* ---- line 3: I2C, heap, watchdog, IMU rate --------------------------- */
   hold_us = bs.hold_us_max;
@@ -1912,6 +1947,32 @@ static void ui_start_run(void)
              (unsigned)uc->goal_col, (unsigned)uc->goal_row);
 }
 
+/* Brief section 5e, "return to origin": run back to the START cell.
+ *
+ * It is the same message 'M <start col> <start row>' produces, so nothing new
+ * happens in the planner - what makes it a RETURN is that the pose is not
+ * zeroed, so maze_begin() carries the map over (maze.h, "the map survives a
+ * run").  That is also why the goal has to be the configured start cell and not
+ * (0, 0): the start cell is where the pose origin sits. */
+static void ui_start_return(void)
+{
+  const ui_config_t *uc = ui_config_get();
+  cmd_msg_t cmd;
+
+  memset(&cmd, 0, sizeof(cmd));
+  cmd.type = (uint8_t)CMD_TYPE_MAZE;
+  cmd.x_mm = (int16_t)uc->start_col;
+  cmd.y_mm = (int16_t)uc->start_row;
+
+  if (cmd_sink(&cmd) != BT_OK)
+  {
+    dbg_printf("[ui] return not queued: command buffer full\r\n");
+    return;
+  }
+  dbg_printf("[ui] return-to-origin queued: goal %u,%u (the map is kept)\r\n",
+             (unsigned)uc->start_col, (unsigned)uc->start_row);
+}
+
 static void ui_handle_buttons(void)
 {
   btn_id_t key;
@@ -1933,6 +1994,13 @@ static void ui_handle_buttons(void)
     else if ((key == BTN_OK) && (ev == BTN_EV_DOWN))
     {
       ui_start_run();
+    }
+    else if ((key == BTN_PREV) && (ev == BTN_EV_DOWN))
+    {
+      /* Status page only: PREV has no meaning outside the editor, so it carries
+       * the "return to origin" function brief 5e asks for.  Nothing is zeroed,
+       * so the run inherits the map - which is the whole point of a return. */
+      ui_start_return();
     }
     else if ((key == BTN_SEL) && (ev == BTN_EV_DOWN))
     {
@@ -2030,7 +2098,7 @@ static void oled_task(void *argument)
       oled_row(4U, "I2C ok%lu e%lu", (unsigned long)bs.ok, (unsigned long)bs.err);
       oled_row(5U, "OLED %s", (oled_is_present() != 0U) ? "ok" : "absent");
       oled_row(6U, "H src %s", (p.heading_src == 0U) ? "gyro" : "wheel");
-      oled_row(7U, "OK=GO SEL=STOP");
+      oled_row(7U, "OK=GO SEL=STOP ^HOME");
 
       if (ui_status_dirty != 0U)
       {

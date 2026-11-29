@@ -166,6 +166,9 @@ typedef struct
   uint32_t runs;            /* maze runs started                           */
   uint32_t runs_done;       /* runs that reached the goal                  */
   uint32_t legs;            /* planning steps that produced waypoints      */
+  uint32_t run_legs;        /* of those, in the run that is (or was) current */
+  uint32_t edges_known;     /* cell edges in the map right now             */
+  uint32_t map_inherited_edges; /* how many the last run started with     */
   uint32_t no_path;         /* flood_nav reported NO_PATH                  */
   uint32_t blocked;         /* PID task refused a motion (guard veto)      */
   uint32_t timeouts;        /* stuck on a leg                              */
@@ -178,6 +181,7 @@ typedef struct
   int32_t  guard_result;    /* last lidar_guard_evaluate() value           */
   uint32_t guard_age_ms;    /* age of that verdict when last read          */
   uint8_t  state;           /* maze_state_t                                */
+  uint8_t  map_carried;     /* the last run started on a carried-over map  */
   uint8_t  goal_col;
   uint8_t  goal_row;
 } maze_stats_t;
@@ -192,9 +196,41 @@ void maze_init(void);
 /* Start a run: validate the config, init flood_nav, wall off everything that
  * leaves the cross, and remember the goal.  Does NOT touch the waypoint queue.
  * Returns 0 on success, negative if flood_nav rejected the configuration.
- * Only one run exists at a time; calling this again restarts from the current
- * pose and clears the explored map. */
+ *
+ * THE MAP SURVIVES A RUN - THAT IS WHAT MAKES Exit->Start POSSIBLE
+ * ---------------------------------------------------------------
+ * Brief section 5b asks for "Start->Exit, then use the map to return".  The
+ * planner's goal is fixed by flood_nav_init(), so a second run to a different
+ * cell needs a new init, and a new init wipes the planner's map.  This file
+ * therefore keeps its own copy of every edge it has ever confirmed (2 bits per
+ * cell edge, 1 KB) and REPLAYS it after the init.
+ *
+ * A run therefore inherits the map when, and only when, the map is still in the
+ * same frame as the pose:
+ *   - the previous run used the same cols/rows/cell_mm/start cell/heading, and
+ *   - the pose has not been zeroed since (a zero moves the origin, so the whole
+ *     map would have to be re-registered; maze_forget_map() is called from the
+ *     'Z' / 'c' path instead - see app_rtos.c).
+ * Anything else starts empty, exactly like before this existed.  Changing only
+ * the goal keeps the map, which is the return leg.
+ *
+ * The traversed-edge record and the per-cell refusal counts belong to the same
+ * map, so they are carried with it (they are the strongest evidence in it, and
+ * dropping them on the way back would let one noisy scan re-wall the corridor
+ * the car has just driven through). */
 int maze_begin(const flood_nav_config_t *cfg);
+
+/* Throw the map away: the pose origin has moved (a 'Z'), or the field was
+ * reconfigured.  The next maze_begin() then starts from an empty map.
+ *
+ * THREAD: PathGen task only, like every other writer of the planner's map.  In
+ * particular do NOT call it from the command sink, which runs in the BT RX task
+ * and could be preempted mid-update by the planner. */
+void maze_forget_map(void);
+
+/* How many cell edges the map currently has an opinion about (0 until a run has
+ * learned something).  For the console log and the 1 Hz line. */
+uint32_t maze_map_edges(void);
 
 /* Leave RUNNING for `reason` (IDLE when the caller cancelled).  Does not touch
  * the waypoint queue or the motor - the caller owns those. */
@@ -206,6 +242,13 @@ void maze_stop(maze_state_t reason);
  * nothing is copied twice) and returns how many.  *kind says what happened,
  * including "nothing to drive" cases, so the caller never has to inspect a
  * flood_nav enum itself.
+ *
+ * MAZE_LEG_WAIT also covers "in the goal cell, at the goal centre, still
+ * rolling": the car has arrived, it just has not finished braking.  Without
+ * that case the coast-down read as "not finished yet, drive another
+ * millimetre" - on 2026-11-28 the log printed "leg -> 2756,2793 (1 waypoints)"
+ * thirty times while the car was effectively standing still, and only then
+ * declared the goal reached.
  *
  * Thread: PathGen task only.  flood_nav is single-owner and not reentrant. */
 int maze_plan_leg(const pose_t *pose, path_point_t *pts, uint16_t max_points,

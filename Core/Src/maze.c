@@ -259,6 +259,167 @@ static void maze_traversed_mark(flood_nav_cell_t cell, unsigned int d)
   s_traversed_edge[cell.row - 1U][d] |= (uint8_t)(1U << (cell.col - 1U));
 }
 
+/* ---- the map that outlives one run (2026-11-29) ---------------------------
+ * WHY THIS EXISTS
+ * ---------------
+ * Brief section 5b: explore Start->Exit, then use THAT MAP to drive back.  The
+ * planner's goal is fixed by flood_nav_init() and cannot be changed, so the
+ * return leg needs a second init, and a second init resets the whole map to
+ * "perimeter WALL, everything else UNKNOWN" (flood_nav.c: flood_nav_init).
+ *
+ * So the map is kept here, in the one file that already owns every write to the
+ * planner: two bits per cell edge, all 32x32 of them, 1 KB.  Every confirmation
+ * goes through maze_map_observe() below, which records it in this copy as well;
+ * maze_edge_replay() then feeds the copy back into a freshly initialised
+ * planner.
+ *
+ * WHY BOTHER - could the observer not just re-learn it?
+ * ----------------------------------------------------
+ * Not for free: re-learning costs the exploration of the first run.  On the
+ * 2026-11-28 field run the first leg was 41 planning steps and ~70 s; the return
+ * has every edge already known, so the planner picks a route on the first call.
+ * That is the whole point of the requirement.
+ *
+ * WHAT INVALIDATES IT: a moved pose origin ('Z' / 'c' / power cycle) or a
+ * changed field geometry - see maze_begin().  The map is anchored to the cell
+ * grid the pose origin sits in, so once the origin moves, every edge in here is
+ * in the wrong place and must be dropped, not reinterpreted. */
+#define MAZE_EDGE_SLOTS   (FLOOD_NAV_MAX_COLS * FLOOD_NAV_MAX_ROWS * 4U)
+
+static uint8_t  s_edge_bits[(MAZE_EDGE_SLOTS + 3U) / 4U];   /* 2 bits per edge  */
+static uint32_t s_edge_known;                               /* edges with a value */
+
+static uint8_t maze_edge_slot_valid(flood_nav_cell_t cell, unsigned int d)
+{
+  return ((cell.row >= 1U) && (cell.row <= FLOOD_NAV_MAX_ROWS) &&
+          (cell.col >= 1U) && (cell.col <= FLOOD_NAV_MAX_COLS) &&
+          (d <= 3U)) ? 1U : 0U;
+}
+
+/* Slot layout is fixed at the maximum grid size so the packing does not depend
+ * on the configured field: same index for the same edge in every run. */
+static uint32_t maze_edge_slot(flood_nav_cell_t cell, unsigned int d)
+{
+  return ((((uint32_t)cell.row - 1U) * FLOOD_NAV_MAX_COLS) +
+          ((uint32_t)cell.col - 1U)) * 4U + d;
+}
+
+static flood_nav_edge_t maze_edge_get(flood_nav_cell_t cell, unsigned int d)
+{
+  uint32_t slot;
+
+  if (maze_edge_slot_valid(cell, d) == 0U)
+  {
+    return FLOOD_NAV_UNKNOWN;
+  }
+  slot = maze_edge_slot(cell, d);
+  return (flood_nav_edge_t)((s_edge_bits[slot >> 2U] >>
+                             (uint8_t)((slot & 3U) * 2U)) & 3U);
+}
+
+static void maze_edge_put(flood_nav_cell_t cell, unsigned int d,
+                          flood_nav_edge_t edge)
+{
+  uint32_t slot;
+  uint8_t  shift;
+  uint8_t *byte;
+
+  if (maze_edge_slot_valid(cell, d) == 0U)
+  {
+    return;
+  }
+  slot = maze_edge_slot(cell, d);
+  shift = (uint8_t)((slot & 3U) * 2U);
+  byte = &s_edge_bits[slot >> 2U];
+
+  if ((maze_edge_get(cell, d) == FLOOD_NAV_UNKNOWN) &&
+      (edge != FLOOD_NAV_UNKNOWN))
+  {
+    s_edge_known++;
+  }
+  *byte = (uint8_t)((*byte & (uint8_t)~(uint8_t)(3U << shift)) |
+                    (uint8_t)(((uint8_t)edge & 3U) << shift));
+}
+
+/* One confirmed edge: the planner, and the copy that survives the next init.
+ * flood_nav_observe() mirrors an edge to its neighbour (its own invariant), so
+ * the copy mirrors too - that is what makes a replay idempotent. */
+static flood_nav_result_t maze_map_observe(flood_nav_cell_t cell,
+                                           unsigned int d,
+                                           flood_nav_edge_t edge)
+{
+  flood_nav_result_t result = flood_nav_observe(cell, (flood_nav_direction_t)d,
+                                               edge);
+
+  if (result == FLOOD_NAV_READY)
+  {
+    flood_nav_cell_t neighbour;
+
+    maze_edge_put(cell, d, edge);
+    if (maze_neighbor(cell, d, &neighbour) != 0U)
+    {
+      maze_edge_put(neighbour, (d + 2U) & 3U, edge);
+    }
+  }
+  return result;
+}
+
+/* After flood_nav_init(): put the kept map back.  Plain flood_nav_observe() is
+ * used on purpose - the copy is already the source of truth here, so this must
+ * not count or reshape it. */
+static void maze_edge_replay(void)
+{
+  uint16_t row;
+  uint16_t col;
+
+  for (row = 1U; row <= s_maze.cfg.rows; row++)
+  {
+    for (col = 1U; col <= s_maze.cfg.cols; col++)
+    {
+      flood_nav_cell_t cell;
+      unsigned int d;
+
+      cell.col = col;
+      cell.row = row;
+      for (d = 0U; d < 4U; d++)
+      {
+        flood_nav_edge_t edge = maze_edge_get(cell, d);
+
+        if (edge == FLOOD_NAV_UNKNOWN)
+        {
+          continue;
+        }
+        (void)flood_nav_observe(cell, (flood_nav_direction_t)d, edge);
+      }
+    }
+  }
+}
+
+/* Is the kept map still in the frame the pose is in?  Only the GOAL may change
+ * between the two legs of a round trip, so it is deliberately not compared. */
+static uint8_t maze_same_field(const flood_nav_config_t *a,
+                               const flood_nav_config_t *b)
+{
+  return ((a->cols == b->cols) && (a->rows == b->rows) &&
+          (a->cell_mm == b->cell_mm) &&
+          (a->start.col == b->start.col) && (a->start.row == b->start.row) &&
+          (a->initial_heading == b->initial_heading)) ? 1U : 0U;
+}
+
+void maze_forget_map(void)
+{
+  memset(s_edge_bits, 0, sizeof(s_edge_bits));
+  s_edge_known = 0U;
+  memset(s_traversed_edge, 0, sizeof(s_traversed_edge));
+  memset(s_cell_fail, 0, sizeof(s_cell_fail));
+  s_last_valid = 0U;
+}
+
+uint32_t maze_map_edges(void)
+{
+  return s_edge_known;
+}
+
 /* Wall off every edge that leaves the cross, so the planner cannot cut a
  * diagonal across the four corner cells - which are outside the tape and lead
  * straight off the field.  Corridor edges are left UNKNOWN on purpose: the
@@ -310,8 +471,7 @@ static void maze_seed_field(void)
         }
         if (maze_in_cross(neighbour) == 0U)
         {
-          (void)flood_nav_observe(cell, (flood_nav_direction_t)d,
-                                  FLOOD_NAV_WALL);
+          (void)maze_map_observe(cell, d, FLOOD_NAV_WALL);
           /* BOTH sides: the observer walks every cell and every direction, so
            * marking only the inside would let the outside cell rewrite the
            * edge on the very next scan. */
@@ -330,9 +490,8 @@ void maze_init(void)
 {
   memset(&s_maze, 0, sizeof(s_maze));
   memset(&s_stats, 0, sizeof(s_stats));
-  memset(s_cell_fail, 0, sizeof(s_cell_fail));
-  memset(s_traversed_edge, 0, sizeof(s_traversed_edge));
-  s_last_valid = 0U;
+  memset(s_seeded_edge, 0, sizeof(s_seeded_edge));
+  maze_forget_map();
   s_maze.state = MAZE_STATE_IDLE;
   s_maze.goal_col = (uint8_t)MAZE_DEFAULT_GOAL_COL;
   s_maze.goal_row = (uint8_t)MAZE_DEFAULT_GOAL_ROW;
@@ -343,6 +502,8 @@ void maze_init(void)
 
 int maze_begin(const flood_nav_config_t *cfg)
 {
+  uint8_t keep;
+
   if (cfg == NULL)
   {
     return -1;
@@ -360,21 +521,42 @@ int maze_begin(const flood_nav_config_t *cfg)
     return -1;
   }
 
+  /* Decide BEFORE s_maze.cfg is replaced: maze_same_field() asks whether the
+   * kept map still describes the grid the new run is going to use.  Same field
+   * and a moved goal is the return leg, and that is exactly when the map must
+   * survive. */
+  keep = ((s_maze.initialized != 0U) &&
+          (maze_same_field(&s_maze.cfg, cfg) != 0U)) ? 1U : 0U;
+
   s_maze.cfg = *cfg;
   s_maze.initialized = 1U;
   s_maze.state = MAZE_STATE_RUNNING;
-  /* A new run starts with a fresh failure record: the map it inherits is the
-   * one flood_nav_init() just built, so old refusals no longer apply. */
-  memset(s_cell_fail, 0, sizeof(s_cell_fail));
-  memset(s_traversed_edge, 0, sizeof(s_traversed_edge));
-  s_last_valid = 0U;
   s_maze.goal_col = (uint8_t)cfg->goal.col;
   s_maze.goal_row = (uint8_t)cfg->goal.row;
 
   s_stats.runs++;
+  s_stats.run_legs = 0U;
   s_stats.state = (uint8_t)MAZE_STATE_RUNNING;
   s_stats.goal_col = s_maze.goal_col;
   s_stats.goal_row = s_maze.goal_row;
+
+  if (keep != 0U)
+  {
+    maze_edge_replay();
+  }
+  else
+  {
+    /* A new field, or the pose origin moved: the old edges are in the wrong
+     * places, and a wrong wall is worse than no wall (the planner would route
+     * around a corridor that is actually open).  Forget, do not translate. */
+    maze_forget_map();
+  }
+
+  /* "Carried" means the run inherited knowledge, not merely that the frame
+   * matched: an emptied map has nothing to hand over.  Set before the field
+   * seeding below, which adds edges of its own. */
+  s_stats.map_carried = ((keep != 0U) && (s_edge_known > 0U)) ? 1U : 0U;
+  s_stats.map_inherited_edges = s_edge_known;
 
   maze_seed_field();
   return 0;
@@ -398,11 +580,8 @@ void maze_note_traversed(void)
   }
   maze_traversed_mark(s_last_cell, s_last_dir);
   maze_traversed_mark(neighbour, (s_last_dir + 2U) & 3U);
-  (void)flood_nav_observe(s_last_cell, (flood_nav_direction_t)s_last_dir,
-                          FLOOD_NAV_OPEN);
-  (void)flood_nav_observe(neighbour,
-                          (flood_nav_direction_t)((s_last_dir + 2U) & 3U),
-                          FLOOD_NAV_OPEN);
+  (void)maze_map_observe(s_last_cell, s_last_dir, FLOOD_NAV_OPEN);
+  (void)maze_map_observe(neighbour, (s_last_dir + 2U) & 3U, FLOOD_NAV_OPEN);
 }
 
 void maze_stop(maze_state_t reason)
@@ -515,6 +694,23 @@ int maze_plan_leg(const pose_t *pose, path_point_t *pts, uint16_t max_points,
   {
     case FLOOD_NAV_READY:
     case FLOOD_NAV_READY_UNVERIFIED:
+      /* In the goal cell, at the goal centre, but still rolling.  flood_nav's
+       * FINISHED rule also needs `stopped`, so this case fell through to
+       * "drive to the goal centre" - a target about 45 mm ahead - and the next
+       * cycle did the same thing again.  On 2026-11-28 that kept the car
+       * creeping at the exit for ~30 s and printed 30 identical one-waypoint
+       * legs while it was standing still.
+       *
+       * Nothing has to be driven: the previous leg's last waypoint has already
+       * been reached, so the controller is braking.  Report WAIT, let it settle,
+       * and the next call is FINISHED. */
+      if ((cell.col == s_maze.cfg.goal.col) &&
+          (cell.row == s_maze.cfg.goal.row) &&
+          (location.at_goal_center != 0U))
+      {
+        *kind = MAZE_LEG_WAIT;
+        return 0;
+      }
       break;
 
     case FLOOD_NAV_FINISHED:
@@ -589,6 +785,7 @@ int maze_plan_leg(const pose_t *pose, path_point_t *pts, uint16_t max_points,
 
   *kind = MAZE_LEG_PATH;
   s_stats.legs++;
+  s_stats.run_legs++;
   return n;
 }
 
@@ -770,8 +967,7 @@ uint16_t maze_observe_scan(const pose_t *pose, const uint16_t *dist_mm,
      * to treat it as unverified rather than trusting it. */
     if ((wall >= MAZE_OBS_MIN_VOTES) && (wall > open))
     {
-      if (flood_nav_observe(cell, (flood_nav_direction_t)d, FLOOD_NAV_WALL)
-          == FLOOD_NAV_READY)
+      if (maze_map_observe(cell, d, FLOOD_NAV_WALL) == FLOOD_NAV_READY)
       {
         submitted++;
         s_stats.walls_seen++;
@@ -780,8 +976,7 @@ uint16_t maze_observe_scan(const pose_t *pose, const uint16_t *dist_mm,
     }
     else if ((open >= MAZE_OBS_MIN_VOTES) && (open > wall))
     {
-      if (flood_nav_observe(cell, (flood_nav_direction_t)d, FLOOD_NAV_OPEN)
-          == FLOOD_NAV_READY)
+      if (maze_map_observe(cell, d, FLOOD_NAV_OPEN) == FLOOD_NAV_READY)
       {
         submitted++;
         open_mask |= (uint8_t)(1U << d);
@@ -840,8 +1035,7 @@ uint8_t maze_abandon_leg(void)
    * This is weaker evidence than a LiDAR vote - the obstacle may be an
    * obstacle rather than a wall - but flood_nav only has two states, and
    * "do not drive into it again" is the useful one. */
-  (void)flood_nav_observe(cell, (flood_nav_direction_t)s_last_dir,
-                          FLOOD_NAV_WALL);
+  (void)maze_map_observe(cell, s_last_dir, FLOOD_NAV_WALL);
 
   if ((cell.row >= 1U) && (cell.row <= FLOOD_NAV_MAX_ROWS) &&
       (cell.col >= 1U) && (cell.col <= FLOOD_NAV_MAX_COLS))
@@ -860,8 +1054,7 @@ uint8_t maze_abandon_leg(void)
        * instead of oscillating between two equally bad choices. */
       for (d = 0U; d < 4U; d++)
       {
-        (void)flood_nav_observe(cell, (flood_nav_direction_t)d,
-                                FLOOD_NAV_WALL);
+        (void)maze_map_observe(cell, d, FLOOD_NAV_WALL);
       }
       sealed = 1U;
     }
@@ -1046,4 +1239,5 @@ void maze_get_stats(maze_stats_t *out)
   out->state = (uint8_t)s_maze.state;
   out->goal_col = s_maze.goal_col;
   out->goal_row = s_maze.goal_row;
+  out->edges_known = s_edge_known;
 }
