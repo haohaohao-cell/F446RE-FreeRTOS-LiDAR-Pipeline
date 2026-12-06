@@ -148,6 +148,7 @@ class State:
                 "run_state": run_state,
                 "events": list(self.events),
                 "bench": self.bench,
+                "bypass": self.mcu.get("bypass") == "1",
             }
 
 
@@ -232,6 +233,10 @@ class McuReader(threading.Thread):
             s.mcu["STK"] = line[5:]
         elif line.startswith("[1s] SAFE:"):
             s.mcu["SAFE"] = line[10:]
+        elif line.startswith("[1s] L:"):
+            # The 1 Hz link line carries " BP" while the collision gate is
+            # bypassed; expose it so the page can show a red warning.
+            s.mcu["bypass"] = "1" if " BP" in line else "0"
         elif line.startswith("[1s] P:"):
             m = re.search(r"MZ: (\S+) (\d+),(\d+) l(\d+) e(\d+)", line)
             if m:
@@ -336,6 +341,7 @@ class Handler(BaseHTTPRequestHandler):
             "goal": [f"M {g}"],
             "return": [f"M {st}"],
             "setstart": ["Z", "Z"],
+            "bypass": ["U"],
         }.get(action)
         if cmds is None:
             self._send(400, b'{"error":"unknown action"}', "application/json")

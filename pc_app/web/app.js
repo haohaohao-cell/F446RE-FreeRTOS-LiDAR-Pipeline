@@ -223,6 +223,8 @@ function updateDom() {
 
   $("bench").checked = !!S.bench;
   document.querySelectorAll(".ctrl-grid .btn").forEach((b) => { b.disabled = !S.bench; });
+  $("bypass").hidden = !S.bypass;
+  $("btn-bypass").textContent = S.bypass ? "关闭碰撞旁路 (U)" : "碰撞旁路 U（UNSAFE）";
   $("btn-goal").disabled = !S.bench;
   const hint = $("benchhint");
   hint.textContent = S.bench
@@ -273,7 +275,8 @@ $("bench").addEventListener("change", async (e) => {
 async function cmd(action) {
   const goal = [Number($("gc").value), Number($("gr").value)];
   const start = [Number($("sc").value), Number($("sr").value)];
-  if (goal.some((v) => !(v >= 1 && v <= 5)) || start.some((v) => !(v >= 1 && v <= 5))) {
+  if (action !== "bypass" &&
+      (goal.some((v) => !(v >= 1 && v <= 5)) || start.some((v) => !(v >= 1 && v <= 5)))) {
     alert("格号必须是 1..5");
     return;
   }
@@ -286,6 +289,10 @@ $("btn-stop").addEventListener("click", () => cmd("stop"));
 $("btn-return").addEventListener("click", () => cmd("return"));
 $("btn-setstart").addEventListener("click", () => cmd("setstart"));
 $("btn-goal").addEventListener("click", () => cmd("goal"));
+$("btn-bypass").addEventListener("click", () => {
+  if (!confirm("切换碰撞旁路？旁路时车不会为障碍停车，仅限台架/调试。")) return;
+  cmd("bypass");
+});
 
 ["ly-ogm", "ly-scan", "ly-trail", "ly-plan", "ly-robot"].forEach((id) =>
   $(id).addEventListener("change", draw));

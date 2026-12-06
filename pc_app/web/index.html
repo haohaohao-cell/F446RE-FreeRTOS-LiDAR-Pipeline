@@ -19,6 +19,7 @@
     <span class="pill" id="mode"><span class="dot"></span>仿真</span>
     <span class="pill ok" id="conn"><span class="dot"></span>等待遥测</span>
     <span class="pill" id="rate">— 帧/秒</span>
+    <span class="pill bypass" id="bypass" hidden><span class="dot"></span>旁路 ON</span>
   </div>
 </header>
 
@@ -82,6 +83,7 @@
         <button class="btn danger" id="btn-stop" disabled>停车</button>
         <button class="btn" id="btn-return" disabled>返程</button>
         <button class="btn" id="btn-setstart" disabled>设为起点</button>
+        <button class="btn warn full" id="btn-bypass" disabled>碰撞旁路 U（UNSAFE）</button>
       </div>
       <div class="hint" id="benchhint">台架控制关闭 · 只读遥测</div>
     </section>

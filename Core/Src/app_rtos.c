@@ -345,6 +345,25 @@ static void oled_row(uint8_t row, const char *fmt, ...)
 /* ========================================================================== */
 /* Q_Cmd sink (installed into bt_rx by app_rtos_init)                         */
 /* ========================================================================== */
+/* Collision-gate bypass, shared by the USB console key 'u' and the Bluetooth
+ * command 'U' (CMD_TYPE_BYPASS).  It is deliberately loud: two lines now, and
+ * " BP" on every 1 Hz line, so no log can be mistaken for a guarded run. */
+static void guard_toggle_bypass(void)
+{
+  guard_bypass = (guard_bypass != 0U) ? 0U : 1U;
+
+  if (guard_bypass != 0U)
+  {
+    maze_guard_arm(0U);
+    dbg_printf("[guard] *** BYPASS ON - THE CAR WILL NOT STOP FOR OBSTACLES ***\r\n");
+    dbg_printf("[guard] *** send 'U' again to restore, or reset the board    ***\r\n");
+  }
+  else
+  {
+    dbg_printf("[guard] bypass off - the collision gate is active again\r\n");
+  }
+}
+
 /* Overflow policy for Q_Cmd: overwrite the OLDEST command, because when a user
  * taps "go" twice the newest target is the one they mean
  * (CODING_STANDARDS 2.2).  The overwrite is counted, never silent. */
@@ -355,6 +374,14 @@ static int cmd_sink(const cmd_msg_t *msg)
   if (msg == NULL)
   {
     return BT_ERR_SYNTAX;
+  }
+
+  /* The bypass toggle is applied here, in the BT RX task, not queued: it must
+   * work even while PathGen is parked inside a maze leg. */
+  if (msg->type == (uint8_t)CMD_TYPE_BYPASS)
+  {
+    guard_toggle_bypass();
+    return BT_OK;
   }
 
   /* ---- emergency shortcut for S / Z -------------------------------------
@@ -1582,22 +1609,8 @@ static void console_poll(void)
   }
   else if ((ch == (uint8_t)'u') || (ch == (uint8_t)'U'))
   {
-    /* Collision-gate bypass, for bench and field debugging only.  See the
-     * comment on guard_bypass for why it exists and what it costs.  It is
-     * deliberately loud: two lines now, and " BP" on every 1 Hz line, so no
-     * log can be mistaken for a guarded run. */
-    guard_bypass = (guard_bypass != 0U) ? 0U : 1U;
-
-    if (guard_bypass != 0U)
-    {
-      maze_guard_arm(0U);
-      dbg_printf("[guard] *** BYPASS ON - THE CAR WILL NOT STOP FOR OBSTACLES ***\r\n");
-      dbg_printf("[guard] *** press 'u' again to restore, or reset the board   ***\r\n");
-    }
-    else
-    {
-      dbg_printf("[guard] bypass off - the collision gate is active again\r\n");
-    }
+    /* Same toggle as the Bluetooth 'U' command (CMD_TYPE_BYPASS). */
+    guard_toggle_bypass();
   }
   else if ((ch == (uint8_t)'a') || (ch == (uint8_t)'A'))
   {

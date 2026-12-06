@@ -295,6 +295,22 @@ int bt_parse_line(const char *line, cmd_msg_t *out)
       out->reserved2 = 0U;
       return BT_OK;
 
+    case 'U':
+      /* Collision-gate bypass over the Bluetooth link.  Until 2026-12-06 this
+       * existed only as the USB console key 'u', which meant every field run
+       * needed the ST-Link cable; the whole point of the Bluetooth command set
+       * is an untethered run.  Toggles, exactly like the console key. */
+      if (bt_at_end(p) == 0)
+      {
+        return BT_ERR_SYNTAX;
+      }
+      out->type = (uint8_t)CMD_TYPE_BYPASS;
+      out->reserved = 0U;
+      out->x_mm = 0;
+      out->y_mm = 0;
+      out->reserved2 = 0U;
+      return BT_OK;
+
     default:
       return BT_ERR_SYNTAX;
   }

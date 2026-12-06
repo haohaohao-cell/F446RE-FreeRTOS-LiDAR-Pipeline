@@ -54,7 +54,8 @@ typedef enum
   CMD_TYPE_STOP  = 1,   /* stop and clear the remaining path          */
   CMD_TYPE_QUERY = 2,   /* report pose; carries no target             */
   CMD_TYPE_ZERO  = 3,   /* clear path AND zero the pose ("Z")         */
-  CMD_TYPE_MAZE  = 4    /* maze run to cell (x_mm, y_mm) = (col, row) */
+  CMD_TYPE_MAZE  = 4,   /* maze run to cell (x_mm, y_mm) = (col, row) */
+  CMD_TYPE_BYPASS = 5   /* toggle the collision-gate bypass ("U")     */
 } cmd_type_t;
 
 /* Why CMD_TYPE_ZERO exists: the pose is relative to boot and the console key

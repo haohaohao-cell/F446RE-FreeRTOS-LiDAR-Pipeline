@@ -17,6 +17,7 @@ static const char *type_name(uint8_t t)
     case CMD_TYPE_QUERY: return "QUERY";
     case CMD_TYPE_ZERO:  return "ZERO";
     case CMD_TYPE_MAZE:  return "MAZE";
+    case CMD_TYPE_BYPASS: return "BYPASS";
     default:             return "?";
   }
 }
@@ -121,6 +122,11 @@ int main(void)
   expect_ok("M   3   2  \r\n", CMD_TYPE_MAZE, 3, 2);
   expect_ok("M 1 1", CMD_TYPE_MAZE, 1, 1);              /* corner cell: legal */
   expect_ok("M 32 32", CMD_TYPE_MAZE, 32, 32);          /* capacity boundary */
+  /* 'U' toggles the collision-gate bypass over Bluetooth; until 2026-12-06
+   * this was USB-console only, so every field run needed the cable. */
+  expect_ok("U\n", CMD_TYPE_BYPASS, 0, 0);
+  expect_ok("u", CMD_TYPE_BYPASS, 0, 0);
+  expect_ok("U \r\n", CMD_TYPE_BYPASS, 0, 0);
 
   /* ---- rejected: syntax ------------------------------------------------ */
   expect_err("", BT_ERR_SYNTAX);
@@ -147,6 +153,7 @@ int main(void)
   expect_err("M 2 ", BT_ERR_SYNTAX);
   expect_err("M 2 1 3", BT_ERR_SYNTAX);            /* trailing junk */
   expect_err("M x", BT_ERR_SYNTAX);
+  expect_err("U 1", BT_ERR_SYNTAX);                /* 'U' takes no argument */
 
   /* ---- rejected: range ------------------------------------------------- */
   expect_err("G 5001 0", BT_ERR_RANGE);
