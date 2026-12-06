@@ -141,4 +141,10 @@ void lidar_get_stats(lidar_stats_t *out);
  * not the LiDAR task itself (same rule as lidar_get_scan). */
 void lidar_get_scan_aged(uint16_t *dist_mm, uint32_t *age_ms, uint8_t *have_return);
 
+/* The per-bin signal quality (0..63) of the same rolling map.  Separate from
+ * the aged snapshot because the collision guard does not use it while the map
+ * filter does; adding it to the snapshot would force every caller to carry an
+ * array it ignores. */
+void lidar_get_quality(uint8_t *quality);
+
 #endif /* LIDAR_H */

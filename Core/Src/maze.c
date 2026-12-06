@@ -1,3 +1,44 @@
+/* =============================================================================
+ * 銆愪腑鏂囧璇汇€憁aze.c 鈥斺€?瀵艰埅閫傞厤灞傦細浣嶅Э <-> 鍦板浘銆佽竟瑙傛祴銆侀槻鎾為棬閫傞厤
+ *
+ * 杩欎釜鏂囦欢鑷繁涓?鍙戞槑"绠楁硶锛屽畠鏄妸鍑犱釜鐙珛妯″潡绮樿捣鏉ョ殑閭ｄ竴灞傦紝
+ * 浣嗛」鐩噷鏈€闅剧殑宸ョ▼闂鍑犱箮閮藉湪杩欓噷锛?
+ *
+ * 1) 涓ゅ鍧愭爣绯荤殑鎹㈢畻
+ *    浣嶅Э绯伙細+x 鍚戝彸銆?y 鍚戣溅澶淬€佽搴︿粠 +x 閫嗘椂閽堬紙鏁板鎯緥锛夈€?
+ *    鍦板浘绯伙細涓?E)/鍖?N) 涓鸿酱锛屾牸瀛愮敤 (鍒?col, 琛?row) 缂栧彿锛岃鍙峰悜鍗楀澶с€?
+ *    涓婄數鏃惰溅澶存湞鍚戠敱閰嶇疆 initial_heading 缁欏畾锛屼簬鏄?浣嶅Э"鍜?鍦板浘"涔嬮棿
+ *    鍙樊涓€涓棆杞煩闃碘€斺€攎aze_axes_f() 灏辨槸閭ｄ釜鐭╅樀銆?
+ *
+ * 2) 杞村績 vs 杞︿綋涓績锛堝樊 45 mm锛?
+ *    浣嶅Э鏉ヨ嚜杞酱锛岃€?鏍间腑蹇?鎸囩殑鏄溅浣撲腑蹇冿紝鎺у埗鍣ㄥ張鏁呮剰鍋滃湪绂荤洰鏍?
+ *    45 mm 澶勶紙缁欏埞杞︾暀璺濈锛夈€傛墍浠ュ垽鏂?鍒版病鍒版牸涓績"蹇呴』鍏堟妸浣嶅Э娌?
+ *    杞﹀ご鏂瑰悜鍓嶇Щ 45 mm锛屽惁鍒欐案杩滀笉鍒扳€斺€旇繖涓?45 鍦?maze.h 鍜?path.c 閲?
+ *    蹇呴』涓€鑷达紝鏄吀鍨嬬殑"涓€涓父鏁颁袱澶勭敤銆佽皝鏀硅皝璐熻矗"銆?
+ *
+ * 3) 鐢ㄤ竴甯?360掳 鎵弿鍒ゅ畾褰撳墠鏍肩殑鍥涙潯杈癸紙maze_observe_scan锛?
+ *    瀵规瘡鏉¤竟鍙栦腑鐐癸紝鎶?360 鏉熼€愪竴鍜?杈规墍鍦ㄧ洿绾?姹備氦锛?
+ *      鍥炴尝璺濈 < 浜ょ偣璺濈 - 瀹瑰樊  -> 澧欏湪杈瑰墠闈?  -> 鎶?WALL
+ *      鍥炴尝璺濈 > 浜ょ偣璺濈 + 瀹瑰樊  -> 鍏夋潫瓒婅繃浜嗚竟 -> 鎶?OPEN
+ *      宸笉澶?                    -> 澧欏氨鍦ㄨ竟骞抽潰涓?-> 鎶?WALL
+ *    鐒跺悗鍋?澶氭暟鎶曠エ"锛氳嚦灏?3 绁ㄤ笖姣斿鏂瑰鎵嶅啓杩涘湴鍥俱€備负浠€涔堣澶氭暟鑰屼笉鏄?
+ *    "涓€绁ㄥ惁鍐?锛氱湡瀹炲瑙掍細鍦ㄨ竟骞抽潰闄勮繎浜х敓灏戦噺鍋囧洖娉紝瀹炴祴 8 绁ㄥ亣澧?
+ *    骞叉帀浜?68 绁ㄧ湡寮€鈥斺€旇繖鏉¤鍒欐槸 2026-11-28 瀹炶溅璺戝嚭鏉ョ殑鏁欒銆?
+ *
+ * 4) 涓夌璇佹嵁鐨勫彲淇″害鎺掑簭
+ *    棰勭疆杈癸紙鏁欏鍦哄湴锛?> 瀹為檯寮€杩囧幓鐨勮竟锛堣溅閮界┛杩囧幓浜嗭紝鏈€寮猴級 > 闆疯揪瑙傛祴銆?
+ *    鍓嶄袱绉嶄竴鏃︽爣璁帮紝瑙傛祴灏变笉璁告敼鍐欙紝鍚﹀垯涓€娆″櫔澹版壂鎻忓氨鑳芥妸璧拌繃鐨勮矾灏佹銆?
+ *
+ * 5) 璺ㄤ袱瓒熺殑鍦板浘锛坰_edge_bits锛? bit/杈癸紝32x32x4 杈?= 1 KB锛?
+ *    绗竴瓒?Start->Exit 寤哄浘锛岀浜岃稛 Exit->Start 鐩存帴澶嶇敤锛涘彧鏈?
+ *    鍦哄湴鍙傛暟鍙樹簡鎴栦綅濮垮師鐐硅娓呴浂('Z')鎵嶄細涓㈠純銆?
+ *
+ * 6) 闃叉挒闂ㄩ€傞厤锛坢aze_guard_evaluate锛?
+ *    - 闆疯揪椤烘椂閽堛€乬uard 閫嗘椂閽堬紝闀滃儚涓€娆★紙MAZE_LIDAR_CW锛夛紱
+ *    - 灏忎簬 150 mm 鐨勫洖娉㈡槸杞︿綋鑷繁锛堟敮鏋?绾跨紗锛夛紝褰撴垚"鏃犲洖娉?锛?
+ *    - 绠楀畬鎶婂垽瀹氬拰鏃跺埢鍙戝竷鍑哄幓锛屾帶鍒朵换鍔″彧璇荤粨璁猴紝涓嶅湪杩欓噷绠椼€?
+ * ========================================================================== */
+
 /* -----------------------------------------------------------------------------
  * maze.c - pose <-> map transform, flood_nav planning, LiDAR edge observation
  *          and the lidar_guard veto.  See maze.h for the contract.
@@ -100,6 +141,10 @@ static void maze_map_to_pose(float east, float north, float *x, float *y)
 /* pose heading -> compass index.  pose heading 90 deg is "straight ahead at
  * power-up" = initial_heading; turning counter-clockwise (positive heading)
  * walks the compass BACKWARDS, hence (initial - steps). */
+/* 浣嶅Э鏈濆悜 -> 缃楃洏鏂瑰悜锛圢/E/S/W锛岀紪鍙?0..3锛夈€?
+ * pose 鐨?heading=90掳 琛ㄧず"涓婄數鏃剁殑杞﹀ご鏂瑰悜"锛屼篃灏辨槸閰嶇疆閲岀殑 initial_heading銆?
+ * 浠庤繖閲屽紑濮嬶紝姣忛€嗘椂閽堣浆 90掳锛坔eading 澧炲姞 90锛夌綏鐩樻柟鍚戝氨瑕?鍊掗€€涓€鏍?锛?
+ * 鎵€浠ユ槸 (initial - steps)銆傜綏鐩樼紪鍙峰拰閫嗘椂閽堟柟鍚戠浉鍙嶏紝杩欐槸鏈嚱鏁板敮涓€鐨勯毦鐐广€?*/
 static flood_nav_direction_t maze_heading_from_pose(const pose_t *pose)
 {
   int32_t steps = (int32_t)lroundf((pose->heading_deg - 90.0f) / 90.0f);
@@ -113,6 +158,10 @@ static flood_nav_direction_t maze_heading_from_pose(const pose_t *pose)
   return (flood_nav_direction_t)d;
 }
 
+/* 鍦板浘姣背鍧愭爣 -> 鏍煎瓙缂栧彿銆?
+ * 鍘熺偣(0,0)鏄?璧风偣鏍间腑蹇?锛屾墍浠?east/cell 鍥涜垗浜斿叆灏辨槸"寰€涓滆法浜嗗嚑鏍?锛?
+ * 琛屽彿鍒欑浉鍙嶏細鍖椾负姝ｃ€佽鍙峰悜鍗楀澶э紝鍥犳鏄?start.row - north/cell銆?
+ * 瓒婄晫杩斿洖 0锛氫綅濮夸竴鏃﹁窇鍑哄湴鍥撅紝浠讳綍鏍煎瓙鍒ゆ柇閮戒笉鍙俊锛屽畞鍙嫆缁濄€?*/
 static uint8_t maze_cell_of(float east, float north, flood_nav_cell_t *cell)
 {
   float cell_mm = (float)s_maze.cfg.cell_mm;
@@ -413,6 +462,124 @@ void maze_forget_map(void)
   memset(s_traversed_edge, 0, sizeof(s_traversed_edge));
   memset(s_cell_fail, 0, sizeof(s_cell_fail));
   s_last_valid = 0U;
+}
+
+/* The pose-frame window the OGM should cover for the current field.
+ *
+ * The OGM is anchored to the pose frame, not to maze cells, so the window is
+ * the field's outer rectangle (cell centres +- half a cell) transformed to the
+ * pose frame and padded by MAZE_OGM_MARGIN_MM.  Snapped outward to whole
+ * 50 mm cells.  A field too large for the 80x80 budget is clipped at the start
+ * end (the map then covers the start and as much of the field as fits) and
+ * *clipped is set so the log can say the map is partial instead of implying it
+ * covers the whole field.
+ *
+ * Recomputing it is deterministic, which is what makes ogm_begin() keep the
+ * map on the return leg: same field -> identical window -> the cells survive. */
+int maze_ogm_window(ogm_config_t *out, uint8_t *clipped)
+{
+  float e0;
+  float e1;
+  float n0;
+  float n1;
+  float xs[4];
+  float ys[4];
+  float minx = 0.0f;
+  float maxx = 0.0f;
+  float miny = 0.0f;
+  float maxy = 0.0f;
+  float cell;
+  float half;
+  uint16_t i;
+
+  if ((out == NULL) || (s_maze.initialized == 0U))
+  {
+    return -1;
+  }
+  if (clipped != NULL)
+  {
+    *clipped = 0U;
+  }
+
+  cell = (float)s_maze.cfg.cell_mm;
+  half = 0.5f * cell;
+
+  /* Outer walls of the field, in the flood_nav map frame. */
+  e0 = ((1.0f - (float)s_maze.cfg.start.col) * cell) - half;
+  e1 = (((float)s_maze.cfg.cols - (float)s_maze.cfg.start.col) * cell) + half;
+  n0 = (((float)s_maze.cfg.start.row - (float)s_maze.cfg.rows) * cell) - half;
+  n1 = (((float)s_maze.cfg.start.row - 1.0f) * cell) + half;
+
+  maze_map_to_pose(e0, n0, &xs[0], &ys[0]);
+  maze_map_to_pose(e0, n1, &xs[1], &ys[1]);
+  maze_map_to_pose(e1, n0, &xs[2], &ys[2]);
+  maze_map_to_pose(e1, n1, &xs[3], &ys[3]);
+
+  for (i = 0U; i < 4U; i++)
+  {
+    if (i == 0U)
+    {
+      minx = maxx = xs[0];
+      miny = maxy = ys[0];
+    }
+    if (xs[i] < minx) { minx = xs[i]; }
+    if (xs[i] > maxx) { maxx = xs[i]; }
+    if (ys[i] < miny) { miny = ys[i]; }
+    if (ys[i] > maxy) { maxy = ys[i]; }
+  }
+
+  minx -= (float)MAZE_OGM_MARGIN_MM;
+  maxx += (float)MAZE_OGM_MARGIN_MM;
+  miny -= (float)MAZE_OGM_MARGIN_MM;
+  maxy += (float)MAZE_OGM_MARGIN_MM;
+
+  /* Snap outward to whole cells. */
+  {
+    int32_t gx0 = (int32_t)floorf(minx / (float)OGM_RES_MM) * (int32_t)OGM_RES_MM;
+    int32_t gy0 = (int32_t)floorf(miny / (float)OGM_RES_MM) * (int32_t)OGM_RES_MM;
+    int32_t gx1 = (int32_t)ceilf(maxx / (float)OGM_RES_MM) * (int32_t)OGM_RES_MM;
+    int32_t gy1 = (int32_t)ceilf(maxy / (float)OGM_RES_MM) * (int32_t)OGM_RES_MM;
+    int32_t span_x = gx1 - gx0;
+    int32_t span_y = gy1 - gy0;
+
+    if ((span_x / (int32_t)OGM_RES_MM) > (int32_t)OGM_MAX_COLS)
+    {
+      span_x = (int32_t)OGM_MAX_COLS * (int32_t)OGM_RES_MM;
+      if (clipped != NULL) { *clipped = 1U; }
+    }
+    if ((span_y / (int32_t)OGM_RES_MM) > (int32_t)OGM_MAX_ROWS)
+    {
+      span_y = (int32_t)OGM_MAX_ROWS * (int32_t)OGM_RES_MM;
+      if (clipped != NULL) { *clipped = 1U; }
+    }
+
+    out->window.min_x_mm = gx0;
+    out->window.min_y_mm = gy0;
+    out->window.cols = (uint16_t)(span_x / (int32_t)OGM_RES_MM);
+    out->window.rows = (uint16_t)(span_y / (int32_t)OGM_RES_MM);
+    if (out->window.cols == 0U) { out->window.cols = 1U; }
+    if (out->window.rows == 0U) { out->window.rows = 1U; }
+  }
+  out->lidar_cw = (uint8_t)MAZE_LIDAR_CW;
+  return 0;
+}
+
+int maze_goal_point(float *x_mm, float *y_mm)
+{
+  float east;
+  float north;
+
+  if ((x_mm == NULL) || (y_mm == NULL) || (s_maze.initialized == 0U))
+  {
+    return -1;
+  }
+  /* Cell centres are offsets of whole cells from the start cell centre. */
+  east = ((float)s_maze.cfg.goal.col - (float)s_maze.cfg.start.col) *
+         (float)s_maze.cfg.cell_mm;
+  north = ((float)s_maze.cfg.start.row - (float)s_maze.cfg.goal.row) *
+          (float)s_maze.cfg.cell_mm;
+  maze_map_to_pose(east, north, x_mm, y_mm);
+  return 0;
 }
 
 uint32_t maze_map_edges(void)
@@ -771,6 +938,10 @@ int maze_plan_leg(const pose_t *pose, path_point_t *pts, uint16_t max_points,
     fy = ((float)MAZE_DIR_E[d] * fvx) + ((float)MAZE_DIR_N[d] * fvy);
   }
 
+  /* 鎶?鏍间腑蹇?鐩爣鎹㈡垚"杞村績"鐩爣锛氳溅浣撲腑蹇冨湪杞村績鍓嶆柟 45 mm锛?
+   * 鎵€浠ヨ酱蹇冭鍋滃湪鐩爣鐐瑰悗鏂?45 mm 澶勶紙鐩爣 - 45*f锛夈€?
+   * 杩欎釜 45 涓?maze_at_goal_center() 閲屽墠绉荤殑 45 蹇呴』鏄悓涓€涓暟锛?
+   * 鍚﹀垯"鍒颁簡"鍜?鍋滃湪鍝?浼氫簰鐩哥煕鐩俱€?*/
   /* SAME SHIFT AS IN maze.h: P_axle = C_cell - 45 mm * f. */
   target_x -= MAZE_CENTER_FORWARD_MM * fx;
   target_y -= MAZE_CENTER_FORWARD_MM * fy;
@@ -842,6 +1013,9 @@ uint16_t maze_observe_scan(const pose_t *pose, const uint16_t *dist_mm,
   forward_deg = (90.0f - (90.0f * (float)s_maze.cfg.initial_heading)) +
                 (pose->heading_deg - 90.0f);
 
+  /* 瀵瑰綋鍓嶆牸鐨勪笢/鍗?瑗?鍖楀洓鏉¤竟鍚勬姇涓€娆＄エ銆?
+   * ne/nn 鏄繖鏉¤竟鐨勫娉曠嚎锛堟寚鍚戦偦灞呮牸锛夛紝te/tn 鏄畠鐨勫垏绾挎柟鍚戯紝
+   * 鍚庨潰鐢?妯悜鍋忕Щ"鍒ゆ柇涓€鏉熷厜鏄笉鏄湡鐨勬墦鍦ㄨ繖鏉¤竟涓婏紝鑰屼笉鏄殧澹佺殑杈广€?*/
   for (d = 0U; d < 4U; d++)
   {
     flood_nav_cell_t neighbour;
@@ -898,6 +1072,10 @@ uint16_t maze_observe_scan(const pose_t *pose, const uint16_t *dist_mm,
       dx = cosf(angle_rad);
       dy = sinf(angle_rad);
 
+      /* 灏勭嚎涓?杈规墍鍦ㄧ洿绾?姹備氦锛?
+       *   denom = 灏勭嚎鏂瑰悜 路 杈规硶绾匡紝鎺ヨ繎 0 璇存槑鍑犱箮骞宠锛屼氦鐐瑰湪鏃犵┓杩滐紝
+       *   杩欑鍏夋潫瀵硅繖鏉¤竟娌℃湁鍒ゅ埆鍔涳紝鐩存帴璺宠繃锛堣繖灏辨槸 |denom|<0.2 鐨勬剰涔夛級銆?
+       *   t_edge 鏄?娌垮皠绾胯蛋澶氳繙纰板埌杩欐潯杈圭殑骞抽潰"銆?*/
       /* Ray/plane intersection: a ray nearly parallel to the edge says nothing
        * about that edge. */
       denom = (dx * ne) + (dy * nn);
@@ -911,6 +1089,8 @@ uint16_t maze_observe_scan(const pose_t *pose, const uint16_t *dist_mm,
         continue;   /* the edge is behind this beam */
       }
 
+      /* 浜ょ偣鏄惁钀藉湪杩欐潯杈圭殑瀹藉害鑼冨洿鍐咃紙鍗婁釜鏍煎 0.40 鐨勫宸級锛?
+       * 钀藉湪澶栭潰鐨勫睘浜庢嫄瑙掓垨鐩搁偦杈癸紝涓嶈兘鐢ㄦ潵鍒ゅ畾杩欐潯杈广€?*/
       px = east + (dx * t_edge);
       py = north + (dy * t_edge);
       lateral = ((px - mx) * te) + ((py - my) * tn);
@@ -919,6 +1099,8 @@ uint16_t maze_observe_scan(const pose_t *pose, const uint16_t *dist_mm,
         continue;   /* corner or a neighbouring edge, not this one */
       }
 
+      /* 灏忎簬 150 mm 鐨勫洖娉㈡槸杞︿綋鑷繁锛堥浄杈捐鍦ㄨ溅浣撳唴閮紝浼氱収鍒版敮鏋?绾跨紗锛夈€?
+       * 涓嶆帓闄ゅ畠鐨勮瘽锛屾瘡涓€鏉熼兘浼?鍦ㄨ竟鍓嶉潰鐪嬪埌涓滆タ"锛屽洓鏉¤竟鍏ㄨ鍒ゆ垚澧欍€?*/
       if ((has_return[b] != 0U) && ((float)dist_mm[b] < MAZE_SELF_RANGE_MM))
       {
         /* The robot's own chassis (see MAZE_SELF_RANGE_MM): this ray never
@@ -960,6 +1142,11 @@ uint16_t maze_observe_scan(const pose_t *pose, const uint16_t *dist_mm,
       }
     }
 
+    /* 澶氭暟琛ㄥ喅锛屼笉鏄?鏈変竴绁ㄥ弽瀵瑰氨鍚﹀喅"锛?
+     *   澧欑エ >= 3 涓斾弗鏍煎浜庡紑绁?-> WALL
+     *   寮€绁?>= 3 涓斾弗鏍煎浜庡绁?-> OPEN
+     *   骞崇エ/绁ㄦ暟涓嶅            -> 淇濇寔 UNKNOWN锛堣瑙勫垝鍣ㄧ煡閬?娌￠獙璇?锛?
+     * 杩欐牱鏃笉浼氳灏戦噺澧欒鍋囧洖娉㈠甫鍋忥紝涔熶笉浼氬湪璇佹嵁涓嶈冻鏃朵贡鐚溿€?*/
     /* MAJORITY, not "any dissent vetoes" (2026-11-28, first field session).
      *
      * The old rule was: OPEN needs three votes and ZERO wall votes.  On the
@@ -1141,6 +1328,11 @@ int32_t maze_guard_evaluate(const pose_t *pose, float req_v_mm_s,
     s_guard_cfg_ready = 1U;
   }
 
+  /* 鎶?360 鏍奸浄杈惧浘缈昏瘧鎴?guard 鐨勮緭鍏ワ紝涓ゅ"棰勫鐞?蹇呴』鍜岃娴嬩繚鎸佸悓涓€濂楄鍒欙細
+   *   (a) 椤烘椂閽?>閫嗘椂閽堥暅鍍忥細RPLidar 鐨勮搴︽槸椤烘椂閽堝澶х殑锛?
+   *       guard 鐨?0 鍙?bin 鏄鍓嶆柟銆侀€嗘椂閽堝澶э紝鎵€浠?bin 瑕佹槧灏勬垚 (360-i)%360锛?
+   *   (b) 鑷溅鍥炴尝杩囨护锛氳窛绂?< 150 mm 鐨勫洖娉㈡潵鑷溅浣撴湰韬紝鎸?鏃犲洖娉?澶勭悊锛?
+   *       鍚﹀垯 guard 浼氬湪姣忎釜鏂瑰悜閮界湅鍒伴殰纰嶇墿銆佸姝ラ毦琛屻€?*/
   for (i = 0U; i < LIDAR_GUARD_BINS; i++)
   {
     /* i is the SENSOR's bin (its angle grows clockwise on the RPLidar);
@@ -1248,3 +1440,4 @@ void maze_get_stats(maze_stats_t *out)
   out->goal_row = s_maze.goal_row;
   out->edges_known = s_edge_known;
 }
+

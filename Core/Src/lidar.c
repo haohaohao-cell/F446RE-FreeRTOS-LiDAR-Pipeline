@@ -1,3 +1,30 @@
+/* =============================================================================
+ * 【中文导读】lidar.c —— RPLidar C1 驱动：DMA 收字节，任务里解析
+ *
+ * 数据通路（这是"中断里绝不做重活"的典型写法）：
+ *   USART3 --DMA(循环 2x1024B)--> 半传输/全传输中断 --> 只往队列里丢一个
+ *   "数据块描述符"(偏移+长度)，不解析；解析全部在 LiDAR 任务里做。
+ *   好处：中断执行时间恒定且极短，波特率 460800 下 1 KB 约 22 ms 来一次，
+ *   任务有充足时间跟上；万一跟不上，队列满就丢块并计数，不会在中断里卡死。
+ *
+ * RPLidar 的 5 字节测量帧（小端，位域是拼起来的）：
+ *   byte0: bit7..2 = quality(信号质量)，bit1..0 = 校验位
+ *   byte1: bit7..1 = angle 低 7 位，bit0 = 起始标志/校验位
+ *   byte2:          = angle 高 8 位        -> angle_q6 = (b1>>1)|(b2<<7)
+ *   byte3:          = distance 低 8 位
+ *   byte4:          = distance 高 8 位     -> dist_q2  = b3|(b4<<8)
+ *   角度单位是 1/64 度，距离单位是 1/4 mm，所以代码里要 >>6 和 >>2。
+ *
+ * 解析后写进"360 格滚动图"：
+ *   scan_dist[bin]        该方向最近一次测到的距离（PC 点云一直读它）
+ *   scan_stamp_ms[bin]    该方向最近一次"被扫到"的时刻（不管有没有回波）
+ *   scan_has_return[bin]  该方向最近一次有没有回波
+ * 后两个是给防撞门用的：只有"最近真的看过"的方向才可信，太旧就 STALE。
+ *
+ * 流看门狗：C1 掉电重连后不会自己开始扫描，必须重发 SCAN 命令(0xA5 0x20)。
+ * 所以 1 s 收不到完整块就认为流丢了，清同步状态并每秒重发一次 SCAN。
+ * ========================================================================== */
+
 /* -----------------------------------------------------------------------------
  * lidar.c - RPLidar C1 driver, RTOS-side block parser
  *
@@ -234,6 +261,9 @@ static void touch_bin(uint16_t bin)
 
 static void decode_packet(const uint8_t *p)
 {
+  /* 按协议把 5 个字节拆成 角度/距离/质量/有效位。
+   * 注意 angle_q6 是"1/64 度"为单位的整数，dist_q2 是"1/4 mm"为单位；
+   * 定点数是为了不让传感器传浮点，主机端再除。 */
   uint16_t angle_q6 = (uint16_t)(((uint16_t)p[1] >> 1) | ((uint16_t)p[2] << 7));
   uint16_t dist_q2  = (uint16_t)((uint16_t)p[3] | ((uint16_t)p[4] << 8));
   uint8_t  quality  = (uint8_t)(p[0] >> 2);
@@ -242,6 +272,7 @@ static void decode_packet(const uint8_t *p)
   blk.packets++;
   stats.packets++;
 
+  /* valid=0 或角度超出 360° 都是帧错误：计进 invalid，不污染地图。 */
   if ((valid == 0U) || (angle_q6 >= (LIDAR_BINS * 64U)))
   {
     blk.invalid++;
@@ -250,6 +281,8 @@ static void decode_packet(const uint8_t *p)
   }
   if (dist_q2 == 0U)
   {
+    /* 这个方向没有回波（吸光/超量程）。地图里保留旧距离（点云要连续），
+     * 但时间戳和 has_return=0 必须更新——防撞门要靠它们判断"这一束是新的"。 */
     /* No echo on this bearing.  The distance stays as it was (the telemetry
      * frame and the PC viewer read a rolling map), but the timestamp and the
      * "this bearing was looked at and saw nothing" flag are what the guard
@@ -264,6 +297,7 @@ static void decode_packet(const uint8_t *p)
     return;
   }
 
+  /* angle_q6 >> 6 就是 0..359 的整数度；dist_q2 >> 2 是毫米。 */
   uint16_t bin = (uint16_t)(angle_q6 >> 6);
   uint16_t mm  = (uint16_t)(dist_q2 >> 2);
   uint8_t  sector = (uint8_t)(bin / (LIDAR_BINS / LIDAR_SECTORS));
@@ -289,6 +323,11 @@ static void decode_packet(const uint8_t *p)
   }
 }
 
+/* 逐字节走一个 DMA 块。两个状态机叠在一起：
+ *   - 还没同步：在字节流里找 7 字节的 SCAN 响应头 A5 5A 05 00 00 40 81；
+ *   - 已同步：每 5 字节组一帧，并用两个"校验位"确认帧边界。
+ * 同步状态(desc_n/pend_n/in_scan)必须跨块保存：一帧可能正好被 1 KB 的
+ * DMA 块边界劈成两半，这是这个驱动最容易写错的地方。 */
 /* Walk one DMA block of the continuous LiDAR byte stream.
  * The synchroniser state (desc_n / pend_n / in_scan) is intentionally kept
  * across blocks, because a LiDAR packet may straddle two DMA blocks. */
@@ -323,8 +362,12 @@ static void process_block(const uint8_t *buf, uint16_t len)
 
     pend[pend_n++] = b;
 
-    /* 5-byte packet framing: bit0 of byte0 is the check bit, bit0 of
-     * byte1 is the "start flag" - both alternate for a valid frame. */
+    /* 帧内校验（RPLidar 协议）：
+     *   byte0.bit0 = (byte0>>1) 的奇偶校验位，所以 (b ^ (b>>1)) & 1 必须为 1；
+     *   byte1.bit0 = 帧起始标志，必须为 1。
+     * 任何一条不满足就说明错位了：丢掉当前字节、重新找帧头。
+     * 这两个条件只检查 2 个 bit，不是强校验，但对连续流足够——
+     * 真正的"对齐"由 SCAN 响应头和 5 字节固定长度共同保证。 */
     if ((pend_n == 1U) && ((((pend[0] ^ (pend[0] >> 1)) & 0x01U)) == 0U))
     {
       pend_n = 0U;
@@ -528,6 +571,17 @@ void lidar_get_scan_aged(uint16_t *dist_mm, uint32_t *age_ms, uint8_t *have_retu
      * age is the honest answer: it is not fresh, and the guard rejects it as
      * STALE instead of treating the empty map as a clear field. */
     age_ms[i] = (stamp == 0U) ? 0xFFFFFFFFU : (uint32_t)(now - stamp);
+  }
+}
+
+/* Quality is a separate, optional copy: the collision guard has no use for it,
+ * and the map filter wants it (a distance with quality 0 is not a surface).
+ * Kept out of lidar_get_scan_aged() so no existing caller changes behaviour. */
+void lidar_get_quality(uint8_t *quality)
+{
+  if (quality != NULL)
+  {
+    memcpy(quality, scan_qual, sizeof(scan_qual));
   }
 }
 

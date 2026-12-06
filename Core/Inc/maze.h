@@ -51,6 +51,7 @@
 
 #include "pose.h"
 #include "path.h"
+#include "ogm.h"
 #include "flood_nav.h"
 #include "lidar_guard.h"
 
@@ -231,6 +232,23 @@ void maze_forget_map(void);
 /* How many cell edges the map currently has an opinion about (0 until a run has
  * learned something).  For the console log and the 1 Hz line. */
 uint32_t maze_map_edges(void);
+
+/* The pose-frame window the OGM should cover for the field maze_begin() was
+ * last given.  Padding outside the outer walls so the walls themselves are
+ * inside the map.  A field too large for the OGM budget is clipped (the start
+ * corner is kept) and *clipped is set; `clipped` may be NULL.
+ *
+ * Called from PathGen right after maze_begin(), before the guard is armed, so
+ * the LiDAR task cannot be updating the grid while it is being reconfigured.
+ * Returns 0, or -1 when no field has been configured. */
+#define MAZE_OGM_MARGIN_MM  250
+int maze_ogm_window(ogm_config_t *out, uint8_t *clipped);
+
+/* Centre of the goal cell in the POSE frame (millimetres).  For the 5x5 with
+ * start (1,5) and heading N that is (2800, 2800).  Used by the A* probe: the
+ * planner works in the pose frame, not in maze cells.  Returns 0, or -1 when no
+ * field is configured. */
+int maze_goal_point(float *x_mm, float *y_mm);
 
 /* Leave RUNNING for `reason` (IDLE when the caller cancelled).  Does not touch
  * the waypoint queue or the motor - the caller owns those. */

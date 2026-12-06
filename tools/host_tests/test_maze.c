@@ -847,6 +847,87 @@ static void test_goal_settle(void)
         "settle: in the goal cell but off its centre still drives");
 }
 
+/* The OGM window is the bridge between the maze geometry and the map, so it is
+ * checked here (maze.c owns the pose<->map transform) rather than in test_ogm. */
+static void test_ogm_window(void)
+{
+  flood_nav_config_t cfg;
+  ogm_config_t oc;
+  ogm_config_t again;
+  uint8_t clipped;
+
+  five_by_five_cfg(&cfg);
+  check(maze_begin(&cfg) == 0, "ogm window: 5x5 begins");
+  clipped = 0xFFU;
+  check(maze_ogm_window(&oc, &clipped) == 0, "ogm window: computed");
+  check(clipped == 0U, "ogm window: a 5x5 field fits the 80x80 budget");
+  check(oc.lidar_cw == 1U, "ogm window: the C1 handedness is passed through");
+  check((oc.window.cols <= OGM_MAX_COLS) && (oc.window.rows <= OGM_MAX_ROWS),
+        "ogm window: inside the OGM capacity");
+  {
+    int32_t x0 = oc.window.min_x_mm;
+    int32_t y0 = oc.window.min_y_mm;
+    int32_t x1 = x0 + (int32_t)oc.window.cols * OGM_RES_MM;
+    int32_t y1 = y0 + (int32_t)oc.window.rows * OGM_RES_MM;
+
+    /* Start cell centre (pose origin) and exit cell centre (5,1): with start
+     * (1,5), heading N, east/north == pose x/y, so the exit is (2800,2800). */
+    check((0 >= x0) && (0 < x1) && (0 >= y0) && (0 < y1),
+          "ogm window: the start is inside");
+    check((2800 >= x0) && (2800 < x1) && (2800 >= y0) && (2800 < y1),
+          "ogm window: the 5x5 exit is inside");
+    check(((x1 - x0) / OGM_RES_MM == 80) && ((y1 - y0) / OGM_RES_MM == 80),
+          "ogm window: 4 m covers the 3.5 m field plus margin");
+  }
+
+  /* The A* probe needs the goal in the pose frame: (5,1) from (1,5) is four
+   * cells east and four north, i.e. (2800, 2800) mm. */
+  {
+    float gx = 0.0f;
+    float gy = 0.0f;
+
+    check(maze_goal_point(&gx, &gy) == 0, "goal point: computed");
+    check((fabsf(gx - 2800.0f) < 1.0f) && (fabsf(gy - 2800.0f) < 1.0f),
+          "goal point: the (5,1) cell centre is at (2800,2800)");
+  }
+
+  /* Deterministic: the return leg relies on the same window keeping the grid. */
+  check(maze_ogm_window(&again, NULL) == 0, "ogm window: recomputed");
+  check((again.window.min_x_mm == oc.window.min_x_mm) &&
+        (again.window.min_y_mm == oc.window.min_y_mm) &&
+        (again.window.cols == oc.window.cols) &&
+        (again.window.rows == oc.window.rows),
+        "ogm window: same field -> identical window");
+
+  /* The teaching cross also fits. */
+  default_cfg(&cfg, 2U, 1U);
+  check(maze_begin(&cfg) == 0, "ogm window: 3x3 begins");
+  clipped = 0xFFU;
+  check(maze_ogm_window(&oc, &clipped) == 0, "ogm window: 3x3 computed");
+  check(clipped == 0U, "ogm window: the 3x3 cross fits");
+
+  /* A 32x32 field is 22 m: the map cannot cover it.  The start must still be
+   * inside and the caller must be told the map is partial. */
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.cols = 32U;
+  cfg.rows = 32U;
+  cfg.cell_mm = 700U;
+  cfg.lookahead_mm = (uint16_t)MAZE_LOOKAHEAD_MM;
+  cfg.start.col = 1U;
+  cfg.start.row = 32U;
+  cfg.goal.col = 32U;
+  cfg.goal.row = 1U;
+  cfg.initial_heading = FLOOD_NAV_NORTH;
+  check(maze_begin(&cfg) == 0, "ogm window: 32x32 begins");
+  clipped = 0U;
+  check(maze_ogm_window(&oc, &clipped) == 0, "ogm window: 32x32 computed");
+  check(clipped == 1U, "ogm window: a 22 m field is reported as clipped");
+  check((0 >= oc.window.min_x_mm) &&
+        (0 < oc.window.min_x_mm + (int32_t)oc.window.cols * OGM_RES_MM),
+        "ogm window: the clipped map still covers the start");
+  check(oc.window.cols == OGM_MAX_COLS, "ogm window: clipped to the full budget");
+}
+
 int main(void)
 {
   test_north_run();
@@ -861,6 +942,7 @@ int main(void)
   test_map_policy();
   test_goal_settle();
   test_config();
+  test_ogm_window();
   printf("\n%s: %d checks, %d failures\n",
          (failures == 0) ? "PASS" : "FAIL", checks, failures);
   return (failures == 0) ? 0 : 1;

@@ -69,6 +69,9 @@
 #include "pose.h"
 #include "path.h"
 #include "maze.h"
+#include "ogm.h"
+#include "astar.h"
+#include "sensor_filter.h"
 #include "ui_config.h"
 #include "menu.h"
 #include "buttons.h"
@@ -144,6 +147,16 @@ static uint8_t  guard_ret[LIDAR_BINS];
 static uint16_t obs_dist[LIDAR_BINS];
 static uint32_t obs_age[LIDAR_BINS];
 static uint8_t  obs_ret[LIDAR_BINS];
+
+/* ---- OGM feed ------------------------------------------------------------
+ * The map does NOT get the raw scan: sensor_filter removes one-bin phantom
+ * obstacles and fills one-bin dropouts, and the OGM integrates the result.
+ * The collision guard keeps guard_* (raw) on purpose - a safety gate must not
+ * erase a real one-bin obstacle.  Owned by the LiDAR task, like guard_*. */
+static uint16_t map_dist[LIDAR_BINS];
+static uint8_t  map_ret[LIDAR_BINS];
+static uint8_t  map_qual[LIDAR_BINS];
+static scan_filter_stats_t map_filter_stats;
 
 /* Motion the PID task is asking for, in the units the guard speaks.  Written by
  * PID+Motor, read by the LiDAR task.  Two aligned 32-bit stores: a mismatched
@@ -867,6 +880,24 @@ static void lidar_task(void *argument)
 
       pose_get(&p);
       lidar_get_scan_aged(guard_dist, guard_age, guard_ret);
+
+      /* ---- map feed: filtered scan -> OGM ------------------------------
+       * Only while a maze run is armed, which is also the only time the OGM
+       * window is known to match the pose frame (maze_run() configures it
+       * before arming the guard).  The cost is measured into the 1 Hz MAP
+       * field; the plan budgets 150 us per block and the first board session
+       * must confirm it (see Docs/NEXT_SESSION.md phase B). */
+      if (ogm_valid() != 0U)
+      {
+        uint32_t t_map = DWT->CYCCNT;
+
+        lidar_get_quality(map_qual);
+        scan_filter_apply(guard_dist, guard_age, guard_ret, map_qual,
+                          map_dist, map_ret, &map_filter_stats);
+        ogm_update(&p, map_dist, guard_age, map_ret, HAL_GetTick());
+        ogm_note_update_us(cyc_to_us(DWT->CYCCNT - t_map));
+      }
+
       (void)maze_guard_evaluate(&p, guard_req_v_mm_s, guard_req_w_dps,
                                 guard_dist, guard_age, guard_ret, HAL_GetTick());
       maze_note_guard_us(cyc_to_us(DWT->CYCCNT - t_guard));
@@ -1003,6 +1034,33 @@ static void maze_run(const cmd_msg_t *start)
                (unsigned long)ms0.edges_known,
                (ms0.map_carried != 0U) ? "carried over from the previous run" :
                                          "starts empty (new field or pose zeroed)");
+  }
+
+  /* Configure the OGM window.  This MUST happen before the guard is armed: the
+   * LiDAR task only writes the grid while the guard is armed, so this is the
+   * quiescent moment.  A different field clears the grid; the same field keeps
+   * it, which is what makes the return leg plan on the outward leg's map. */
+  {
+    ogm_config_t oc;
+    uint8_t      clipped = 0U;
+
+    if (maze_ogm_window(&oc, &clipped) == 0)
+    {
+      if (ogm_begin(&oc) != 0)
+      {
+        dbg_printf("[ogm] window rejected (%ux%u)\r\n",
+                   (unsigned)oc.window.cols, (unsigned)oc.window.rows);
+      }
+      else
+      {
+        ogm_note_clipped(clipped);
+        dbg_printf("[ogm] window %ld,%ld %ux%u @%umm%s\r\n",
+                   (long)oc.window.min_x_mm, (long)oc.window.min_y_mm,
+                   (unsigned)oc.window.cols, (unsigned)oc.window.rows,
+                   (unsigned)OGM_RES_MM,
+                   (clipped != 0U) ? " (clipped to the start end)" : "");
+      }
+    }
   }
 
   (void)osEventFlagsClear(evt_nav, APP_NAV_EVT_BLOCKED | APP_NAV_EVT_LEG_DONE);
@@ -1365,6 +1423,10 @@ static void path_task(void *argument)
        * from the command sink, which runs at a lower priority and could be
        * preempted in the middle of the update. */
       maze_forget_map();
+      /* The OGM is anchored to the same pose frame; the origin is moving, so
+       * its cells are wrong in exactly the same way.  Cleared here, before the
+       * Pose task publishes the new origin. */
+      ogm_forget();
       g_pose_reset_req = 1U;
       dbg_printf("[nav] ZERO: Q_Path cleared, pose + encoders will zero, maze map dropped\r\n");
     }
@@ -1477,6 +1539,50 @@ static void console_poll(void)
     else
     {
       dbg_printf("[guard] bypass off - the collision gate is active again\r\n");
+    }
+  }
+  else if ((ch == (uint8_t)'a') || (ch == (uint8_t)'A'))
+  {
+    /* A* probe: plan from the current pose to the goal cell on the OGM that is
+     * being built, print the result and the cost, and DO NOT MOVE.  This is
+     * the "parallel" half of decision D3: A* is observable on the field without
+     * putting the single proven flood_nav run at risk.  The actual planner
+     * switch stays off until A* wins on the host (it does) and on the field.
+     *
+     * It runs in this task, the LiDAR task may write the grid underneath it -
+     * a diagnostic torn read is acceptable, a control-loop one would not be. */
+    pose_t       p;
+    float        gx = 0.0f;
+    float        gy = 0.0f;
+    astar_point_t apts[16];
+    uint16_t     an = 0U;
+    astar_stats_t ast;
+    uint32_t     t0 = DWT->CYCCNT;
+
+    pose_get(&p);
+    if ((ogm_valid() == 0U) || (maze_goal_point(&gx, &gy) != 0))
+    {
+      dbg_printf("[astar] no OGM yet: run a maze once so the map exists\r\n");
+    }
+    else
+    {
+      astar_result_t ar = astar_plan_ogm((int32_t)lroundf(p.x_mm),
+                                         (int32_t)lroundf(p.y_mm),
+                                         (int32_t)lroundf(gx), (int32_t)lroundf(gy),
+                                         apts, (uint16_t)(sizeof(apts) / sizeof(apts[0])),
+                                         &an, &ast);
+      uint32_t us = cyc_to_us(DWT->CYCCNT - t0);
+      uint16_t i;
+
+      dbg_printf("[astar] %s: %u pts, %u cells, %u expanded, %lu mm, %lu us%s\r\n",
+                 astar_result_text(ar), (unsigned)an, (unsigned)ast.path_cells,
+                 (unsigned)ast.expanded, (unsigned long)ast.path_len_mm,
+                 (unsigned long)us, (ast.truncated != 0U) ? " (truncated)" : "");
+      for (i = 0U; (i < an) && (i < 8U); i++)
+      {
+        dbg_printf("[astar]   %u: %ld,%ld\r\n", (unsigned)i,
+                   (long)apts[i].x_mm, (long)apts[i].y_mm);
+      }
     }
   }
   else if ((ch == (uint8_t)'c') || (ch == (uint8_t)'C'))
@@ -1713,6 +1819,7 @@ static void status_line_1hz(void)
   static log_stats_t     lg;
   static app_rtos_stats_t rs;
   static maze_stats_t    mz;
+  static ogm_stats_t     og;
   pose_t p;
 
   uint32_t now_ms = HAL_GetTick();
@@ -1737,6 +1844,7 @@ static void status_line_1hz(void)
   app_rtos_get_stats(&rs);
   pose_get(&p);
   maze_get_stats(&mz);
+  ogm_get_stats(&og);
 
   blk = (uint32_t)(((uint64_t)(ls.blocks - status_prev_blocks) * 1000U) / span_ms);
   status_prev_blocks = ls.blocks;
@@ -1767,7 +1875,7 @@ static void status_line_1hz(void)
 
   /* ---- line 2: pose, Q_Path, path progress, maze ----------------------- */
   h10 = (int32_t)lroundf(p.heading_deg * 10.0f);
-  dbg_printf("[1s] P: eh%ld.%ld ex%ld ey%ld | QP: %lu | PATH: g%lu r%lu | MZ: %c %lu,%lu l%lu e%lu\r\n",
+  dbg_printf("[1s] P: eh%ld.%ld ex%ld ey%ld | QP: %lu | PATH: g%lu r%lu | MZ: %c %lu,%lu l%lu e%lu | MAP: %s k%lu/%u o%lu s%lu u%lu\r\n",
              (long)(h10 / 10),
              (long)((h10 % 10 < 0) ? -(h10 % 10) : (h10 % 10)),
              (long)lroundf(p.x_mm),
@@ -1779,7 +1887,13 @@ static void status_line_1hz(void)
              (unsigned long)mz.goal_col,
              (unsigned long)mz.goal_row,
              (unsigned long)mz.legs,
-             (unsigned long)mz.edges_known);
+             (unsigned long)mz.edges_known,
+             (og.valid != 0U) ? "on" : "--",
+             (unsigned long)og.known,
+             (unsigned)(og.cols * og.rows),
+             (unsigned long)og.occupied,
+             (unsigned long)(map_filter_stats.near_spikes + map_filter_stats.far_spikes),
+             (unsigned long)og.us_max);
 
   /* ---- line 3: I2C, heap, watchdog, IMU rate --------------------------- */
   hold_us = bs.hold_us_max;
