@@ -196,9 +196,9 @@ void telemetry_init(void)
 }
 
 int telemetry_send_data(const imu_sample_t *s, const uint16_t *dist,
-                        int16_t x_mm, int16_t y_mm)
+                        int16_t x_mm, int16_t y_mm, uint8_t flags)
 {
-  uint16_t payload_len = (uint16_t)(DATA_FIXED + (SCAN_POINTS * 2U) + 4U);
+  uint16_t payload_len = (uint16_t)(DATA_FIXED + (SCAN_POINTS * 2U) + 4U + 1U);
   uint16_t pos;
 
   if (tx_busy != 0U)
@@ -233,6 +233,13 @@ int telemetry_send_data(const imu_sample_t *s, const uint16_t *dist,
   pos += 2U;
   put16(&tx_buf[pos], (uint16_t)y_mm);
   pos += 2U;
+
+  /* Status flags, appended after the pose for the same compatibility reason.
+   * bit0 = collision-gate bypass, so the PC dashboard can show a red warning
+   * over the Bluetooth link alone (the ' BP' suffix of the 1 Hz USB log is not
+   * available in an untethered run). */
+  tx_buf[pos] = flags;
+  pos++;
 
   pos = frame_finish(pos);
   return frame_send(pos);

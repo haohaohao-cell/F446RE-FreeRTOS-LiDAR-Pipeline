@@ -26,7 +26,7 @@ uint32_t telemetry_bt_baud(void);
  * reader which stops after the distances (pc_app/main.py does exactly that)
  * keeps working unchanged. */
 int telemetry_send_data(const imu_sample_t *s, const uint16_t *dist,
-                        int16_t x_mm, int16_t y_mm);
+                        int16_t x_mm, int16_t y_mm, uint8_t flags);
 int telemetry_send_stats(uint32_t frames_sent, uint32_t bytes_per_s,
                          const lidar_stats_t *ls, const imu_stats_t *is);
 void telemetry_on_error(void);

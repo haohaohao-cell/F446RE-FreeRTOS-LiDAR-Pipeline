@@ -111,6 +111,8 @@ class Telemetry:
         self.stats = {}
         self.last_data_time = 0.0
         self.new_data = False
+        self.flags = 0
+        self.bypass = False
 
     @property
     def heading(self) -> float:
@@ -161,6 +163,9 @@ class Telemetry:
         if len(payload) >= 10 + 2 * N_POINTS + 4:
             x, y = struct.unpack_from("<hh", payload, 10 + 2 * N_POINTS)
             self.x, self.y = float(x), float(y)
+        if len(payload) >= 10 + 2 * N_POINTS + 5:
+            self.flags = payload[10 + 2 * N_POINTS + 4]
+            self.bypass = bool(self.flags & 0x01)
         self.data_frames += 1
         self.last_data_time = time.time()
         self.new_data = True

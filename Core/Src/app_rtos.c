@@ -1824,7 +1824,8 @@ static void bt_tx_task(void *argument)
       /* Non-blocking: if UART5 TX is still busy this frame is dropped and
        * counted by telemetry.c. */
       (void)telemetry_send_data(&sample, scan_frame,
-                                (int16_t)lroundf(p.x_mm), (int16_t)lroundf(p.y_mm));
+                                (int16_t)lroundf(p.x_mm), (int16_t)lroundf(p.y_mm),
+                                (uint8_t)((guard_bypass != 0U) ? 1U : 0U));
     }
 
     if ((slot % (APP_STATUS_PERIOD_MS / APP_PERIOD_SLOW_MS)) == 0U)

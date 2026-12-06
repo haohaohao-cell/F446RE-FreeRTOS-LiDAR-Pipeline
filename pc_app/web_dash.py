@@ -148,7 +148,8 @@ class State:
                 "run_state": run_state,
                 "events": list(self.events),
                 "bench": self.bench,
-                "bypass": self.mcu.get("bypass") == "1",
+                "bypass": (bool(getattr(self.tel, "bypass", False)) or
+                           self.mcu.get("bypass") == "1"),
             }
 
 
