@@ -2598,6 +2598,9 @@ void app_rtos_init(void)
    * it here only clears its own state, so the 1 Hz line has something sane to
    * print before the first run. */
   maze_init();
+  /* The OGM is configured per maze run (maze_ogm_window -> ogm_begin); init
+   * only clears the window/statistics so the 1 Hz MAP field starts as "--". */
+  ogm_init();
   /* Supervision (brief 5f).  Armed here so the four task loops only have to
    * note their liveness; the 1 Hz logger is the single consumer of
    * safety_health().  The IWDG itself is still OFF (see safety.h). */
