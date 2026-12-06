@@ -11,6 +11,7 @@ rem   covered : bt_parse_line / bt_error_text   (protocol grammar + bounds, incl
 rem             path_generate_line / path_track_step / path_arrived (geometry)
 rem             pose_update sign conventions               (odometry)
 rem             maze_plan_leg / maze_observe_scan / the guard mapping (adapter)
+rem             ogm_update / log-odds thresholds / scan policies (occupancy grid)
 rem             flood_nav and lidar_guard's own component suites
 rem   NOT     : anything that touches the HAL, DMA, the RTOS or the real panel.
 rem             Those are hardware items - see Docs\HANDOVER.md 7.1.
@@ -49,6 +50,10 @@ test_maze.exe || set FAILED=1
 echo === test_ui (map parameters: ui_config + menu editor) ===
 %CC% %FLAGS% %INC% test_ui.c ..\..\Core\Src\ui_config.c ..\..\Core\Src\menu.c -o test_ui.exe -lm || goto :fail
 test_ui.exe || set FAILED=1
+
+echo === test_ogm (occupancy grid: rays, log-odds, policies, export) ===
+%CC% %FLAGS% %INC% test_ogm.c ..\..\Core\Src\ogm.c -o test_ogm.exe -lm || goto :fail
+test_ogm.exe || set FAILED=1
 
 echo === flood_nav component suite (navigation\flood_nav\tests) ===
 %CC% %FLAGS% %INC% ..\..\navigation\flood_nav\tests\test_flood_nav.c ^

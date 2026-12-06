@@ -19,6 +19,9 @@ __pycache__/
 .venv/
 venv/
 
+# ---- host-side comparison artefacts (ogm_dump / ref_ogm_compare) ---------
+build/
+
 # ---- runtime logs produced by tools/*.cmd -------------------------------
 tools/logs/
 
