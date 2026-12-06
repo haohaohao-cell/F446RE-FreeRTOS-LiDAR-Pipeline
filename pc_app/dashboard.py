@@ -37,7 +37,9 @@ from __future__ import annotations
 import argparse
 import math
 import struct
+import threading
 import time
+from collections import deque
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageTk
@@ -76,6 +78,8 @@ C_TRAIL = (56, 189, 248)
 C_ROBOT = (255, 123, 114)
 C_GOAL = (63, 185, 80)
 C_START = (163, 113, 247)
+C_PLAN = (88, 166, 255)
+C_BENCH = (248, 81, 73)
 
 
 def wrap180(a: float) -> float:
@@ -242,14 +246,14 @@ class SimSource:
             return b""
         sim_clock["last"] = now
         t = now - self.t0
-        hx, hy = 1500.0 + 500.0 * math.sin(t * 0.35), 1500.0 + 500.0 * math.cos(t * 0.27)
+        hx, hy = 1400.0 + 500.0 * math.sin(t * 0.35), 1400.0 + 500.0 * math.cos(t * 0.27)
         heading = (t * 25.0) % 360.0
         dist = np.zeros(N_POINTS, dtype=np.uint16)
         for b in range(N_POINTS):
             ang = math.radians(heading) + (math.radians(-b) if LIDAR_CW else math.radians(b))
             dx, dy = math.cos(ang), math.sin(ang)
-            tx = (3000.0 - hx) / dx if dx > 1e-6 else ((0.0 - hx) / dx if dx < -1e-6 else 1e9)
-            ty = (3000.0 - hy) / dy if dy > 1e-6 else ((0.0 - hy) / dy if dy < -1e-6 else 1e9)
+            tx = (3150.0 - hx) / dx if dx > 1e-6 else ((-350.0 - hx) / dx if dx < -1e-6 else 1e9)
+            ty = (3150.0 - hy) / dy if dy > 1e-6 else ((-350.0 - hy) / dy if dy < -1e-6 else 1e9)
             r = min(tx, ty)
             dist[b] = int(max(0, min(6000, r)))
         payload = struct.pack("<hhhhH", int((heading - 90.0) * 100), 0, 0, 0, N_POINTS)
@@ -273,7 +277,8 @@ def world_to_px(x: float, y: float, scale: float, size: int,
 
 
 def render(tel: Telemetry, ogm: LocalOGM, size: int, cx: float, cy: float,
-           goal: tuple[float, float], trail: list[tuple[float, float]]) -> Image.Image:
+           goal: tuple[float, float], trail: list[tuple[float, float]],
+           plan: list[tuple[float, float]] | None = None) -> Image.Image:
     span_mm = 5000.0
     scale = size / span_mm
     img = Image.new("RGB", (size, size), C_BG)
@@ -297,6 +302,13 @@ def render(tel: Telemetry, ogm: LocalOGM, size: int, cx: float, cy: float,
         x1, y1 = world_to_px(4000, v, scale, size, cx, cy)
         draw.line((x0, y0, x1, y1), fill=C_GRID, width=1)
 
+    # Cell labels: maze column 1..5 left to right, row 5..1 bottom to top.
+    for i in range(5):
+        lx, ly = world_to_px(i * 700.0, -470.0, scale, size, cx, cy)
+        draw.text((lx - 3, ly - 5), str(i + 1), fill=(139, 148, 158))
+        lx, ly = world_to_px(-480.0, i * 700.0, scale, size, cx, cy)
+        draw.text((lx, ly - 5), str(5 - i), fill=(139, 148, 158))
+
     # start / goal
     sx, sy = world_to_px(0.0, 0.0, scale, size, cx, cy)
     draw.ellipse((sx - 5, sy - 5, sx + 5, sy + 5), outline=C_START, width=2)
@@ -304,6 +316,15 @@ def render(tel: Telemetry, ogm: LocalOGM, size: int, cx: float, cy: float,
     draw.ellipse((gx - 8, gy - 8, gx + 8, gy + 8), outline=C_GOAL, width=2)
     draw.line((gx - 12, gy, gx + 12, gy), fill=C_GOAL, width=1)
     draw.line((gx, gy - 12, gx, gy + 12), fill=C_GOAL, width=1)
+
+    # planned leg from the MCU (PLAN: line on the debug console)
+    if plan:
+        pts = [world_to_px(x, y, scale, size, cx, cy) for x, y in plan]
+        if len(pts) >= 2:
+            draw.line(pts, fill=C_PLAN, width=2)
+        for px, py in pts:
+            draw.rectangle((px - 2, py - 2, px + 2, py + 2), fill=C_PLAN)
+        draw.text((pts[-1][0] + 5, pts[-1][1] - 10), "P", fill=C_PLAN)
 
     # trail
     if len(trail) >= 2:
@@ -336,63 +357,196 @@ def render(tel: Telemetry, ogm: LocalOGM, size: int, cx: float, cy: float,
     return img
 
 
+class DebugReader(threading.Thread):
+    """Reads the USB debug console (COM8) and extracts the planned leg + MCU
+    timing lines.  The 20 Hz pose/scan link stays on COM10; this thread only
+    parses the 1 Hz text block and the [maze] events."""
+
+    def __init__(self, port: str, baud: int = 115200) -> None:
+        super().__init__(daemon=True)
+        import serial
+
+        self.ser = serial.Serial(port, baud, timeout=0.2)
+        self.lock = threading.Lock()
+        self.plan: list[tuple[float, float]] = []
+        self.mcu: dict[str, str] = {}
+        self.events: deque[str] = deque(maxlen=8)
+        self.running = True
+
+    def run(self) -> None:
+        buf = bytearray()
+        while self.running:
+            try:
+                data = self.ser.read(4096)
+            except Exception:  # noqa: BLE001
+                break
+            if not data:
+                continue
+            buf.extend(data)
+            while b"\n" in buf:
+                line, _, rest = buf.partition(b"\n")
+                buf = bytearray(rest)
+                self.handle(line.decode("utf-8", "replace").strip())
+
+    def handle(self, line: str) -> None:
+        if not line:
+            return
+        with self.lock:
+            if line.startswith("[1s] PLAN:"):
+                rest = line[len("[1s] PLAN:"):].strip()
+                if rest == "--":
+                    self.plan = []
+                else:
+                    parts = rest.split()
+                    if parts and parts[0].startswith("n"):
+                        n = int(parts[0][1:])
+                        pts: list[tuple[float, float]] = []
+                        for p in parts[1:n + 1]:
+                            try:
+                                x, y = p.split(",")
+                                pts.append((float(x), float(y)))
+                            except ValueError:
+                                break
+                        self.plan = pts
+            elif line.startswith("[1s] T10:"):
+                self.mcu["T10"] = line[5:]
+            elif line.startswith("[1s] T50:"):
+                self.mcu["T50"] = line[5:]
+            elif line.startswith("[1s] STK:"):
+                self.mcu["STK"] = line[5:]
+            elif line.startswith("[1s] SAFE:"):
+                self.mcu["SAFE"] = line[10:]
+            elif line.startswith("[maze]") or line.startswith("[guard]"):
+                self.events.append(line)
+
+    def snapshot(self):
+        with self.lock:
+            return list(self.plan), dict(self.mcu), list(self.events)
+
+    def close(self) -> None:
+        self.running = False
+        try:
+            self.ser.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 class App:
     def __init__(self, root, args) -> None:
         import serial
+        from tkinter import (BooleanVar, Button, Canvas, Checkbutton, Entry,
+                             Frame, Label, StringVar)
 
         self.root = root
         self.args = args
         self.tel = Telemetry()
         self.ogm = LocalOGM()
         self.trail: list[tuple[float, float]] = []
+        self.speed_hist: deque[float] = deque(maxlen=300)
         self.paused = False
         self.last_render = 0.0
         self.last_trail = 0.0
         self.prev_pose = None
         self.speed = 0.0
         self.image = None
+        self.debug = None
+        self.debug_error = ""
+        self.plan: list[tuple[float, float]] = []
 
         self.ser = None
         self.sim = SimSource() if args.sim else None
         if not args.sim:
             self.ser = serial.Serial(args.port, args.baud, timeout=0)
+        if args.debug_port and not args.sim:
+            try:
+                self.debug = DebugReader(args.debug_port)
+                self.debug.start()
+            except Exception as exc:  # noqa: BLE001
+                self.debug_error = str(exc)
 
         root.title("AMR dashboard - NUCLEO-F446RE / RPLidar C1")
         root.configure(bg="#0d1117")
-        root.geometry("1120x700")
+        root.geometry("1180x880")
 
-        from tkinter import Canvas, Frame, Label, Button
-        self.Canvas, self.Frame, self.Label, self.Button = Canvas, Frame, Label, Button
-
-        self.canvas = Canvas(root, width=args.size, height=args.size,
+        left = Frame(root, bg="#0d1117")
+        left.pack(side="left", padx=8, pady=8)
+        self.canvas = Canvas(left, width=args.size, height=args.size,
                              bg="#0d1117", highlightthickness=0)
-        self.canvas.pack(side="left", padx=8, pady=8)
+        self.canvas.pack(anchor="nw")
+        self.curve = Canvas(left, width=args.size, height=110,
+                            bg="#0d1117", highlightthickness=0)
+        self.curve.pack(anchor="nw", pady=(6, 0))
 
         side = Frame(root, bg="#0d1117")
         side.pack(side="right", fill="both", expand=True, padx=(0, 12), pady=8)
         Label(side, text="AMR  LIVE", bg="#0d1117", fg="#e6edf3",
               font=("Segoe UI", 16, "bold")).pack(anchor="w")
-        Label(side, text="read-only telemetry / PC visualisation", bg="#0d1117",
-              fg="#8b949e", font=("Segoe UI", 9)).pack(anchor="w", pady=(0, 10))
+        Label(side, text="COM10 telemetry (read-only) + COM8 MCU console",
+              bg="#0d1117", fg="#8b949e", font=("Segoe UI", 9)).pack(anchor="w")
+        self.banner = Label(side, text="READ-ONLY  (bench commands disabled)",
+                            bg="#0d1117", fg="#8b949e", font=("Segoe UI", 9, "bold"))
+        self.banner.pack(anchor="w", pady=(2, 6))
+
+        self.bench = BooleanVar(value=False)
+        bench_row = Frame(side, bg="#0d1117")
+        bench_row.pack(anchor="w", fill="x")
+        Checkbutton(bench_row, text="Enable bench commands", variable=self.bench,
+                    command=self.set_bench, bg="#0d1117", fg="#c9d1d9",
+                    activebackground="#0d1117", activeforeground="#ffffff",
+                    selectcolor="#21262d", font=("Segoe UI", 9)).pack(side="left")
+
+        cell_row = Frame(side, bg="#0d1117")
+        cell_row.pack(anchor="w", pady=(4, 2))
+        Label(cell_row, text="start", bg="#0d1117", fg="#8b949e",
+              font=("Consolas", 9)).pack(side="left")
+        self.start_col = StringVar(value="1")
+        self.start_row = StringVar(value="5")
+        self.goal_col = StringVar(value="5")
+        self.goal_row = StringVar(value="1")
+        for var in (self.start_col, self.start_row):
+            Entry(cell_row, textvariable=var, width=2, bg="#161b22", fg="#e6edf3",
+                  insertbackground="#e6edf3", relief="flat").pack(side="left", padx=1)
+        Label(cell_row, text="  goal", bg="#0d1117", fg="#8b949e",
+              font=("Consolas", 9)).pack(side="left")
+        for var in (self.goal_col, self.goal_row):
+            Entry(cell_row, textvariable=var, width=2, bg="#161b22", fg="#e6edf3",
+                  insertbackground="#e6edf3", relief="flat").pack(side="left", padx=1)
+
+        btn_row = Frame(side, bg="#0d1117")
+        btn_row.pack(anchor="w", pady=(2, 6))
+        self.bench_buttons = []
+        for text, cmd in (("Set start (Z)", self.set_start),
+                          ("Send goal (M)", self.send_goal),
+                          ("Start (Z+M)", self.start_run),
+                          ("Stop (S)", self.stop_run),
+                          ("Return", self.return_run)):
+            b = Button(btn_row, text=text, command=cmd, bg="#21262d", fg="#e6edf3",
+                       activebackground="#30363d", activeforeground="#ffffff",
+                       relief="flat", padx=6, pady=2, font=("Segoe UI", 8),
+                       state="disabled")
+            b.pack(side="left", padx=(0, 3))
+            self.bench_buttons.append(b)
+
         self.labels = {}
         for key, title in (
-            ("pose", "POSE (mm)"),
-            ("heading", "HEADING / IMU"),
-            ("speed", "SPEED"),
+            ("pose", "POSE (mm) / HEADING"),
+            ("speed", "SPEED / IMU"),
             ("scan", "SCAN"),
             ("link", "LINK"),
             ("map", "LOCAL OGM"),
+            ("mcu", "MCU  (COM8 1 Hz)"),
+            ("event", "LAST EVENT"),
             ("hint", "KEYS"),
         ):
             Label(side, text=title, bg="#0d1117", fg="#58a6ff",
-                  font=("Segoe UI", 9, "bold")).pack(anchor="w", pady=(10, 0))
+                  font=("Segoe UI", 9, "bold")).pack(anchor="w", pady=(6, 0))
             lab = Label(side, text="-", bg="#0d1117", fg="#c9d1d9",
-                        font=("Consolas", 10), justify="left", anchor="w")
+                        font=("Consolas", 9), justify="left", anchor="w", wraplength=440)
             lab.pack(anchor="w", fill="x")
             self.labels[key] = lab
 
         row = Frame(side, bg="#0d1117")
-        row.pack(anchor="w", pady=14)
+        row.pack(anchor="w", pady=10)
         for text, cmd in (("Pause", self.toggle_pause), ("Clear map", self.clear_map),
                           ("Snapshot", self.save_snapshot)):
             Button(row, text=text, command=cmd, bg="#21262d", fg="#e6edf3",
@@ -404,6 +558,61 @@ class App:
         root.bind("s", lambda e: self.save_snapshot())
         root.after(50, self.tick)
 
+    # ---------------------------------------------------------------- bench
+    def set_bench(self) -> None:
+        on = bool(self.bench.get())
+        state = "normal" if (on and self.ser is not None) else "disabled"
+        for b in self.bench_buttons:
+            b.config(state=state)
+        if on and self.ser is not None:
+            self.banner.config(text="BENCH CONTROL ON  -  PC sends Z / M / S  (NOT for the scored run)",
+                               fg="#f85149")
+        else:
+            self.banner.config(text="READ-ONLY  (bench commands disabled)", fg="#8b949e")
+
+    def _cell(self, var) -> int | None:
+        try:
+            v = int(var.get())
+        except ValueError:
+            return None
+        return v if 1 <= v <= 5 else None
+
+    def send_cmd(self, text: str) -> None:
+        if not self.bench.get() or self.ser is None:
+            return
+        self.ser.write((text + "\r\n").encode("ascii"))
+        self.labels["hint"].config(text=f"sent: {text}")
+
+    def set_start(self) -> None:
+        self.send_cmd("Z")
+        self.send_cmd("Z")   # pose and path zeroed, same as maze_run.cmd
+
+    def send_goal(self) -> None:
+        c, r = self._cell(self.goal_col), self._cell(self.goal_row)
+        if c is None or r is None:
+            self.labels["hint"].config(text="goal must be col,row in 1..5")
+            return
+        self.send_cmd(f"M {c} {r}")
+
+    def start_run(self) -> None:
+        c, r = self._cell(self.goal_col), self._cell(self.goal_row)
+        if c is None or r is None:
+            self.labels["hint"].config(text="goal must be col,row in 1..5")
+            return
+        self.set_start()
+        self.send_cmd(f"M {c} {r}")
+
+    def stop_run(self) -> None:
+        self.send_cmd("S")
+
+    def return_run(self) -> None:
+        c, r = self._cell(self.start_col), self._cell(self.start_row)
+        if c is None or r is None:
+            self.labels["hint"].config(text="start must be col,row in 1..5")
+            return
+        self.send_cmd(f"M {c} {r}")
+
+    # ----------------------------------------------------------------- misc
     def toggle_pause(self) -> None:
         self.paused = not self.paused
         self.labels["hint"].config(text="SPACE pause  C clear  S snapshot   [%s]" %
@@ -419,12 +628,13 @@ class App:
             self.image.save(path)
             self.labels["hint"].config(text=f"saved {path}")
 
+    # ------------------------------------------------------------- main loop
     def tick(self) -> None:
-        data = b""
         if self.ser is not None:
             try:
                 data = self.ser.read(8192)
             except Exception as exc:  # noqa: BLE001
+                data = b""
                 self.labels["link"].config(text=f"serial error: {exc}")
         else:
             data = self.sim.read() if self.sim is not None else b""
@@ -445,34 +655,75 @@ class App:
                                    self.tel.y - self.prev_pose[1])
                     self.speed = d / dt
             self.prev_pose = (self.tel.x, self.tel.y, now)
+            self.speed_hist.append(self.speed)
+
+        if self.debug is not None:
+            self.plan, mcu, events = self.debug.snapshot()
+            self.mcu = mcu
+            self.events = events
+        else:
+            self.plan = []
+            self.mcu = {}
+            self.events = []
 
         if time.time() - self.last_render > 0.08:
             self.last_render = time.time()
             self.render()
         self.root.after(30, self.tick)
 
+    def draw_curve(self) -> None:
+        c = self.curve
+        w = int(c["width"])
+        h = int(c["height"])
+        c.delete("all")
+        c.create_rectangle(0, 0, w, h, fill="#0d1117", outline="")
+        for i in range(1, 5):
+            c.create_line(0, h * i / 5, w, h * i / 5, fill="#21262d")
+        if len(self.speed_hist) >= 2:
+            pts = []
+            n = len(self.speed_hist)
+            for i, v in enumerate(self.speed_hist):
+                x = i * (w - 1) / max(1, n - 1)
+                y = h - 3 - min(v, 250.0) / 250.0 * (h - 10)
+                pts.extend([x, y])
+            c.create_line(*pts, fill="#f78166", width=2)
+        c.create_text(4, 4, anchor="nw", fill="#8b949e", font=("Consolas", 8),
+                      text=f"speed mm/s  (0..250, last {len(self.speed_hist)} frames)")
+
     def render(self) -> None:
         img = render(self.tel, self.ogm, self.args.size, self.args.center[0],
-                     self.args.center[1], tuple(self.args.goal), self.trail)
+                     self.args.center[1], tuple(self.args.goal), self.trail, self.plan)
         self.image = img
         photo = ImageTk.PhotoImage(img)
         self.canvas.delete("all")
         self.canvas.create_image(0, 0, image=photo, anchor="nw")
         self.canvas.image = photo
+        self.draw_curve()
         occ, free = self.ogm.counts()
         st = self.tel.stats
         age = (time.time() - self.tel.last_data_time) * 1000.0 if self.tel.last_data_time else 0.0
-        self.labels["pose"].config(text=f"x {self.tel.x:+8.0f}   y {self.tel.y:+8.0f}")
-        self.labels["heading"].config(text=f"pose {self.tel.heading:+7.1f}   imu {self.tel.imu_heading:+7.1f}")
-        self.labels["speed"].config(text=f"{self.speed:6.0f} mm/s   gz {self.tel.gz:+6.1f} dps")
+        self.labels["pose"].config(text=f"x {self.tel.x:+8.0f}   y {self.tel.y:+8.0f}   "
+                                        f"h {self.tel.heading:+7.1f}")
+        self.labels["speed"].config(text=f"{self.speed:6.0f} mm/s   gz {self.tel.gz:+6.1f} dps   "
+                                        f"imu {self.tel.imu_heading:+7.1f}")
         self.labels["scan"].config(text=f"{N_POINTS} bins   age {age:5.0f} ms   "
                                         f"proc max {st.get('proc_us_max', 0)} us")
         sent = st.get("frames_sent", 0)
         self.labels["link"].config(text=f"frames {self.tel.frames}  data {self.tel.data_frames}  "
-                                        f"crc {self.tel.crc_errors}\nMCU sent {sent}  "
-                                        f"{st.get('bytes_per_s', 0)} B/s  drops {st.get('drops', 0)}")
+                                        f"crc {self.tel.crc_errors}   MCU sent {sent}   "
+                                        f"{st.get('bytes_per_s', 0)} B/s   drops {st.get('drops', 0)}")
         self.labels["map"].config(text=f"occupied {occ:4d}   free {free:4d}   "
-                                       f"known {occ + free:4d}/{OGM_ROWS * OGM_COLS}")
+                                       f"known {occ + free:4d}/{OGM_ROWS * OGM_COLS}   "
+                                       f"plan {len(self.plan)} pts")
+        if self.debug is None:
+            self.labels["mcu"].config(text=f"debug port off  {self.debug_error}")
+            self.labels["event"].config(text="-")
+        else:
+            m = getattr(self, "mcu", {})
+            self.labels["mcu"].config(text=(m.get("T10", "-") + "\n" + m.get("T50", "-") + "\n" +
+                                            m.get("STK", "-") + "\n" + m.get("SAFE", "-")))
+            ev = getattr(self, "events", [])
+            self.labels["event"].config(text=(ev[-1] if ev else "-"))
         self.labels["hint"].config(text="SPACE pause  C clear  S snapshot   [%s]" %
                                    ("PAUSED" if self.paused else "LIVE"))
 
@@ -518,6 +769,8 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="AMR live dashboard (read-only)")
     ap.add_argument("--port", default="COM10")
     ap.add_argument("--baud", type=int, default=BAUD)
+    ap.add_argument("--debug-port", default="COM8",
+                    help="USB debug console for PLAN/timing (default COM8; '' disables)")
     ap.add_argument("--goal", nargs=2, type=float, default=(2800.0, 2800.0),
                     help="goal in pose-frame mm (default: MAZE5 exit 5,1)")
     ap.add_argument("--center", nargs=2, type=float, default=(1500.0, 1500.0),

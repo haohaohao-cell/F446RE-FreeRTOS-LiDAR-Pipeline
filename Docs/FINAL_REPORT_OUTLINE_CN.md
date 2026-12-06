@@ -70,7 +70,7 @@
 ### 2.3 内存与实时预算（1 页）
 | 项 | 字节 | 来源 |
 |---|---|---|
-| bss（含 32 KB 堆 + 8 个任务栈） | **87 776**（实测，2026-12-06） | `arm-none-eabi-size` |
+| bss（含 32 KB 堆 + 8 个任务栈） | **87 912**（实测，2026-12-06） | `arm-none-eabi-size` |
 | OGM 80×80 int8 | 6 400 | `ogm.c` |
 | A* g/from/heap + 栅格 | ~8 400 | `astar.c` |
 | 滤波缓冲（map/qual/cand） | ~3 300 | `sensor_filter.c` + `app_rtos.c` |
@@ -119,7 +119,7 @@
 - 8 个真板 bug 的定位与修法（README §5.3 的 A–H，挑 4 个写成故事）。
 
 ### 3.5 可测试性（0.5 页）
-- 60 403 项主机测试的分布表；"哪些能测、哪些不能测"（`tools/host_tests/README.md`）；
+- 60 415 项主机测试的分布表；"哪些能测、哪些不能测"（`tools/host_tests/README.md`）；
 - 参考仿真回放对照：OGM 1 格容差（`ref_ogm_compare.py` 结果）。
 
 ### 3.6 单所有者纪律（0.5 页）

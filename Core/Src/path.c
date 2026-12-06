@@ -1,3 +1,34 @@
+/* =============================================================================
+ * 【中文导读】path.c —— 从"位姿"到"左右轮转速"：路径生成 + 航向控制
+ *
+ * 这个文件是规划器（maze.c/flood_nav）和电机（motor.c）之间的接缝：
+ * 输入是当前位姿和目标点，输出是左右轮的目标 rpm。
+ *
+ * 两件事：
+ *   A. 生成航点（path_generate_*）
+ *      - 直线：每 100 mm 一个点，最后一个点打上 FINAL 标记；
+ *      - "L 形"（manhattan）：先整段 y、再整段 x，拐角是显式航点，
+ *        这样控制器会在拐角做且只做一次 90° 原地转。
+ *      - 为什么要每 100 mm 一个点而不是只给终点：车不是沿直线完美走的，
+ *        频繁用小段纠偏比一次长直线更稳，且到点判定简单（只看当前航点）。
+ *
+ *   B. 跟踪航点（path_track_step）
+ *      这是一个被简化成"航向 + 速度"的纯追踪（pure pursuit）：
+ *        1) 到航点的方位角 bearing = atan2(dy, dx)
+ *        2) 航向误差 err = wrap(bearing - heading)     <- 归一到 ±180°
+ *        3) 角速度指令 w = KP * err，限幅 ±90 °/s
+ *        4) 前进速度 v = VMAX * cos(err)，并夹在 [40, 120] mm/s；
+ *           误差大于 45° 时 v = 0，原地转（横着开没有意义，还会撞墙）
+ *        5) 差速逆运动学：
+ *             v_left  = v - w * 轮距/2
+ *             v_right = v + w * 轮距/2
+ *        6) mm/s -> rpm（除以轮子周长乘 60），交给 motor.c
+ *
+ * 为什么只用 P 不用 PID：航向环的被控对象（轮速->角速度）本身已经有
+ * motor.c 的转速闭环在里面了，外面再套积分容易和它打架；而且每个新增
+ * 参数都需要实车整定，本科项目里"能稳、能解释"比"理论最优"重要。
+ * ========================================================================== */
+
 /* -----------------------------------------------------------------------------
  * path.c - straight-line waypoint generation + the heading controller.
  *
@@ -101,6 +132,8 @@ int path_generate_line(int16_t x0, int16_t y0, int16_t x1, int16_t y1,
     return 0;
   }
 
+  /* 分段数 = 距离 / 100 mm 向上取整。ceil 保证最后一点不会超过目标，
+   * 再配合下面的 t=(i+1)/steps，最后一点恰好落在目标上（四舍五入误差 ≤0.5 mm）。 */
   steps_f = ceilf(dist / (float)PATH_STEP_MM);
 
   /* A pure ceil() can exceed what the caller can hold (dist > 16 * 100 mm). */
@@ -114,6 +147,8 @@ int path_generate_line(int16_t x0, int16_t y0, int16_t x1, int16_t y1,
     steps = 1U;
   }
 
+  /* 线性插值：t 从 1/steps 走到 1，所以第一个点就在 100 mm 处，
+   * 起点本身不会被当成航点（否则车会"到达"还没出发的地方）。 */
   for (i = 0U; i < steps; i++)
   {
     float t = (float)(i + 1U) / (float)steps;
@@ -267,6 +302,8 @@ void path_track_step(const pose_t *pose, const path_point_t *wp,
   dx = (float)wp->x_mm - pose->x_mm;
   dy = (float)wp->y_mm - pose->y_mm;
 
+  /* 第一步：算"我要往哪个方向走"。atan2(dy,dx) 返回 (-180°,180°] 的方位角，
+   * 与 pose 的朝向同在一个坐标系里，才能直接相减。 */
   /* atan2(0,0) is defined as 0 by C, but "bearing to a point I am standing on"
    * is meaningless; the arrive test should have caught it.  Treat it as "keep
    * the current heading" instead of turning to an arbitrary direction. */
@@ -279,9 +316,12 @@ void path_track_step(const pose_t *pose, const path_point_t *wp,
     bearing_deg = atan2f(dy, dx) * PATH_DEG_PER_RAD;
   }
 
+  /* 第二步：航向误差，必须 wrap 到 ±180°。否则从 179° 转向 -179° 会被算成
+   * 358° 的误差，车会先原地转一整圈——这是角度控制最经典的坑。 */
   err_deg = wrap180(bearing_deg - pose->heading_deg);
   err_rad = err_deg * PATH_RAD_PER_DEG;
 
+  /* 第三步：P 控制算角速度，限幅防止轮子差速过大打滑。 */
   w_dps = PATH_KP_HEADING * err_deg;
   if (w_dps > PATH_W_MAX_DPS)
   {
@@ -292,6 +332,9 @@ void path_track_step(const pose_t *pose, const path_point_t *wp,
     w_dps = -PATH_W_MAX_DPS;
   }
 
+  /* 第四步：速度调度。cos(err) 的意义是"把速度投影到目标方向上"：
+   * 正对目标时 cos=1 全速，斜 60° 时只剩一半；超过 45° 干脆停下来原地转。
+   * 下限 40 mm/s 是为了不让车在接近目标时慢到"爬"，摩擦会让它卡住。 */
   if (path_abs(err_deg) > PATH_TURN_ONLY_DEG)
   {
     /* Too far off to drive forward meaningfully: rotate on the spot. */
@@ -306,6 +349,9 @@ void path_track_step(const pose_t *pose, const path_point_t *wp,
     }
   }
 
+  /* 第五步：差速逆运动学。把"前进速度 v + 自转角速度 w"拆成两个轮子的
+   * 线速度。w 用 rad/s，所以先换算。左转（w>0，逆时针）时左轮慢、右轮快，
+   * 这个符号约定必须和 encoder.c/motor.c 的"左/右"定义一致。 */
   /* Differential drive inverse kinematics.
    *   v_left  = v - w * track/2
    *   v_right = v + w * track/2
@@ -315,6 +361,9 @@ void path_track_step(const pose_t *pose, const path_point_t *wp,
   v_left = v_mm_s - (w_rad_s * half_track);
   v_right = v_mm_s + (w_rad_s * half_track);
 
+  /* 第六步：mm/s -> rpm。rpm = (mm/s) / 周长 * 60。
+   * 这一步放在这里而不是 motor.c，是为了让 motor.c 的接口永远是"rpm"，
+   * 换轮子只需要改 board_pins.h 的直径，不用动控制器。 */
   /* mm/s -> RPM.  The PID in motor.c speaks RPM, so the conversion must happen
    * here, in one place. */
   *rpm_left = (int16_t)lroundf((v_left / PATH_WHEEL_CIRC_MM) * 60.0f);
@@ -339,4 +388,46 @@ void path_get_stats(path_stats_t *out)
   taskENTER_CRITICAL();
   memcpy(out, &s_stats, sizeof(*out));
   taskEXIT_CRITICAL();
+}
+
+/* ========================================================================== */
+/* last planned leg (dashboard)                                               */
+/* ========================================================================== */
+static path_point_t s_plan[Q_PATH_CAPACITY];
+static uint16_t     s_plan_n;
+
+void path_note_plan(const path_point_t *pts, uint16_t n)
+{
+  if ((pts == NULL) || (n == 0U))
+  {
+    s_plan_n = 0U;
+    return;
+  }
+  if (n > Q_PATH_CAPACITY)
+  {
+    n = Q_PATH_CAPACITY;
+  }
+  taskENTER_CRITICAL();
+  memcpy(s_plan, pts, (size_t)n * sizeof(path_point_t));
+  s_plan_n = n;
+  taskEXIT_CRITICAL();
+}
+
+uint16_t path_last_plan(path_point_t *out, uint16_t capacity)
+{
+  uint16_t n;
+
+  if ((out == NULL) || (capacity == 0U))
+  {
+    return 0U;
+  }
+  taskENTER_CRITICAL();
+  n = s_plan_n;
+  if (n > capacity)
+  {
+    n = capacity;
+  }
+  memcpy(out, s_plan, (size_t)n * sizeof(path_point_t));
+  taskEXIT_CRITICAL();
+  return n;
 }

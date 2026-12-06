@@ -1222,7 +1222,10 @@ static void maze_run(const cmd_msg_t *start)
       continue;
     }
 
-    /* 3. Hand the leg to the controller. */
+    /* 3. Hand the leg to the controller.  Record the whole leg first: the queue
+     *    is consumed as the car drives, so the dashboard needs this snapshot,
+     *    not the shrinking queue. */
+    path_note_plan(maze_pts, (uint16_t)n);
     if (maze_emit_leg(maze_pts, n) != 0U)
     {
       maze_stop(MAZE_STATE_ERROR);
@@ -1964,6 +1967,35 @@ static void status_line_1hz(void)
              (unsigned long)og.occupied,
              (unsigned long)(map_filter_stats.near_spikes + map_filter_stats.far_spikes),
              (unsigned long)og.us_max);
+
+  /* ---- line 2b: the last planned leg, for the PC dashboard -------------- */
+  {
+    path_point_t plan[Q_PATH_CAPACITY];
+    uint16_t pn = path_last_plan(plan, Q_PATH_CAPACITY);
+    char plan_line[200];
+    int off;
+
+    if (pn == 0U)
+    {
+      dbg_printf("[1s] PLAN: --\r\n");
+    }
+    else
+    {
+      off = snprintf(plan_line, sizeof(plan_line), "[1s] PLAN: n%u", (unsigned)pn);
+      for (uint16_t i = 0U; i < pn; i++)
+      {
+        int w = snprintf(&plan_line[off], sizeof(plan_line) - (size_t)off,
+                         " %d,%d", (int)plan[i].x_mm, (int)plan[i].y_mm);
+
+        if ((w < 0) || ((size_t)(off + w) >= sizeof(plan_line)))
+        {
+          break;
+        }
+        off += w;
+      }
+      dbg_printf("%s\r\n", plan_line);
+    }
+  }
 
   /* ---- line 3: I2C, heap, watchdog, IMU rate --------------------------- */
   hold_us = bs.hold_us_max;

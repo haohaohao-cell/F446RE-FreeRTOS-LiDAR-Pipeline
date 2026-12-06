@@ -115,6 +115,13 @@ void path_note_finished(void);
 void path_note_put_timeout(void);
 void path_note_aborted(void);
 
+/* The last planned leg, for the PC dashboard's planned-path display.  The
+ * queue is consumed as the car drives, so a queue snapshot would shrink; the
+ * producer records the whole leg before pushing it.  Points are in the pose
+ * frame (mm), the same frame as the telemetry pose. */
+void path_note_plan(const path_point_t *pts, uint16_t n);
+uint16_t path_last_plan(path_point_t *out, uint16_t capacity);
+
 void path_get_stats(path_stats_t *out);
 
 #endif /* PATH_H */
