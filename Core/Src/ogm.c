@@ -36,6 +36,7 @@ static int8_t       s_grid[OGM_MAX_ROWS][OGM_MAX_COLS];
 static ogm_window_t s_win;
 static ogm_stats_t  s_stats;      /* counters only; occupied/free are computed  */
 static uint8_t      s_cw;
+static uint8_t      s_stream;     /* maze run asked for updates (not the guard) */
 
 /* ========================================================================== */
 /* Small helpers                                                              */
@@ -156,6 +157,7 @@ void ogm_init(void)
   (void)memset(&s_win, 0, sizeof(s_win));
   (void)memset(&s_stats, 0, sizeof(s_stats));
   s_cw = 1U;
+  s_stream = 0U;
 }
 
 int ogm_begin(const ogm_config_t *cfg)
@@ -220,6 +222,16 @@ void ogm_forget(void)
 uint8_t ogm_valid(void)
 {
   return s_stats.valid;
+}
+
+void ogm_stream_arm(uint8_t on)
+{
+  s_stream = (on != 0U) ? 1U : 0U;
+}
+
+uint8_t ogm_stream_armed(void)
+{
+  return s_stream;
 }
 
 /* ========================================================================== */

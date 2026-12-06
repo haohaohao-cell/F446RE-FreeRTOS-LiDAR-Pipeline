@@ -176,6 +176,14 @@ void ogm_forget(void);
 
 uint8_t ogm_valid(void);
 
+/* Stream gate, independent of the collision guard.  A maze run turns this on
+ * after ogm_begin() and off when it ends; the LiDAR task integrates a scan only
+ * while it is on.  It exists because the field currently needs the 'u' guard
+ * BYPASS (self-occlusion) - tying the map to the guard would mean no map at
+ * all on the only configuration the car can drive today. */
+void    ogm_stream_arm(uint8_t on);
+uint8_t ogm_stream_armed(void);
+
 /* ========================================================================== */
 /* 4. Mapping                                                                 */
 /* ========================================================================== */

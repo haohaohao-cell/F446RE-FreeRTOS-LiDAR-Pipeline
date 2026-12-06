@@ -107,6 +107,11 @@ static void test_lifecycle(void)
 
   ogm_init();
   check(ogm_valid() == 0U, "init leaves the map unconfigured");
+  check(ogm_stream_armed() == 0U, "init leaves the stream off");
+  ogm_stream_arm(1U);
+  check(ogm_stream_armed() == 1U, "the stream gate can be armed independently");
+  ogm_stream_arm(0U);
+  check(ogm_stream_armed() == 0U, "the stream gate can be disarmed");
 
   window_default(&cfg);
   check(ogm_begin(NULL) == -1, "NULL config rejected");

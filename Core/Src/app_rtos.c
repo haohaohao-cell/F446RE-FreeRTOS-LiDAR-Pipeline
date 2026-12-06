@@ -867,7 +867,13 @@ static void lidar_task(void *argument)
 
       lidar_parser_process(&desc, &result);
       result.tick = osKernelGetTickCount();
-      safety_tick_lidar(result.tick, 1U);
+      /* Safety timestamps all use HAL_GetTick() (TIM7).  result.tick is a
+       * KERNEL tick (SysTick), which starts ~1.2 s later because the IMU init
+       * retries before the scheduler does - mixing the two made the LiDAR look
+       * permanently stale (found on the board, 2026-12-06).  The guard and the
+       * telemetry keep using result.tick; only the health gate needs the same
+       * clock as safety_health(). */
+      safety_tick_lidar(HAL_GetTick(), 1U);
 
       if (result.parse_us > rtos_stats.max_parse_us)
       {
@@ -899,34 +905,44 @@ static void lidar_task(void *argument)
      *
      * Only while a maze run is armed: outside one, 'G' behaves exactly as it
      * did before this feature existed. */
-    if (maze_guard_armed() != 0U)
     {
-      pose_t   p;
-      uint32_t t_guard = DWT->CYCCNT;
+      uint8_t map_on = ogm_stream_armed();
+      uint8_t guard_on = maze_guard_armed();
 
-      pose_get(&p);
-      lidar_get_scan_aged(guard_dist, guard_age, guard_ret);
-
-      /* ---- map feed: filtered scan -> OGM ------------------------------
-       * Only while a maze run is armed, which is also the only time the OGM
-       * window is known to match the pose frame (maze_run() configures it
-       * before arming the guard).  The cost is measured into the 1 Hz MAP
-       * field; the plan budgets 150 us per block and the first board session
-       * must confirm it (see Docs/NEXT_SESSION.md phase B). */
-      if (ogm_valid() != 0U)
+      /* The two are INDEPENDENT on purpose.  The field currently drives with
+       * the guard BYPASSED ('u', self-occlusion), and tying the map to the
+       * guard would mean no map on the only configuration that can drive. */
+      if ((map_on != 0U) || (guard_on != 0U))
       {
-        uint32_t t_map = DWT->CYCCNT;
+        pose_t   p;
+        uint32_t t_guard = DWT->CYCCNT;
 
-        lidar_get_quality(map_qual);
-        scan_filter_apply(guard_dist, guard_age, guard_ret, map_qual,
-                          map_dist, map_ret, &map_filter_stats);
-        ogm_update(&p, map_dist, guard_age, map_ret, HAL_GetTick());
-        ogm_note_update_us(cyc_to_us(DWT->CYCCNT - t_map));
+        pose_get(&p);
+        lidar_get_scan_aged(guard_dist, guard_age, guard_ret);
+
+        /* ---- map feed: filtered scan -> OGM ----------------------------
+         * A maze run has configured the window (maze_ogm_window -> ogm_begin)
+         * before arming the stream, so the frame matches the pose.  The cost is
+         * measured into the 1 Hz MAP field; the plan budgets 150 us per block
+         * and the first board session must confirm it. */
+        if (map_on != 0U)
+        {
+          uint32_t t_map = DWT->CYCCNT;
+
+          lidar_get_quality(map_qual);
+          scan_filter_apply(guard_dist, guard_age, guard_ret, map_qual,
+                            map_dist, map_ret, &map_filter_stats);
+          ogm_update(&p, map_dist, guard_age, map_ret, HAL_GetTick());
+          ogm_note_update_us(cyc_to_us(DWT->CYCCNT - t_map));
+        }
+
+        if (guard_on != 0U)
+        {
+          (void)maze_guard_evaluate(&p, guard_req_v_mm_s, guard_req_w_dps,
+                                    guard_dist, guard_age, guard_ret, HAL_GetTick());
+          maze_note_guard_us(cyc_to_us(DWT->CYCCNT - t_guard));
+        }
       }
-
-      (void)maze_guard_evaluate(&p, guard_req_v_mm_s, guard_req_w_dps,
-                                guard_dist, guard_age, guard_ret, HAL_GetTick());
-      maze_note_guard_us(cyc_to_us(DWT->CYCCNT - t_guard));
     }
 
     lidar_parser_service();
@@ -1085,6 +1101,10 @@ static void maze_run(const cmd_msg_t *start)
                    (unsigned)oc.window.cols, (unsigned)oc.window.rows,
                    (unsigned)OGM_RES_MM,
                    (clipped != 0U) ? " (clipped to the start end)" : "");
+        /* The map stream is independent of the guard: with 'u' bypass the car
+         * still builds the OGM (that is the only way to demo it on the current
+         * self-occluding hardware). */
+        ogm_stream_arm(1U);
       }
     }
   }
@@ -1290,7 +1310,9 @@ static void maze_run(const cmd_msg_t *start)
   }
 
   /* Disarm before returning: from here on no mode is driving on a guard that
-   * belongs to a run which has already ended. */
+   * belongs to a run which has already ended, and no scan is integrated into a
+   * map whose window may change on the next run. */
+  ogm_stream_arm(0U);
   guard_run_owner = 0U;
   maze_guard_arm(0U);
   guard_req_v_mm_s = 0.0f;

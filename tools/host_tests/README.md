@@ -37,7 +37,7 @@ machine's MinGW gcc 8.1 reports one `-Wfloat-conversion` inside `lidar_guard.c`'
 shared runner uses the repository's `-Wall -Wextra`.
 
 Current counts (2026-12-06): **65 / 196 / 18 / 141 / 48 / 90 / 113 / 64 / 42 / 44 /
-55 895 / 3 682 = 60 398 checks**.
+55 895 / 3 682 = 60 401 checks**.
 
 ## Reference-simulation comparison (not part of `run_tests.cmd`)
 
