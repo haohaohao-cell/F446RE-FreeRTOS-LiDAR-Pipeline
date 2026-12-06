@@ -158,6 +158,11 @@ static uint16_t map_dist[LIDAR_BINS];
 static uint8_t  map_ret[LIDAR_BINS];
 static uint8_t  map_qual[LIDAR_BINS];
 static scan_filter_stats_t map_filter_stats;
+/* The OGM update measured 10-24 ms for a full 360-ray sweep on the board
+ * (2026-12-06), which preempted the 50 ms tasks.  The sweep is now split into
+ * four 90-ray slices, one per block: each block pays ~1/4, a full sweep still
+ * finishes in ~165 ms (20 mm of travel at 120 mm/s). */
+static uint8_t map_slice;
 
 /* Motion the PID task is asking for, in the units the guard speaks.  Written by
  * PID+Motor, read by the LiDAR task.  Two aligned 32-bit stores: a mismatched
@@ -932,7 +937,9 @@ static void lidar_task(void *argument)
           lidar_get_quality(map_qual);
           scan_filter_apply(guard_dist, guard_age, guard_ret, map_qual,
                             map_dist, map_ret, &map_filter_stats);
-          ogm_update(&p, map_dist, guard_age, map_ret, HAL_GetTick());
+          ogm_update_sliced(&p, map_dist, guard_age, map_ret,
+                            HAL_GetTick(), map_slice, 4U);
+          map_slice = (uint8_t)((map_slice + 1U) & 3U);
           ogm_note_update_us(cyc_to_us(DWT->CYCCNT - t_map));
         }
 
@@ -2030,7 +2037,12 @@ static void status_line_1hz(void)
    * line reads "h00000000 none | ev c0 p0 l0 i0 | lat st0 bt0 es0". */
   {
     safety_stats_t sf;
-    uint32_t h = safety_health(now_ms);
+    /* FRESH timestamp on purpose: now_ms was sampled at the top of this
+     * function, before ~40 ms of formatting/statistics.  The 10 ms tasks tick
+     * during that window, so their stamps are AHEAD of now_ms and the unsigned
+     * age underflows to a huge value - which showed up as false
+     * control/pose/imu-stale events, one per second, on the board. */
+    uint32_t h = safety_health(HAL_GetTick());
 
     safety_get_stats(&sf);
     dbg_printf("[1s] SAFE: h%08lx %s | ev c%lu p%lu l%lu i%lu | lat st%lu bt%lu es%lu\r\n",

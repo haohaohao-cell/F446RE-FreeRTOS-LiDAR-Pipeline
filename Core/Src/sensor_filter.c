@@ -76,8 +76,8 @@ void scan_filter_apply(const uint16_t *dist, const uint32_t *age,
   (void)memset(spike, 0, sizeof(spike));
   for (b = 0U; b < SENSOR_FILTER_BINS; b++)
   {
-    uint16_t prev = (uint16_t)((b + SENSOR_FILTER_BINS - 1U) % SENSOR_FILTER_BINS);
-    uint16_t next = (uint16_t)((b + 1U) % SENSOR_FILTER_BINS);
+    uint16_t prev = (b == 0U) ? (uint16_t)(SENSOR_FILTER_BINS - 1U) : (uint16_t)(b - 1U);
+    uint16_t next = (b == (uint16_t)(SENSOR_FILTER_BINS - 1U)) ? 0U : (uint16_t)(b + 1U);
     uint16_t d;
     uint16_t lo;
     uint16_t hi;
@@ -128,8 +128,8 @@ void scan_filter_apply(const uint16_t *dist, const uint32_t *age,
    * needs two real neighbours in the output. */
   for (b = 0U; b < SENSOR_FILTER_BINS; b++)
   {
-    uint16_t prev = (uint16_t)((b + SENSOR_FILTER_BINS - 1U) % SENSOR_FILTER_BINS);
-    uint16_t next = (uint16_t)((b + 1U) % SENSOR_FILTER_BINS);
+    uint16_t prev = (b == 0U) ? (uint16_t)(SENSOR_FILTER_BINS - 1U) : (uint16_t)(b - 1U);
+    uint16_t next = (b == (uint16_t)(SENSOR_FILTER_BINS - 1U)) ? 0U : (uint16_t)(b + 1U);
     uint16_t a;
     uint16_t c;
 

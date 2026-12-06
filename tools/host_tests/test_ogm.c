@@ -565,6 +565,71 @@ static void test_box_room(void)
   }
 }
 
+/* Four 90-ray slices must add up to exactly the same grid as one 360-ray
+ * update: the firmware uses the sliced form so a block never pays the full
+ * sweep, and the map must not depend on the slicing. */
+static void test_sliced(void)
+{
+  ogm_config_t cfg;
+  pose_t       p;
+  uint16_t     dist[BINS];
+  uint32_t     age[BINS];
+  uint8_t      has[BINS];
+  static int8_t full[OGM_MAX_ROWS][OGM_MAX_COLS];
+  int          b;
+  int          c;
+  int          r;
+  int          same = 1;
+
+  (void)memset(dist, 0, sizeof(dist));
+  (void)memset(age, 0, sizeof(age));
+  (void)memset(has, 0, sizeof(has));
+  for (b = 0; b < (int)BINS; b++)
+  {
+    dist[b] = (uint16_t)(800 + ((b * 37) % 2200));
+    has[b] = 1U;
+  }
+  p = pose_at(2025.0f, 2025.0f, 37.0f);
+
+  ogm_init();
+  window_default(&cfg);
+  (void)ogm_begin(&cfg);
+  ogm_update(&p, dist, age, has, 0U);
+  for (r = 0; r < (int)OGM_MAX_ROWS; r++)
+  {
+    for (c = 0; c < (int)OGM_MAX_COLS; c++)
+    {
+      full[r][c] = ogm_logodds((uint16_t)c, (uint16_t)r);
+    }
+  }
+
+  ogm_init();
+  window_default(&cfg);
+  (void)ogm_begin(&cfg);
+  for (b = 0; b < 4; b++)
+  {
+    ogm_update_sliced(&p, dist, age, has, 0U, (uint8_t)b, 4U);
+  }
+  for (r = 0; r < (int)OGM_MAX_ROWS; r++)
+  {
+    for (c = 0; c < (int)OGM_MAX_COLS; c++)
+    {
+      if (ogm_logodds((uint16_t)c, (uint16_t)r) != full[r][c])
+      {
+        same = 0;
+      }
+    }
+  }
+  check(same == 1, "four 90-ray slices equal one 360-ray update");
+
+  /* A slice index beyond the slice count wraps instead of reading out of range. */
+  ogm_init();
+  window_default(&cfg);
+  (void)ogm_begin(&cfg);
+  ogm_update_sliced(&p, dist, age, has, 0U, 9U, 4U);
+  check(ogm_version() != 0U, "an out-of-range slice number wraps and still updates");
+}
+
 /* -------------------------------------------------------------------------- */
 /* export                                                                     */
 /* -------------------------------------------------------------------------- */
@@ -785,6 +850,7 @@ int main(void)
   test_single_ray();
   test_thresholds();
   test_box_room();
+  test_sliced();
   test_export();
   test_queries();
 

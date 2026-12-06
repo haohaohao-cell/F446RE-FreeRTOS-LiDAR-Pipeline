@@ -199,6 +199,16 @@ void ogm_update(const pose_t *pose, const uint16_t *dist_mm,
                 const uint32_t *age_ms, const uint8_t *has_return,
                 uint32_t now_ms);
 
+/* Same update, but only bearings [slice, slice+1) of `slices` (360/slices of
+ * them).  The board measured 10-24 ms for a full 360-ray sweep at -O0, which
+ * preempted the 50 ms tasks; the firmware now calls slice 0..3 on consecutive
+ * blocks, so each block pays ~1/4 and a full sweep still finishes in four
+ * blocks (~165 ms, 20 mm of travel at 120 mm/s).  Tests and any caller that
+ * wants the whole sweep use ogm_update(). */
+void ogm_update_sliced(const pose_t *pose, const uint16_t *dist_mm,
+                       const uint32_t *age_ms, const uint8_t *has_return,
+                       uint32_t now_ms, uint8_t slice, uint8_t slices);
+
 /* Caller-measured cost of the last update (DWT on the board), for the 1 Hz
  * line.  Kept out of ogm_update() so the module stays free of cycle counters. */
 void ogm_note_update_us(uint32_t us);

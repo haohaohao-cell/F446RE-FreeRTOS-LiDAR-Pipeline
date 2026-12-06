@@ -47,26 +47,6 @@ static uint8_t ogm_cell_in_window(int32_t col, int32_t row)
           (col < (int32_t)s_win.cols) && (row < (int32_t)s_win.rows)) ? 1U : 0U;
 }
 
-static void ogm_add_logodds(int32_t col, int32_t row, int32_t delta)
-{
-  int32_t v;
-
-  if (ogm_cell_in_window(col, row) == 0U)
-  {
-    return;
-  }
-  v = (int32_t)s_grid[row][col] + delta;
-  if (v > OGM_L_MAX)
-  {
-    v = OGM_L_MAX;
-  }
-  if (v < OGM_L_MIN)
-  {
-    v = OGM_L_MIN;
-  }
-  s_grid[row][col] = (int8_t)v;
-}
-
 /* -------------------------------------------------------------------------- */
 /* Q15 sine at exactly `deg` degrees, using a 0..90 degree table and symmetry. */
 /* -------------------------------------------------------------------------- */
@@ -91,8 +71,14 @@ static const int16_t s_sin_q15[91] = {
 
 static int32_t ogm_sin_deg_q15(int32_t deg)
 {
-  int32_t d = deg % 360;
+  int32_t d = deg;
 
+  /* The callers only pass -269..449, so one correction is enough; `% 360`
+   * here was two hardware divisions per ray for no reason. */
+  if (d >= 360)
+  {
+    d -= 360;
+  }
   if (d < 0)
   {
     d += 360;
@@ -136,6 +122,26 @@ static int32_t ogm_cos_milli_q15(int32_t milli)
     m -= 36000;
   }
   return ogm_sin_milli_q15(m);
+}
+
+static int32_t ogm_floor_cell(int32_t mm, int32_t min_mm)
+{
+  int32_t rel = mm - min_mm;
+
+  if (rel >= 0)
+  {
+    return rel / (int32_t)OGM_RES_MM;
+  }
+  return -(((-rel) + (int32_t)OGM_RES_MM - 1) / (int32_t)OGM_RES_MM);
+}
+
+/* Q15 multiply.  |a*b| <= 32767^2 = 1.07e9, which fits int32; the two products
+ * in the angle-addition sum are bounded by 32767^2 as well (they equal
+ * sin(a+b)*32767^2), so no 64-bit arithmetic is needed - important on an M4,
+ * where int64 division is a library call. */
+static int32_t ogm_mul_q15(int32_t a, int32_t b)
+{
+  return (a * b) >> 15;
 }
 
 static int32_t ogm_offset_mm(int32_t mm, int32_t sin_q15)
@@ -237,14 +243,34 @@ uint8_t ogm_stream_armed(void)
 /* ========================================================================== */
 /* Mapping                                                                    */
 /* ========================================================================== */
-void ogm_update(const pose_t *pose, const uint16_t *dist_mm,
-                const uint32_t *age_ms, const uint8_t *has_return,
-                uint32_t now_ms)
+/* Inline cell update.  At -O0 the previous per-cell function call dominated the
+ * update (about 14 400 calls per sweep, measured 10-24 ms per block on the
+ * board), which preempted the 50 ms tasks.  The macro is the same logic with
+ * the call removed. */
+#define OGM_LOGODDS_AT(c_, r_, delta_)                                        \
+  do {                                                                        \
+    int32_t _c = (c_);                                                        \
+    int32_t _r = (r_);                                                        \
+    if ((_c >= 0) && (_r >= 0) &&                                             \
+        (_c < (int32_t)s_win.cols) && (_r < (int32_t)s_win.rows))             \
+    {                                                                         \
+      int32_t _v = (int32_t)s_grid[_r][_c] + (delta_);                        \
+      if (_v > OGM_L_MAX) { _v = OGM_L_MAX; }                                 \
+      if (_v < OGM_L_MIN) { _v = OGM_L_MIN; }                                 \
+      s_grid[_r][_c] = (int8_t)_v;                                            \
+    }                                                                         \
+  } while (0)
+
+static void ogm_update_range(const pose_t *pose, const uint16_t *dist_mm,
+                             const uint32_t *age_ms, const uint8_t *has_return,
+                             uint32_t now_ms, uint16_t first, uint16_t count)
 {
   int32_t  x0_mm;
   int32_t  y0_mm;
   int32_t  c0;
   int32_t  r0;
+  int32_t  sin_h;
+  int32_t  cos_h;
   uint16_t b;
   uint32_t integrated = 0U;
 
@@ -258,8 +284,8 @@ void ogm_update(const pose_t *pose, const uint16_t *dist_mm,
 
   x0_mm = (int32_t)lroundf(pose->x_mm);
   y0_mm = (int32_t)lroundf(pose->y_mm);
-  c0 = (int32_t)floorf((float)(x0_mm - s_win.min_x_mm) / (float)OGM_RES_MM);
-  r0 = (int32_t)floorf((float)(y0_mm - s_win.min_y_mm) / (float)OGM_RES_MM);
+  c0 = ogm_floor_cell(x0_mm, s_win.min_x_mm);
+  r0 = ogm_floor_cell(y0_mm, s_win.min_y_mm);
 
   /* The car outside its own map: every ray would start out of bounds, and the
    * window is meaningless.  Count it and do nothing rather than paint a border. */
@@ -269,9 +295,24 @@ void ogm_update(const pose_t *pose, const uint16_t *dist_mm,
     return;
   }
 
-  for (b = 0U; b < 360U; b++)
+  /* The heading's sine/cosine is computed ONCE per update, not once per ray.
+   * Each bin then uses the angle-addition identity
+   *   sin(h + d) = sin h cos d + cos h sin d
+   * with d the integer bin angle, so the ray loop has no libm call, no
+   * interpolation and no division. */
   {
-    int32_t  bearing_milli;
+    int32_t h_milli = (int32_t)lroundf(pose->heading_deg * 100.0f) % 36000;
+
+    if (h_milli < 0)
+    {
+      h_milli += 36000;
+    }
+    sin_h = ogm_sin_milli_q15(h_milli);
+    cos_h = ogm_cos_milli_q15(h_milli);
+  }
+
+  for (b = first; b < (uint16_t)(first + count); b++)
+  {
     int32_t  sin_q15;
     int32_t  cos_q15;
     int32_t  range_mm;
@@ -326,24 +367,26 @@ void ogm_update(const pose_t *pose, const uint16_t *dist_mm,
       }
     }
 
-    /* Beam 0 looks along the car's forward axis, which is `heading_deg` CCW
-     * from +x in the pose frame (pose_init() starts at 90 deg = +y).  Bin b is
-     * CW or CCW from there depending on how the sensor is mounted. */
-    bearing_milli = (int32_t)lroundf(pose->heading_deg * 100.0f) +
-                    ((s_cw != 0U) ? (-(int32_t)b * 100) : ((int32_t)b * 100));
-    bearing_milli %= 36000;
-    if (bearing_milli < 0)
+    /* Beam 0 looks along the car's forward axis (`heading_deg`, CCW from +x in
+     * the pose frame).  Bin b is b degrees CW or CCW from there, and the
+     * heading's sin/cos was computed once above. */
     {
-      bearing_milli += 36000;
-    }
+      int32_t bdeg = (s_cw != 0U) ? -(int32_t)b : (int32_t)b;
+      int32_t sin_d = ogm_sin_deg_q15(bdeg);
+      int32_t cos_d = ogm_sin_deg_q15(bdeg + 90);
 
-    sin_q15 = ogm_sin_milli_q15(bearing_milli);
-    cos_q15 = ogm_cos_milli_q15(bearing_milli);
+      sin_q15 = ogm_mul_q15(sin_h, cos_d) + ogm_mul_q15(cos_h, sin_d);
+      cos_q15 = ogm_mul_q15(cos_h, cos_d) - ogm_mul_q15(sin_h, sin_d);
+      if (sin_q15 > 32767)  { sin_q15 = 32767; }
+      if (sin_q15 < -32767) { sin_q15 = -32767; }
+      if (cos_q15 > 32767)  { cos_q15 = 32767; }
+      if (cos_q15 < -32767) { cos_q15 = -32767; }
+    }
     x1_mm = x0_mm + ogm_offset_mm(range_mm, cos_q15);
     y1_mm = y0_mm + ogm_offset_mm(range_mm, sin_q15);
 
-    c1 = (int32_t)floorf((float)(x1_mm - s_win.min_x_mm) / (float)OGM_RES_MM);
-    r1 = (int32_t)floorf((float)(y1_mm - s_win.min_y_mm) / (float)OGM_RES_MM);
+    c1 = ogm_floor_cell(x1_mm, s_win.min_x_mm);
+    r1 = ogm_floor_cell(y1_mm, s_win.min_y_mm);
 
     /* Bresenham from the origin cell to the endpoint cell.  The endpoint is
      * free as well when the ray did not stop on anything (no echo / beyond the
@@ -363,11 +406,11 @@ void ogm_update(const pose_t *pose, const uint16_t *dist_mm,
 
       if ((last != 0U) && (hit != 0U))
       {
-        ogm_add_logodds(c, r, OGM_L_OCC);
+        OGM_LOGODDS_AT(c, r, OGM_L_OCC);
       }
       else
       {
-        ogm_add_logodds(c, r, OGM_L_FREE);
+        OGM_LOGODDS_AT(c, r, OGM_L_FREE);
       }
 
       if (last != 0U)
@@ -404,6 +447,30 @@ void ogm_update(const pose_t *pose, const uint16_t *dist_mm,
     s_stats.rays += integrated;
     s_stats.version++;
   }
+}
+
+void ogm_update(const pose_t *pose, const uint16_t *dist_mm,
+                const uint32_t *age_ms, const uint8_t *has_return,
+                uint32_t now_ms)
+{
+  ogm_update_range(pose, dist_mm, age_ms, has_return, now_ms, 0U, 360U);
+}
+
+void ogm_update_sliced(const pose_t *pose, const uint16_t *dist_mm,
+                       const uint32_t *age_ms, const uint8_t *has_return,
+                       uint32_t now_ms, uint8_t slice, uint8_t slices)
+{
+  uint16_t first;
+  uint16_t count;
+
+  if (slices == 0U)
+  {
+    slices = 1U;
+  }
+  slice = (uint8_t)(slice % slices);
+  first = (uint16_t)((360U * (uint16_t)slice) / (uint16_t)slices);
+  count = (uint16_t)((360U * (uint16_t)(slice + 1U)) / (uint16_t)slices) - first;
+  ogm_update_range(pose, dist_mm, age_ms, has_return, now_ms, first, count);
 }
 
 void ogm_note_update_us(uint32_t us)
@@ -547,6 +614,9 @@ void ogm_get_stats(ogm_stats_t *out)
   {
     for (c = 0U; c < s_win.cols; c++)
     {
+      /* Direct int8 read, no ogm_cell_state() call: at -O0 the function call +
+       * bounds checks turned this 6 400-cell walk into ~25 ms, which stretched
+       * the 50 ms tasks and produced false SAFE stale events on the board. */
       int32_t v = (int32_t)s_grid[r][c];
 
       if (v >= OGM_OCC_LOGODDS)
