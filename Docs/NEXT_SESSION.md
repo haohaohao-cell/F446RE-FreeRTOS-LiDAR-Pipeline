@@ -66,7 +66,7 @@ OGM/MAP 与 A* 探针实测 → 决定 ICP 接不接 → 故障注入 → 计时
 | HEAD | A 阶段提交（`feat(ogm)` → `feat(safety)` + 文档） |
 | 构建 | 0 warning / 0 error，`text 143756 / data 128 / bss 87912` |
 | 主机测试 | 69 / 196 / 18 / **153** / 48 / **95** / **113** / **64** / **42** / **44** / 55 895 / 3 682 = **60 419** |
-| 板上固件 | **板上仍是 12-06 第七版**（`text 143756`，含 OGM 判边 + `PLAN:`）；**新构建 143868（第八版，含蓝牙 `U` 旁路）待烧**——2026-12-06 下午车断电，ST-Link 报 `No STM32 target found`。静止基线 `blk 24–25/s`、`q0/8`、`T10 10.00/41/13`、`SAFE: none`、`MAP: --` |
+| 板上固件 | **已烧 12-06 第八版**（`text 143868`，含 OGM 判边 + `PLAN:` + **蓝牙 `U` 旁路**）：蓝牙 `U` 已实测，遥测 flags `0→1→0`、COM8 `[guard] BYPASS ON`/`BP`/`bypass off`；静止基线 `blk 24–25/s`、`q0/8`、`T10 10.00/41/13`、`SAFE: none`、`MAP: --` |
 | 实车证据 | 单程 2/2（11-28 夜，旧固件，约 70 s 手机秒表）；返程 0 趟；**新固件的场地回归未跑** |
 | 队友组件 | `navigation/*` **HEAD 里一行未改**；工作区只剩 5 个 Core 文件的中文注释、`navigation/*` 注释、`tools/render_oled_layout.py` 删除、`Docs/CODE_WALKTHROUGH_CN.md` 未跟踪 |
 
@@ -124,9 +124,12 @@ OGM/MAP 与 A* 探针实测 → 决定 ICP 接不接 → 故障注入 → 计时
 **12-06 已修（待场地复测）**：
 - `maze_observe_ogm()`：OGM 有效时不再逐束投票，改为沿格边**中间 60%**、边线 **±50 mm** 带采样；
   任一占据→WALL，全部空闲→OPEN，有未知→不投票。旧逐束投票保留为 OGM 未配置时的回退。
-- `test_maze` 新增墙/空两个合成用例（153 项全过）；固件 `text 143756` 已烧。
+- `test_maze` 新增墙/空两个合成用例（153 项全过）；固件 `text 143868` 已烧。
 - 防撞余量按要求从 `clearance 20 + range_error 30` 调到 **40 + 40 = 180 mm** 包络
   （`maze.c` 的 `s_guard_cfg`）。**旁路下不生效**，等抬雷达/关旁路后才兜底。
+- **蓝牙控制（14:59 实测）**：`bt_send "U"` 两次 → 遥测 flags `0→1→0`；COM8 同步出现
+  `[guard] BYPASS ON`、`L: ... BP`、`[guard] bypass off`。`G/M/S/Z/U` 全在 COM10，
+  场地跑不再需要 USB；网页的旁路按钮/红色 pill 也能只用蓝牙帧工作。
 
 > **已知的文档损伤（下次先修）**：`Core/Src/maze.c` 里的中文注释在 12-06 被一次
 > PowerShell 的 `Get-Content -Raw | Set-Content`（GBK 解码）写成了乱码，已随提交进 HEAD。
