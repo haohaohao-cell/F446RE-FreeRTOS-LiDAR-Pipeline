@@ -307,6 +307,23 @@ static void timing_check_late(uint32_t slot, uint32_t target_tick, uint32_t peri
 }
 
 /* ========================================================================== */
+/* small display helper                                                       */
+/* ========================================================================== */
+/* Fixed 6x8 cells, 21 columns.  A longer string is clipped by oled.c, which is
+ * the behaviour we want for a status screen (no wrapping onto the next row). */
+static void oled_row(uint8_t row, const char *fmt, ...)
+{
+  char buf[24];
+  va_list ap;
+
+  va_start(ap, fmt);
+  (void)vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+
+  (void)oled_show_text(row, 0U, buf);
+}
+
+/* ========================================================================== */
 /* Q_Cmd sink (installed into bt_rx by app_rtos_init)                         */
 /* ========================================================================== */
 /* Overflow policy for Q_Cmd: overwrite the OLDEST command, because when a user
@@ -1686,63 +1703,6 @@ static char maze_state_letter(uint8_t state)
   }
 }
 
-/* ========================================================================== */
-/* Status page as a framed card (2026-12-06)                                  */
-/* ========================================================================== */
-/* WHERE THIS LAYOUT COMES FROM: a teammate's Block-3 dashboard (App.c:
- * Oled_DrawRect + Oled_DrawTextMedium + Oled_FillRect + label/value rows).
- * The look is his; the primitives were ported into oled.c and the data is ours.
- * The Block-3 project itself was a different generation (Track.c /
- * RunStopController.c) and is NOT in this build - only the presentation.
- *
- * WHY A CARD: at 128x64 the old eight-line log was readable only up close.  A
- * 2x header plus one value per row is readable from a metre away, which is the
- * distance a person stands at while the car runs.  Nothing was dropped: pose,
- * heading, queue depth, map geometry, I2C health, heading source and the maze
- * state are all still on screen.
- *
- * COST: ~200 us of framebuffer work per 50 ms slot (no bus access), and the
- * page scheduler still pushes ONE page per slot, so the I2C load - the thing
- * that shares the bus with the IMU - is exactly what it was.  Do not call
- * oled_refresh_all() from here. */
-static void status_page_card(const pose_t *p, const i2c_bus_stats_t *bs,
-                             const maze_stats_t *mz)
-{
-  const ui_config_t *uc = ui_config_get();
-  char buf[24];
-
-  oled_clear();
-  (void)oled_draw_rect(0U, 0U, OLED_W, OLED_H);
-
-  /* Header: big title on the left, the one letter that matters on the right. */
-  (void)oled_show_text_scaled(6U, 0U, "NAV", 2U);
-  (void)oled_show_text_scaled(56U, 4U, ">CFG", 1U);
-  buf[0] = maze_state_letter(mz->state);
-  buf[1] = '\0';
-  (void)oled_show_text_scaled(110U, 0U, buf, 2U);
-  (void)oled_fill_rect(6U, 17U, 116U, 1U);
-
-  (void)snprintf(buf, sizeof(buf), "X%6ld Y%6ld",
-                 (long)lroundf(p->x_mm), (long)lroundf(p->y_mm));
-  (void)oled_show_text_scaled(6U, 19U, buf, 1U);
-
-  (void)snprintf(buf, sizeof(buf), "H%6ld QP%3lu",
-                 (long)lroundf(p->heading_deg),
-                 (unsigned long)osMessageQueueGetCount(q_path));
-  (void)oled_show_text_scaled(6U, 28U, buf, 1U);
-
-  (void)snprintf(buf, sizeof(buf), "MAP %ux%u %umm",
-                 (unsigned)uc->cols, (unsigned)uc->rows, (unsigned)uc->cell_mm);
-  (void)oled_show_text_scaled(6U, 37U, buf, 1U);
-
-  (void)snprintf(buf, sizeof(buf), "I2C %lu/%lu %s",
-                 (unsigned long)bs->ok, (unsigned long)bs->err,
-                 (p->heading_src == 0U) ? "GYRO" : "WHEEL");
-  (void)oled_show_text_scaled(6U, 46U, buf, 1U);
-
-  (void)oled_show_text_scaled(4U, 55U, "OK=GO SEL=STOP ^HOME", 1U);
-}
-
 static void status_line_1hz(void)
 {
   static lidar_stats_t   ls;
@@ -1946,10 +1906,6 @@ static void ui_enter_config(void)
   menu_init(&ui_menu, ui_config_get());
   ui_page = UI_PAGE_CONFIG;
   ui_invalidate();   /* every row is new: pushed 3 per slot, so 2-3 slots */
-  /* The status page is a drawn card now, not eight text rows, so its border
-   * would survive underneath the editor (the text rows only cover x=0..125 of
-   * 128).  Clear the framebuffer once on entry - the editor redraws every row. */
-  oled_clear();
   dbg_printf("[ui] config page: %s %ux%u %umm start %u,%u exit %u,%u\r\n",
              ui_config_preset_name(ui_menu.cfg.preset),
              (unsigned)ui_menu.cfg.cols, (unsigned)ui_menu.cfg.rows,
@@ -2185,9 +2141,18 @@ static void oled_task(void *argument)
       maze_get_stats(&mz);
 
       /* One page per slot: 8 slots = 400 ms for a full frame, which is why the
-       * content must be a status screen and not a live trace.  The card is
-       * redrawn each slot into the framebuffer; the bus still sees one page. */
-      status_page_card(&p, &bs, &mz);
+       * content must be a status screen and not a live trace. */
+      oled_row(0U, "NAV v0.5 MZ%c >CFG", maze_state_letter(mz.state));
+      oled_row(1U, "X%6ld Y%6ld", (long)lroundf(p.x_mm), (long)lroundf(p.y_mm));
+      oled_row(2U, "H%6ld QP%3lu", (long)lroundf(p.heading_deg),
+               (unsigned long)osMessageQueueGetCount(q_path));
+      oled_row(3U, "MAP %ux%u %umm", (unsigned)ui_config_get()->cols,
+               (unsigned)ui_config_get()->rows,
+               (unsigned)ui_config_get()->cell_mm);
+      oled_row(4U, "I2C ok%lu e%lu", (unsigned long)bs.ok, (unsigned long)bs.err);
+      oled_row(5U, "OLED %s", (oled_is_present() != 0U) ? "ok" : "absent");
+      oled_row(6U, "H src %s", (p.heading_src == 0U) ? "gyro" : "wheel");
+      oled_row(7U, "OK=GO SEL=STOP ^HOME");
 
       if (ui_status_dirty != 0U)
       {
