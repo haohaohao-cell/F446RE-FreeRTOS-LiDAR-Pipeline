@@ -1031,6 +1031,28 @@ static void test_observe_ogm(void)
   check((oo & 0x01U) != 0U, "OGM observe: north open detected");
   check((ow & 0x01U) == 0U, "OGM observe: north is not also a wall");
 
+  /* OGM valid but EMPTY (exactly the state right after a Z): the OGM observer
+   * submits nothing, so the observer must fall back to the raw ray vote.  The
+   * planner treats UNKNOWN as traversable, and without this fallback the first
+   * leg after Z drove north into the start cell's wall on 2026-12-06. */
+  ogm_init();
+  check(ogm_begin(&oc) == 0, "OGM observe: empty map configured");
+  fill_scan(0U, 0U, 0xFFFFFFFFU);
+  /* The ray vote needs MAZE_OBS_MIN_VOTES (3); give it four beams on the wall. */
+  for (int b = 0; b < 3; b++)
+  {
+    scan_dist[b] = 350U;
+    scan_age[b] = 0U;
+    scan_ret[b] = 1U;
+  }
+  scan_dist[359] = 350U;
+  scan_age[359] = 0U;
+  scan_ret[359] = 1U;
+  check(maze_observe_scan(&pose, scan_dist, scan_age, scan_ret) > 0U,
+        "OGM observe: empty map falls back to the ray vote");
+  check(maze_observe_last(&oc_col, &oc_row, &ow, &oo) == 1U, "OGM observe: fallback last valid");
+  check((ow & 0x01U) != 0U, "OGM observe: fallback sees the north wall");
+
   /* Leave no OGM configured, so the ray-vote tests (if reordered) stay on the
    * old path and the A* test starts from a known state. */
   ogm_init();

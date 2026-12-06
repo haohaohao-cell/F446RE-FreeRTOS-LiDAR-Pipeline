@@ -59,11 +59,19 @@ try
     # Idempotent single-letter commands (S, Z, P) go twice: the first write after
     # opening an SPP port is occasionally swallowed, and a lost S means the car
     # keeps driving.
-    if ($line.Length -eq 1)
+    # 'U' is NOT idempotent - it TOGGLES the collision-gate bypass, so sending it
+    # twice cancels it (this happened on 2026-12-06: the tool printed "sent
+    # again" and the run started with the gate still on).  Send it exactly once
+    # and rely on the telemetry flag / ' BP' to confirm.
+    if (($line.Length -eq 1) -and ($line -notmatch '^[uU]$'))
     {
         Start-Sleep -Milliseconds 150
         Write-Host "sent again (single-letter commands are sent twice)" -ForegroundColor DarkGray
         $sp.Write($line + "`n")
+    }
+    elseif ($line -match '^[uU]$')
+    {
+        Write-Host "sent once (U is a toggle; sending it twice would cancel it)" -ForegroundColor Yellow
     }
     # Give the SPP buffer time to actually drain before the handle closes:
     # closing immediately after Write() is exactly the failure that made a late

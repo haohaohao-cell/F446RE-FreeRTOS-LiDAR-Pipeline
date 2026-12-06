@@ -1247,11 +1247,20 @@ uint16_t maze_observe_scan(const pose_t *pose, const uint16_t *dist_mm,
   }
 
   /* The OGM is the preferred evidence (see maze_observe_ogm): accumulated
-   * scans, middle 60% of the edge, no single-frame flip.  The per-ray vote
-   * below stays for bring-up and for the host tests that have no OGM. */
+   * scans, middle 60% of the edge, no single-frame flip.  But right after a Z
+   * the OGM has been cleared and the first observation may find every sample
+   * UNKNOWN, in which case it submits nothing.  Falling through to the raw
+   * ray vote is essential: the planner treats an UNKNOWN edge as traversable,
+   * so with no vote it would happily drive into the wall ahead (2026-12-06:
+   * the first leg after Z went north into the start cell's north wall). */
   if (ogm_valid() != 0U)
   {
-    return maze_observe_ogm(&cell);
+    uint16_t sub = maze_observe_ogm(&cell);
+
+    if (sub > 0U)
+    {
+      return sub;
+    }
   }
 
   cell_mm = (float)s_maze.cfg.cell_mm;
