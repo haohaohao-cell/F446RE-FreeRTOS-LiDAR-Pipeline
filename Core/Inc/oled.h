@@ -85,6 +85,22 @@ int oled_show_text(uint8_t row, uint8_t col, const char *text);
 /* Same, positioned in pixels (rounded down to a cell). */
 int oled_show_text_xy(uint8_t x_px, uint8_t y_px, const char *text);
 
+/* ---- pixel-level primitives (2026-12-06, for the dashboard page) ---------- */
+/* WHY THESE EXIST: the 6x8 cell grid is fine for a log, but the panel can do
+ * better - a framed card with a 2x header reads at a glance from across the
+ * field.  These four functions are that vocabulary, kept here so the drawing
+ * stays inside the module that owns the framebuffer (nothing else may touch it).
+ *
+ * They draw into the framebuffer only: no bus access, no allocation, and every
+ * coordinate is clipped, so a caller cannot scribble outside the panel.  The
+ * refresh model is unchanged: the status page is redrawn each slot and the
+ * page scheduler still pushes one page per call. */
+int oled_fill_rect(uint8_t x, uint8_t y, uint8_t w, uint8_t h);
+int oled_draw_rect(uint8_t x, uint8_t y, uint8_t w, uint8_t h);
+/* Integer-scaled text: scale 1 = 6x8, 2 = 12x16, 3 = 18x24 (the font is
+ * bitmap-scaled, not a second font table - 600 bytes stay 600 bytes). */
+int oled_show_text_scaled(uint8_t x, uint8_t y, const char *text, uint8_t scale);
+
 /* Invert a whole text row, for a selection cursor in the setup UI. */
 int oled_invert_row(uint8_t row, uint8_t inverted);
 
