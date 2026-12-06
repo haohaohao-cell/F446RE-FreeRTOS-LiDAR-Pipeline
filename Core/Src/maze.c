@@ -1098,6 +1098,129 @@ static uint8_t  s_obs_wall;
 static uint8_t  s_obs_open;
 static uint8_t  s_obs_valid;
 
+/* -------------------------------------------------------------------------- */
+/* Edge decision from the OGM (the 2026-12-06 fix for the corner flip).       */
+/*                                                                            */
+/* The old path votes with every ray of ONE scan.  At a cell corner the 0.4-  */
+/* cell lateral window mixes returns from the perpendicular wall and from the */
+/* neighbouring opening, so the wall/open counts sit near 50/50 and tens of   */
+/* millimetres of pose error flip the result: (5,4) voted wall=W/open=N on    */
+/* 11-28 and wall=N/open=W on 12-06, and the car drove into the west wall.    */
+/*                                                                            */
+/* The OGM has the accumulated evidence of many scans.  This decision samples */
+/* only the MIDDLE 60% of the edge (corners excluded), in a small band around */
+/* the edge plane (+-25 mm, +50 mm into the neighbour):                       */
+/*   any occupied sample        -> WALL                                       */
+/*   every sample free          -> OPEN                                       */
+/*   otherwise (unknown cells)  -> no vote (the edge stays UNKNOWN, exactly   */
+/*                                 as before for an unobserved edge)          */
+/* It is cheap (<= 4 edges x 7 x 4 queries) and it cannot flip on one noisy   */
+/* frame.  When the OGM is not configured the old ray vote is used.           */
+static uint16_t maze_observe_ogm(const flood_nav_cell_t *cell)
+{
+  float cell_mm = (float)s_maze.cfg.cell_mm;
+  uint8_t wall_mask = 0U;
+  uint8_t open_mask = 0U;
+  uint16_t submitted = 0U;
+  unsigned int d;
+
+  for (d = 0U; d < 4U; d++)
+  {
+    flood_nav_cell_t neighbour;
+    float ne = (float)MAZE_DIR_E[d];
+    float nn = (float)MAZE_DIR_N[d];
+    float te = nn;
+    float tn = -ne;
+    float mx;
+    float my;
+    int occ = 0;
+    int free_c = 0;
+    int unk = 0;
+    int i;
+    int off;
+
+    if (maze_neighbor(*cell, d, &neighbour) == 0U)
+    {
+      continue;   /* perimeter edge: nothing behind it to confirm */
+    }
+    if ((maze_seed_marked(*cell, d) != 0U) || (maze_traversed_marked(*cell, d) != 0U))
+    {
+      continue;   /* decided by the field layout or by driving through it */
+    }
+
+    mx = (((float)cell->col - (float)s_maze.cfg.start.col) * cell_mm) +
+         (0.5f * cell_mm * ne);
+    my = (((float)s_maze.cfg.start.row - (float)cell->row) * cell_mm) +
+         (0.5f * cell_mm * nn);
+
+    for (i = -3; i <= 3; i++)          /* middle 60%: -0.3 .. +0.3 cell */
+    {
+      float s = 0.1f * cell_mm * (float)i;
+
+      /* +-50 mm around the edge plane: one OGM cell on each side.  The wall is
+       * painted where the (possibly biased) pose saw it, so a 50 mm pose error
+       * must still land inside this band. */
+      for (off = -50; off <= 50; off += 25)
+      {
+        float e = mx + (te * s) + (ne * (float)off);
+        float n = my + (tn * s) + (nn * (float)off);
+        float x;
+        float y;
+        uint16_t c = 0U;
+        uint16_t r = 0U;
+
+        maze_map_to_pose(e, n, &x, &y);
+        if (ogm_world_to_cell(x, y, &c, &r) == 0U)
+        {
+          unk++;
+          continue;
+        }
+        if (ogm_cell_state(c, r) == OGM_OCCUPIED)
+        {
+          occ++;
+        }
+        else if (ogm_cell_state(c, r) == OGM_FREE)
+        {
+          free_c++;
+        }
+        else
+        {
+          unk++;
+        }
+      }
+    }
+
+    if (occ > 0)
+    {
+      if (maze_map_observe(*cell, d, FLOOD_NAV_WALL) == FLOOD_NAV_READY)
+      {
+        submitted++;
+        s_stats.walls_seen++;
+        wall_mask |= (uint8_t)(1U << d);
+      }
+    }
+    else if ((unk == 0) && (free_c > 0))
+    {
+      if (maze_map_observe(*cell, d, FLOOD_NAV_OPEN) == FLOOD_NAV_READY)
+      {
+        submitted++;
+        open_mask |= (uint8_t)(1U << d);
+      }
+    }
+  }
+
+  if (submitted > 0U)
+  {
+    s_obs_col = cell->col;
+    s_obs_row = cell->row;
+    s_obs_wall = wall_mask;
+    s_obs_open = open_mask;
+    s_obs_valid = 1U;
+  }
+  s_stats.observations += submitted;
+  return submitted;
+}
+
 uint16_t maze_observe_scan(const pose_t *pose, const uint16_t *dist_mm,
                            const uint32_t *age_ms, const uint8_t *has_return)
 {
@@ -1121,6 +1244,14 @@ uint16_t maze_observe_scan(const pose_t *pose, const uint16_t *dist_mm,
   if (maze_cell_of(east, north, &cell) == 0U)
   {
     return 0U;
+  }
+
+  /* The OGM is the preferred evidence (see maze_observe_ogm): accumulated
+   * scans, middle 60% of the edge, no single-frame flip.  The per-ray vote
+   * below stays for bring-up and for the host tests that have no OGM. */
+  if (ogm_valid() != 0U)
+  {
+    return maze_observe_ogm(&cell);
   }
 
   cell_mm = (float)s_maze.cfg.cell_mm;
@@ -1441,6 +1572,15 @@ int32_t maze_guard_evaluate(const pose_t *pose, float req_v_mm_s,
     s_guard_cfg.body_radius_mm = MAZE_BODY_RADIUS_MM;
     s_guard_cfg.center_forward_mm = MAZE_CENTER_FORWARD_MM;
     s_guard_cfg.max_age_ms = MAZE_SCAN_MAX_AGE_MS;
+    /* Safety margin raised on 2026-12-06 at the operator's request: the module
+     * defaults (20 + 30 mm) were the reference values, not a field measurement.
+     * 40 + 40 mm makes the envelope 180 mm instead of 150 mm, i.e. it vetoes
+     * ~30 mm earlier.  This has NO effect while the field runs on the 'u'
+     * bypass; it is the margin that will be active once the LiDAR is raised and
+     * the guard is re-enabled (the self-occlusion returns are inside every
+     * envelope, so raising it before the LiDAR is a no-op on the floor). */
+    s_guard_cfg.clearance_mm = 40.0f;
+    s_guard_cfg.range_error_mm = 40.0f;
     /* The module's own speed bounds (1000 mm/s, 360 deg/s) are left alone: they
      * are sanity limits, not tuning, and narrowing them to the controller's
      * clamps would turn a noisy pose reading into a spurious ERR_ARGUMENT veto

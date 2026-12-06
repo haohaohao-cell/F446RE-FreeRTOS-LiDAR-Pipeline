@@ -983,6 +983,59 @@ static void test_astar_planner(void)
   check((n > 0) && (kind == MAZE_LEG_PATH), "astar switch: flood_nav is back");
 }
 
+/* OGM-based edge decision (2026-12-06): a wall is any occupied sample in the
+ * middle 60% band; an open edge needs every sample free.  The synthetic OGM is
+ * built by feeding the observer-side OGM one scan, so the test exercises the
+ * real query path, not a stub. */
+static void test_observe_ogm(void)
+{
+  flood_nav_config_t cfg;
+  pose_t pose;
+  ogm_config_t oc;
+  uint8_t clipped;
+  uint8_t oc_col = 0U;
+  uint8_t oc_row = 0U;
+  uint8_t ow = 0U;
+  uint8_t oo = 0U;
+
+  five_by_five_cfg(&cfg);
+  check(maze_begin(&cfg) == 0, "OGM observe: 5x5 begins");
+  check(maze_ogm_window(&oc, &clipped) == 0, "OGM observe: window");
+
+  /* A wall exactly on the north edge (y = +350 mm): one ray, the rest stale. */
+  ogm_init();
+  check(ogm_begin(&oc) == 0, "OGM observe: map configured");
+  pose = make_pose(0.0f, 0.0f, 90.0f, 0.0f, 0.0f);
+  fill_scan(0U, 0U, 0xFFFFFFFFU);
+  scan_dist[0] = 350U;
+  scan_age[0] = 0U;
+  scan_ret[0] = 1U;
+  ogm_update(&pose, scan_dist, scan_age, scan_ret, 0U);
+  ogm_update(&pose, scan_dist, scan_age, scan_ret, 0U);
+  check(maze_observe_scan(&pose, scan_dist, scan_age, scan_ret) > 0U,
+        "OGM observe: wrote an edge");
+  check(maze_observe_last(&oc_col, &oc_row, &ow, &oo) == 1U, "OGM observe: last is valid");
+  check((ow & 0x01U) != 0U, "OGM observe: north wall detected");
+  check((oo & 0x01U) == 0U, "OGM observe: north is not also open");
+
+  /* A no-echo scan from the same pose frees the whole disc, including the
+   * middle of the north edge.  Two passes reach p <= 0.35. */
+  ogm_init();
+  check(ogm_begin(&oc) == 0, "OGM observe: map reconfigured");
+  fill_scan(0U, 0U, 0U);
+  ogm_update(&pose, scan_dist, scan_age, scan_ret, 0U);
+  ogm_update(&pose, scan_dist, scan_age, scan_ret, 0U);
+  check(maze_observe_scan(&pose, scan_dist, scan_age, scan_ret) > 0U,
+        "OGM observe: open edge written");
+  check(maze_observe_last(&oc_col, &oc_row, &ow, &oo) == 1U, "OGM observe: open last is valid");
+  check((oo & 0x01U) != 0U, "OGM observe: north open detected");
+  check((ow & 0x01U) == 0U, "OGM observe: north is not also a wall");
+
+  /* Leave no OGM configured, so the ray-vote tests (if reordered) stay on the
+   * old path and the A* test starts from a known state. */
+  ogm_init();
+}
+
 int main(void)
 {
   test_north_run();
@@ -999,6 +1052,7 @@ int main(void)
   test_config();
   test_ogm_window();
   test_astar_planner();
+  test_observe_ogm();
   printf("\n%s: %d checks, %d failures\n",
          (failures == 0) ? "PASS" : "FAIL", checks, failures);
   return (failures == 0) ? 0 : 1;
