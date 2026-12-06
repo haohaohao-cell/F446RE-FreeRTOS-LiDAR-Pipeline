@@ -15,7 +15,7 @@
 以及 **两趟任务（Start→Exit，再用同一张地图 Exit→Start）** 已经实现；单程已在真迷宫跑通 2/2，
 返程**只在主机上验证过，等实车**。**认知层已经落地为可主机验证的模块**：`ogm.c`（占据栅格）、
 `astar.c`（A\* on OGM）、`icp.c`（扫描匹配）各自带测试，OGM 已接进固件的激光任务（滤波后逐块
-更新），A\* 有控制台探针、ICP 尚未接 Pose 任务（要先上板测 WCET）。逐条对照见 §2，
+更新），A\* 有控制台探针与 `p` 开关、ICP 尚未接 Pose 任务（要先上板测 WCET）。逐条对照见 §2，
 完整计划见 [`Docs/AMR_Project_Plan_CN.md`](Docs/AMR_Project_Plan_CN.md)。
 
 *English: [README.en.md](README.en.md)*
