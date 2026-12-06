@@ -59,6 +59,10 @@ echo === test_astar (A* on the planning grid, vs an independent Dijkstra) ===
 %CC% %FLAGS% %INC% test_astar.c ..\..\Core\Src\astar.c ..\..\Core\Src\ogm.c -o test_astar.exe -lm || goto :fail
 test_astar.exe || set FAILED=1
 
+echo === test_icp (point-to-point ICP, Kabsch, fusion gates) ===
+%CC% %FLAGS% %INC% test_icp.c ..\..\Core\Src\icp.c -o test_icp.exe -lm || goto :fail
+test_icp.exe || set FAILED=1
+
 echo === flood_nav component suite (navigation\flood_nav\tests) ===
 %CC% %FLAGS% %INC% ..\..\navigation\flood_nav\tests\test_flood_nav.c ^
   ..\..\navigation\flood_nav\flood_nav.c -o test_flood_nav.exe -lm || goto :fail
