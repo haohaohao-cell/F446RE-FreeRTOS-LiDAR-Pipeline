@@ -72,6 +72,7 @@
 #include "ogm.h"
 #include "astar.h"
 #include "sensor_filter.h"
+#include "safety.h"
 #include "ui_config.h"
 #include "menu.h"
 #include "buttons.h"
@@ -491,6 +492,7 @@ static void pid_motor_task(void *argument)
   path_point_t wp;
   uint8_t  have_wp = 0U;
   uint8_t  stopped = 1U;
+  uint32_t now_ms;
   (void)argument;
 
   dbg_task_started("pidMotor", APP_PERIOD_FAST_MS, APP_PRIO_PID_MOTOR, APP_STK_PID_MOTOR);
@@ -508,6 +510,8 @@ static void pid_motor_task(void *argument)
 
     tick += APP_PERIOD_FAST_MS;
     timing_begin(APP_TIMING_PID_MOTOR, APP_PERIOD_FAST_MS * 1000U);
+    now_ms = HAL_GetTick();
+    safety_tick_control(now_ms);
 
     /* Consume the one-shot navigation notifications.
      *
@@ -747,6 +751,22 @@ static void pid_motor_task(void *argument)
       }
     }
 
+    /* ---- supervision: one motion sample per control period ---------------- *
+     * Duty is converted from CCR counts to percent here, because safety.c must
+     * stay free of board constants (it is host-tested). */
+    {
+      int16_t out_l = 0;
+      int16_t out_r = 0;
+      int16_t pct_l;
+      int16_t pct_r;
+
+      motor_get_output(&out_l, &out_r);
+      pct_l = (int16_t)(((int32_t)out_l * 100) / (int32_t)BOARD_MOTOR_PWM_PERIOD);
+      pct_r = (int16_t)(((int32_t)out_r * 100) / (int32_t)BOARD_MOTOR_PWM_PERIOD);
+      safety_update_motion(encoder_left_rpm(), encoder_right_rpm(),
+                           pct_l, pct_r, now_ms);
+    }
+
     timing_end(APP_TIMING_PID_MOTOR);
     osDelayUntil(tick);
     timing_check_late(APP_TIMING_PID_MOTOR, tick, APP_PERIOD_FAST_MS);
@@ -768,7 +788,11 @@ static void imu_task(void *argument)
      * task context so the bus mutex can be held across the transfer. */
     if (osSemaphoreAcquire(sem_imu, APP_IMU_WAIT_MS) == osOK)
     {
-      (void)imu_sample_once();
+      int rc = imu_sample_once();
+
+      /* A failed sample is not a liveness tick: the supervision layer must be
+       * able to see "the task runs but the sensor is blind". */
+      safety_tick_imu(HAL_GetTick(), (rc == 0) ? 1U : 0U);
     }
     else
     {
@@ -804,6 +828,7 @@ static void pose_task(void *argument)
     }
 
     pose_update(APP_PERIOD_FAST_MS);
+    safety_tick_pose(HAL_GetTick());
 
     timing_end(APP_TIMING_POSE);
     osDelayUntil(tick);
@@ -842,6 +867,7 @@ static void lidar_task(void *argument)
 
       lidar_parser_process(&desc, &result);
       result.tick = osKernelGetTickCount();
+      safety_tick_lidar(result.tick, 1U);
 
       if (result.parse_us > rtos_stats.max_parse_us)
       {
@@ -1960,6 +1986,26 @@ static void status_line_1hz(void)
              (unsigned long)mz.guard_stops,
              (unsigned long)mz.observations,
              (unsigned long)mz.no_return_bins);
+
+  /* ---- line 8: supervision (brief 5f) ---------------------------------- *
+   * h is the current fault mask (0 = healthy).  ev are the rising-edge counts
+   * of the four LIVE faults; st/bt/es are the latched EVENT faults.  A healthy
+   * line reads "h00000000 none | ev c0 p0 l0 i0 | lat st0 bt0 es0". */
+  {
+    safety_stats_t sf;
+    uint32_t h = safety_health(now_ms);
+
+    safety_get_stats(&sf);
+    dbg_printf("[1s] SAFE: h%08lx %s | ev c%lu p%lu l%lu i%lu | lat st%lu bt%lu es%lu\r\n",
+               (unsigned long)h, safety_fault_text(h),
+               (unsigned long)sf.events[SAFETY_FAULT_CONTROL],
+               (unsigned long)sf.events[SAFETY_FAULT_POSE],
+               (unsigned long)sf.events[SAFETY_FAULT_LIDAR],
+               (unsigned long)sf.events[SAFETY_FAULT_IMU],
+               (unsigned long)sf.events[SAFETY_FAULT_STALL],
+               (unsigned long)sf.events[SAFETY_FAULT_BATTERY],
+               (unsigned long)sf.events[SAFETY_FAULT_ESTOP]);
+  }
 }
 
 /* ========================================================================== */
@@ -2552,6 +2598,11 @@ void app_rtos_init(void)
    * it here only clears its own state, so the 1 Hz line has something sane to
    * print before the first run. */
   maze_init();
+  /* Supervision (brief 5f).  Armed here so the four task loops only have to
+   * note their liveness; the 1 Hz logger is the single consumer of
+   * safety_health().  The IWDG itself is still OFF (see safety.h). */
+  safety_init();
+  safety_arm(1U);
 
   /* Which drive frame is compiled in.  After a chassis rework (caster moved to
    * the rear, body turned 180 degrees) LEFT and RIGHT are swapped, and a wrong

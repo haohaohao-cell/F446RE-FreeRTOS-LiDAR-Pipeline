@@ -67,6 +67,10 @@ echo === test_sensor_filter (LiDAR spike/hole filter + IIR low-pass) ===
 %CC% %FLAGS% %INC% test_sensor_filter.c ..\..\Core\Src\sensor_filter.c -o test_sensor_filter.exe -lm || goto :fail
 test_sensor_filter.exe || set FAILED=1
 
+echo === test_safety (health gate, stall, battery, latches) ===
+%CC% %FLAGS% %INC% test_safety.c ..\..\Core\Src\safety.c -o test_safety.exe || goto :fail
+test_safety.exe || set FAILED=1
+
 echo === flood_nav component suite (navigation\flood_nav\tests) ===
 %CC% %FLAGS% %INC% ..\..\navigation\flood_nav\tests\test_flood_nav.c ^
   ..\..\navigation\flood_nav\flood_nav.c -o test_flood_nav.exe -lm || goto :fail
