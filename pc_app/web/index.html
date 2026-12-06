@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EBU6470U · AMR 实时仪表盘</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="mark">◈</div>
+    <div>
+      <div class="title">EBU6470U · 2D LiDAR AMR</div>
+      <div class="sub">STM32F446RE · Sense → Think → Act 全板载</div>
+    </div>
+  </div>
+  <div class="top-right">
+    <span class="pill" id="mode"><span class="dot"></span>仿真</span>
+    <span class="pill ok" id="conn"><span class="dot"></span>等待遥测</span>
+    <span class="pill" id="rate">— 帧/秒</span>
+  </div>
+</header>
+
+<main class="grid">
+  <section class="card map-card">
+    <div class="card-head">
+      <div><h2>地图</h2><span class="muted">本地 OGM · 5 cm 栅格 · PC 重建</span></div>
+      <div class="layers">
+        <label><input type="checkbox" id="ly-ogm" checked>占据栅格</label>
+        <label><input type="checkbox" id="ly-scan" checked>点云</label>
+        <label><input type="checkbox" id="ly-trail" checked>轨迹</label>
+        <label><input type="checkbox" id="ly-plan" checked>规划路径</label>
+        <label><input type="checkbox" id="ly-robot" checked>车身</label>
+      </div>
+    </div>
+    <div class="map-wrap">
+      <canvas id="map" width="760" height="760"></canvas>
+      <div class="legend">
+        <span><i style="background:#1e293b"></i>占据</span>
+        <span><i style="background:#dbeafe"></i>空闲</span>
+        <span><i style="background:#f97316"></i>点云</span>
+        <span><i style="background:#0ea5e9"></i>轨迹</span>
+        <span><i style="background:#2563eb"></i>规划</span>
+        <span><i style="background:#dc2626"></i>车身</span>
+      </div>
+    </div>
+    <div class="posebar">
+      <div>x<b id="px">—</b></div>
+      <div>y<b id="py">—</b></div>
+      <div>航向<b id="ph">—</b></div>
+      <div>所在格<b id="pcell">—</b></div>
+    </div>
+  </section>
+
+  <div class="right">
+    <section class="card">
+      <div class="card-head"><h2>任务</h2><span class="pill" id="runpill">待命</span></div>
+      <div class="timer" id="timer">00:00.0</div>
+      <div class="steps" id="steps">
+        <span class="step" data-s="align">对齐</span>
+        <span class="step" data-s="plan">规划</span>
+        <span class="step" data-s="drive">行驶</span>
+        <span class="step" data-s="stop">停稳</span>
+      </div>
+      <div class="task-meta">
+        <span>目标 <b id="goalcell">5,1</b></span>
+        <span>腿 <b id="legs">0</b></span>
+        <span>已知边 <b id="edges">0</b></span>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>控制</h2>
+        <label class="switch" title="台架控制（默认关闭）">
+          <input type="checkbox" id="bench"><span></span>
+        </label>
+      </div>
+      <div class="ctrl-grid">
+        <button class="btn primary" id="btn-start" disabled>开始</button>
+        <button class="btn danger" id="btn-stop" disabled>停车</button>
+        <button class="btn" id="btn-return" disabled>返程</button>
+        <button class="btn" id="btn-setstart" disabled>设为起点</button>
+      </div>
+      <div class="hint" id="benchhint">台架控制关闭 · 只读遥测</div>
+    </section>
+
+    <section class="card">
+      <div class="card-head"><h2>设置</h2><button class="btn sm" id="btn-goal" disabled>发送终点</button></div>
+      <div class="fields">
+        <label>起点 <input id="sc" value="1"><input id="sr" value="5"></label>
+        <label>终点 <input id="gc" value="5"><input id="gr" value="1"></label>
+      </div>
+      <div class="kv"><span>速度</span><b>120 mm/s</b></div>
+      <div class="kv"><span>规划器</span><b id="planner">flood_nav</b></div>
+      <div class="kv"><span>场地图</span><b>5 × 5 · 700 mm</b></div>
+    </section>
+
+    <section class="card">
+      <div class="card-head"><h2>定位</h2><span class="pill">ICP 未接入</span></div>
+      <div class="kv"><span>位姿</span><b id="loc-pose">—</b></div>
+      <div class="kv"><span>航向 / IMU</span><b id="loc-h">—</b></div>
+      <div class="kv"><span>速度</span><b id="loc-v">—</b></div>
+      <div class="kv"><span>扫描</span><b id="loc-scan">—</b></div>
+    </section>
+  </div>
+
+  <section class="card bottom">
+    <div class="mini"><h3>速度 mm/s</h3><canvas id="curve" width="360" height="96"></canvas></div>
+    <div class="mini"><h3>MCU 时序</h3><pre id="mcu">—</pre></div>
+    <div class="mini"><h3>链路</h3><pre id="link">—</pre></div>
+    <div class="mini"><h3>事件</h3><ul id="events"><li>—</li></ul></div>
+  </section>
+</main>
+
+<script src="app.js"></script>
+</body>
+</html>

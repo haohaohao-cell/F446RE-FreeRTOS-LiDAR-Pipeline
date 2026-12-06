@@ -1,60 +1,64 @@
-# PC 侧仪表盘（只读可视化 + 默认关闭的台架遥控）
+# PC 侧仪表盘
 
-```cmd
-pc_app\run_dashboard.cmd            :: COM10 遥测 + COM8 调试台，115200
-pc_app\run_dashboard.cmd COM7       :: 指定遥测端口
-pc_app\run_dashboard.cmd --sim      :: 不接车，仿真一个移动机器人
-```
+两套，数据源相同、都**默认只读**：
 
-## 它显示什么
+| | 入口 | 说明 |
+|---|---|---|
+| **网页版（推荐）** | `pc_app\run_web.cmd` → <http://127.0.0.1:8471> | 浅色卡片式，适合录像/投屏；布局参考同学组的界面，但内容用我们自己的 OGM/`PLAN:`/`T10/T50` |
+| Tk 版（备用） | `pc_app\run_dashboard.cmd` | 单窗口，依赖更少；没有浏览器时用 |
+
+![网页仪表盘](web_shot.png)
+
+## 网页版显示什么
 
 | 区域 | 内容 |
 |---|---|
-| 地图 | **PC 侧本地重建的 OGM**：50 mm 栅格、`l_occ=+0.85`、`l_free=−0.40`、钳位 ±4.0、`p≥0.65` 判占据；未知深色、空闲青色、占据白色 |
-| 点云 | 当前 360 束（红点），按位姿投影到地图 |
-| 机器人 | 红色三角 + 圆心，方向 = 位姿航向 |
-| 轨迹 | 青色折线（最近 600 个位姿） |
-| **规划路径** | **蓝色折线**，来自车上 `PLAN:` 行（最后一段的 7–8 个点），末端标 `P`。**不是 PC 算的** |
-| 格网 | 5×5 / 700 mm 的格边，标出列 1–5、行 5–1；起点紫圈、终点绿十字（默认 (2800,2800)） |
-| 右侧 | 位姿/航向、速度/IMU、扫描龄期、链路、地图占据/空闲、**MCU 时序（T10/T50/STK/SAFE）**、最近事件 |
-| 左下 | **速度曲线**（最近 300 帧，0–250 mm/s） |
+| 地图 | **PC 重建的本地 OGM**（50 mm、+0.85/−0.40/±4.0、`p≥0.65` 占据）+ 360 点云 + 青色已走轨迹 + **蓝色车上规划腿** + 车身 + 5×5 格号 |
+| 任务 | 大计时器（由 `[maze] run` / `goal` 事件驱动）、对齐/规划/行驶/停稳四阶段、目标格、腿数、已知边数 |
+| 控制 | 开始 / 停车 / 返程 / 设为起点；**默认禁用**，必须打开台架开关 |
+| 设置 | 起点/终点格号（1–5）、速度 120 mm/s、规划器、5×5/700 mm |
+| 定位 | 位姿、航向/IMU、速度、扫描帧/CRC；ICP 如实标"未接入" |
+| 底部 | 速度曲线、**MCU 时序**（`T10:`/`T50:`/`STK:`/`SAFE:` 原样）、链路（帧/字节率/丢帧/CRC）、最近事件 |
 
-快捷键：`空格` 暂停、`C` 清图、`S` 存 PNG。窗口里也能按按钮。
-
-## 台架遥控（默认关闭）
-
-勾选 **Enable bench commands** 后才会向车发命令，标题下出现红色
-`BENCH CONTROL ON - PC sends Z / M / S (NOT for the scored run)`：
-
-| 按钮 | 发送 | 说明 |
-|---|---|---|
-| Set start (Z) | `Z` ×2 | 把当前物理位置设成位姿原点；起点格只是标签/返程目标 |
-| Send goal (M) | `M <col> <row>` | 让车从当前位姿规划到终点格（`M` 会保留地图） |
-| Start (Z+M) | `Z Z M <col> <row>` | 和 `tools\maze_run.cmd` 同序：清位姿 + 开始 |
-| Stop (S) | `S` | 停车、清路径 |
-| Return | `M <start col> <start row>` | 规划回起点格 |
-
-**正式评分/录像的自主跑不要勾选**：brief 要求 Sense→Think→Act 全在板上，
-PC 不参与控制环。这里的按钮只是把人工会敲的命令做成按钮，等同 `bt_send`。
+图层可勾选：占据栅格 / 点云 / 轨迹 / 规划路径 / 车身。
 
 ## 数据来源
 
-- **COM10**：二进制遥测（20 Hz），`h/gz/ax/ay/n` + 360×u16 + `x,y`；位姿航向 = IMU 航向 + 90°。
-- **COM8**（`--debug-port`，默认 COM8）：1 Hz 文本块，解析
-  `PLAN:`（路径）、`T10:`/`T50:`（控制/慢任务）、`STK:`（8 个栈余量）、`SAFE:`、`[maze]`/`[guard]` 事件。
-  若 COM8 被 `flash_and_monitor` 或抓包脚本占用，本程序会显示 `debug port off`，地图/点云仍正常。
-- 地图是 PC 用位姿 + 扫描重建的，不是把车上 OGM 拷下来；参数相同、形状接近，
-  但**不要拿它当车载地图的证据**。
+- **COM10**：二进制遥测 20 Hz，`h/gz/ax/ay/n` + 360×u16 + `x,y`；位姿航向 = IMU 航向 + 90°。
+- **COM8**（`--debug-port`，默认 COM8）：1 Hz 文本块，解析 `PLAN:`、`T10:`、`T50:`、`STK:`、`SAFE:` 和 `[maze]`/`[guard]` 事件；COM8 被 `flash_and_monitor` 占用时页面仍能跑，只是 MCU/事件为空。
+- 地图是 PC 用位姿 + 扫描重建的，**不是把车上 OGM 拷下来**；参数相同、形状接近，但不能当车载地图的证据。
+- 规划路径是**车上规划器**的 `PLAN:` 行（最后一段），PC 不规划、不参与控制。
 
-## 无车演示
+## 台架控制（默认关闭）
 
-`--sim` 生成一个在 5×5/700 mm 场地里移动的机器人，帧格式与固件完全一致，
-解析、建图、渲染、规划路径（无 PLAN 时为空）都跑同一份代码。截图：
+页面右上"控制"卡片里的开关打开后，按钮才会发命令；标题/提示变红：
+`台架控制开启 · PC 会发 Z/M/S（正式跑请关闭）`。
+
+| 按钮 | 发送 |
+|---|---|
+| 开始 | `Z` `Z` `M <goal>`（同 `tools\maze_run.cmd`） |
+| 停车 | `S` |
+| 返程 | `M <start>` |
+| 设为起点 | `Z` `Z` |
+| 发送终点 | `M <goal>` |
+
+**正式评分/录像的自主跑不要开**：brief 要求 Sense→Think→Act 全在板上，PC 不参与控制环。
+
+## 无车演示 / 截图
 
 ```cmd
-py -3 pc_app\dashboard.py --sim --snapshot pc_app\sim_snapshot.png --frames 40
+pc_app\run_web.cmd --sim                 :: 浏览器打开仿真页面
+py -3 pc_app\web_dash.py --sim --http 8471 --no-browser
+```
+
+截图模式（只取一帧，不开 SSE，方便 headless）：
+
+```cmd
+chrome --headless=new --window-size=1600,1100 ^
+  --screenshot=pc_app\web_shot.png "http://127.0.0.1:8471/?static=1"
 ```
 
 ## 依赖
 
-`pyserial`、`numpy`、`Pillow`、`tkinter`（Python 自带）。见 `requirements.txt`。
+`pyserial`、`numpy`、`Pillow`；网页版用 Python 标准库 `http.server` + SSE，不需要 Flask。
+Tk 版另需 `tkinter`（Python 自带）。见 `requirements.txt`。

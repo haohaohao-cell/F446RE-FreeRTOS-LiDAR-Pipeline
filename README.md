@@ -128,7 +128,7 @@
 - **1 Hz 诊断块**（7 行，见 §8）：周期/抖动/WCET、队列深度、栈余量、失败计数器、地图边数。
 - **优先级继承演示**：控制台按 `i`，实测持锁者优先级 11→13（mutex）vs 11（二值信号量）。
 - **台架工具**：`bench_p0 -Test symmetry/battery`、`bt_link_check`（证明链路字节率）、`nav_run`。
-- **PC 侧**：**实时仪表盘**（`pc_app\run_dashboard.cmd`：本地 OGM + 360 点云 + 位姿/轨迹 + **车上 `PLAN:` 规划路径** + MCU 时序 + 速度曲线；起点/终点/台架按钮**默认关闭**）与点云窗口（`pc_app\main.py`）、遥控台（`demo\demo_ui.cmd`）——**默认只读遥测、只做离线可视化，不参与控制**。台架控制只在手动调试时勾选，**正式评分/录像的自主跑不启用**。无车演示：`pc_app\run_dashboard.cmd --sim`。
+- **PC 侧**：**网页仪表盘**（`pc_app\run_web.cmd` → <http://127.0.0.1:8471>：浅色卡片式，本地 OGM + 360 点云 + 轨迹 + **车上 `PLAN:` 规划路径** + 大计时器/任务阶段 + MCU 时序 + 速度曲线；台架按钮**默认关闭**），以及 Tk 备用版（`pc_app\run_dashboard.cmd`）、点云窗口（`pc_app\main.py`）、遥控台（`demo\demo_ui.cmd`）——**默认只读遥测、只做离线可视化，不参与控制**。台架控制只在手动调试时勾选，**正式评分/录像的自主跑不启用**。无车演示：`pc_app\run_web.cmd --sim`。
 
 ---
 
@@ -603,7 +603,7 @@ navigation/lidar_guard/    防撞判定组件（纯 C11，3 682 项自测）
 tools/                     banner / drive_ui / bt_run / maze_run / **maze_trip** / bench_p0 / nav_run / console_key / scan_dump / 主机测试
 demo/                      双击快捷方式
 Docs/                      设计报告、演示材料、编码规范、交接、**项目方案**、**DWA 等效论证**、**20 页报告骨架**
-pc_app/                    PC 仪表盘（dashboard.py：本地 OGM + 点云 + 位姿/轨迹，只读）+ 点云窗口
+pc_app/                    网页仪表盘（web_dash.py + web/，http://127.0.0.1:8471）+ Tk 备用版 + 点云窗口
 ```
 
 ## 12. 文档
