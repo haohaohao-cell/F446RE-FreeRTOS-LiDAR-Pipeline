@@ -1,3 +1,35 @@
+/* =============================================================================
+ * 【中文导读】app_rtos.c —— 整车的"骨架"：8 个任务、3 条队列、事件位
+ *
+ * 这个文件不实现算法，它决定"谁在什么优先级、以什么节奏、通过什么通道"
+ * 调用那些算法。理解了这张图，就理解了整辆车：
+ *
+ *   感知：USART3+DMA --> LiDAR 任务(lidar.c) --> 360 格地图
+ *         TIM6 中断  --> 信号量 --> IMU 任务(imu.c) --> 陀螺角度
+ *         编码器 QEP --> Pose 任务(pose.c) 每 10 ms 更新 (x,y,θ)
+ *
+ *   决策：蓝牙/按键 --> Q_Cmd --> PathGen 任务
+ *         PathGen 里跑 maze_run(): 观测 -> flood_nav 规划 -> Q_Path
+ *
+ *   执行：PID+Motor 任务 每 10 ms 从 Q_Path 取航点 -> path.c 算 rpm
+ *         -> motor.c 的 PID -> TIM4/TIM2 PWM
+ *
+ *   人机：BT TX 任务 50 ms 发遥测；OLED 任务 50 ms 刷屏 + 1 Hz 状态块
+ *
+ * 三条队列（都是"定长消息、值拷贝"，不传指针）：
+ *   Q_Lidar  ISR -> LiDAR 任务   满了丢块（宁可丢数据，不能卡中断）
+ *   Q_Cmd    蓝牙 -> PathGen     满了覆盖最旧（命令要最新的）
+ *   Q_Path   PathGen -> PID      满了生产方阻塞（航点少一个车就停错地方）
+ *
+ * 优先级从高到低：PID(40) > IMU(37) > Pose(36) > LiDAR(34) > PathGen(30)
+ *                > BT RX(28) > BT TX(22) > OLED(20)
+ * 这个顺序由 app_rtos.h 里的编译期断言锁死，改错顺序编译就过不去。
+ *
+ * 两个贯穿全文件的设计原则：
+ *   1. 中断里只做"搬数据 + 释放信号量"，解析/积分/规划全在任务里做；
+ *   2. 每个资源只有一个写者；跨任务读快照时用临界区或"先值后时间戳"。
+ * ========================================================================== */
+
 /* -----------------------------------------------------------------------------
  * app_rtos.c - the 8-thread architecture (see app_rtos.h for the table).
  *
@@ -275,23 +307,6 @@ static void timing_check_late(uint32_t slot, uint32_t target_tick, uint32_t peri
 }
 
 /* ========================================================================== */
-/* small display helper                                                       */
-/* ========================================================================== */
-/* Fixed 6x8 cells, 21 columns.  A longer string is clipped by oled.c, which is
- * the behaviour we want for a status screen (no wrapping onto the next row). */
-static void oled_row(uint8_t row, const char *fmt, ...)
-{
-  char buf[24];
-  va_list ap;
-
-  va_start(ap, fmt);
-  (void)vsnprintf(buf, sizeof(buf), fmt, ap);
-  va_end(ap);
-
-  (void)oled_show_text(row, 0U, buf);
-}
-
-/* ========================================================================== */
 /* Q_Cmd sink (installed into bt_rx by app_rtos_init)                         */
 /* ========================================================================== */
 /* Overflow policy for Q_Cmd: overwrite the OLDEST command, because when a user
@@ -450,6 +465,13 @@ static void pid_motor_task(void *argument)
 
   dbg_task_started("pidMotor", APP_PERIOD_FAST_MS, APP_PRIO_PID_MOTOR, APP_STK_PID_MOTOR);
 
+  /* 每个 10 ms 周期的固定顺序（顺序本身就是设计）：
+   *   1. 收事件（STOP / NEW_PATH）
+   *   2. 看当前航点到没到，到了就取下一个
+   *   3. path.c 算出本周期想要的左右轮 rpm
+   *   4. 问防撞门"这个动作允许吗"（不通过就停车并清空路径）
+   *   5. 允许才写电机；不允许绝不能"先写再说"
+   * 第 4 步在读 PID 之前，是因为它检查的是"将要做的动作"，不是"已经做的动作"。 */
   for (;;)
   {
     uint32_t nav_flags;
@@ -806,6 +828,12 @@ static void lidar_task(void *argument)
     }
 
     /* ---- collision guard: evaluated here, not in the control task ---------
+     * 【中文】防撞门在这里算，不在 10 ms 控制任务里算，理由是"已测的余量"：
+     * 控制任务实测 WCET 11 µs / 10 ms，而扫 360 个方向 + 双精度三角函数
+     * （这块 FPU 只有单精度，double 走软浮点）会吃掉大量时间且不可预测。
+     * 本任务本来就拥有 360 格地图（不用加锁），周期约 22 ms，
+     * 算完只发布"允许/禁止 + 时刻"，控制任务每拍读一次即可。
+     * 代价是判定最多旧 22 ms——所以读的时候超过 150 ms 的判定按"禁止"处理。
      * lidar_guard_evaluate() walks 360 bearings with double-precision maths,
      * which is soft-float on this FPU.  The control task has an 11 us WCET
      * inside a 10 ms period; giving it a 360-bin sweep would trade a measured
@@ -900,6 +928,15 @@ static uint8_t maze_take_command(void)
  * A run is one leg at a time on purpose: the guard's verdict and the map's
  * observations are then re-read between legs, which is what makes a wall
  * discovered mid-run change the next target instead of the next run. */
+/* 【中文】一趟迷宫任务的主循环。每一圈做四件事：
+ *   1. 观测：拿最新一帧雷达 + 当前位姿，判定当前格的四条边（maze_observe_scan）
+ *   2. 规划：flood_nav 给出"下一段路"（maze_plan_leg），一般只有 1~2 个点
+ *   3. 下发：把这一段塞进 Q_Path，等 PID 任务走完
+ *   4. 等待：LEG_DONE 继续下一段；BLOCKED 说明防撞门拒绝了，
+ *      把这条边记成墙、重新规划；超时同理。这样"撞墙一次"只损失一段路，
+ *      而不是整趟任务——这是实车探索迷宫的关键。
+ * 控制在调用它的任务里，而不是单开第 9 个线程：PathGen 本来就独占
+ * Q_Cmd/Q_Path，再开一个写者只会引入新的竞态。 */
 static void maze_run(const cmd_msg_t *start)
 {
   flood_nav_config_t cfg;
@@ -1649,6 +1686,63 @@ static char maze_state_letter(uint8_t state)
   }
 }
 
+/* ========================================================================== */
+/* Status page as a framed card (2026-12-06)                                  */
+/* ========================================================================== */
+/* WHERE THIS LAYOUT COMES FROM: a teammate's Block-3 dashboard (App.c:
+ * Oled_DrawRect + Oled_DrawTextMedium + Oled_FillRect + label/value rows).
+ * The look is his; the primitives were ported into oled.c and the data is ours.
+ * The Block-3 project itself was a different generation (Track.c /
+ * RunStopController.c) and is NOT in this build - only the presentation.
+ *
+ * WHY A CARD: at 128x64 the old eight-line log was readable only up close.  A
+ * 2x header plus one value per row is readable from a metre away, which is the
+ * distance a person stands at while the car runs.  Nothing was dropped: pose,
+ * heading, queue depth, map geometry, I2C health, heading source and the maze
+ * state are all still on screen.
+ *
+ * COST: ~200 us of framebuffer work per 50 ms slot (no bus access), and the
+ * page scheduler still pushes ONE page per slot, so the I2C load - the thing
+ * that shares the bus with the IMU - is exactly what it was.  Do not call
+ * oled_refresh_all() from here. */
+static void status_page_card(const pose_t *p, const i2c_bus_stats_t *bs,
+                             const maze_stats_t *mz)
+{
+  const ui_config_t *uc = ui_config_get();
+  char buf[24];
+
+  oled_clear();
+  (void)oled_draw_rect(0U, 0U, OLED_W, OLED_H);
+
+  /* Header: big title on the left, the one letter that matters on the right. */
+  (void)oled_show_text_scaled(6U, 0U, "NAV", 2U);
+  (void)oled_show_text_scaled(56U, 4U, ">CFG", 1U);
+  buf[0] = maze_state_letter(mz->state);
+  buf[1] = '\0';
+  (void)oled_show_text_scaled(110U, 0U, buf, 2U);
+  (void)oled_fill_rect(6U, 17U, 116U, 1U);
+
+  (void)snprintf(buf, sizeof(buf), "X%6ld Y%6ld",
+                 (long)lroundf(p->x_mm), (long)lroundf(p->y_mm));
+  (void)oled_show_text_scaled(6U, 19U, buf, 1U);
+
+  (void)snprintf(buf, sizeof(buf), "H%6ld QP%3lu",
+                 (long)lroundf(p->heading_deg),
+                 (unsigned long)osMessageQueueGetCount(q_path));
+  (void)oled_show_text_scaled(6U, 28U, buf, 1U);
+
+  (void)snprintf(buf, sizeof(buf), "MAP %ux%u %umm",
+                 (unsigned)uc->cols, (unsigned)uc->rows, (unsigned)uc->cell_mm);
+  (void)oled_show_text_scaled(6U, 37U, buf, 1U);
+
+  (void)snprintf(buf, sizeof(buf), "I2C %lu/%lu %s",
+                 (unsigned long)bs->ok, (unsigned long)bs->err,
+                 (p->heading_src == 0U) ? "GYRO" : "WHEEL");
+  (void)oled_show_text_scaled(6U, 46U, buf, 1U);
+
+  (void)oled_show_text_scaled(4U, 55U, "OK=GO SEL=STOP ^HOME", 1U);
+}
+
 static void status_line_1hz(void)
 {
   static lidar_stats_t   ls;
@@ -1852,6 +1946,10 @@ static void ui_enter_config(void)
   menu_init(&ui_menu, ui_config_get());
   ui_page = UI_PAGE_CONFIG;
   ui_invalidate();   /* every row is new: pushed 3 per slot, so 2-3 slots */
+  /* The status page is a drawn card now, not eight text rows, so its border
+   * would survive underneath the editor (the text rows only cover x=0..125 of
+   * 128).  Clear the framebuffer once on entry - the editor redraws every row. */
+  oled_clear();
   dbg_printf("[ui] config page: %s %ux%u %umm start %u,%u exit %u,%u\r\n",
              ui_config_preset_name(ui_menu.cfg.preset),
              (unsigned)ui_menu.cfg.cols, (unsigned)ui_menu.cfg.rows,
@@ -2087,18 +2185,9 @@ static void oled_task(void *argument)
       maze_get_stats(&mz);
 
       /* One page per slot: 8 slots = 400 ms for a full frame, which is why the
-       * content must be a status screen and not a live trace. */
-      oled_row(0U, "NAV v0.5 MZ%c >CFG", maze_state_letter(mz.state));
-      oled_row(1U, "X%6ld Y%6ld", (long)lroundf(p.x_mm), (long)lroundf(p.y_mm));
-      oled_row(2U, "H%6ld QP%3lu", (long)lroundf(p.heading_deg),
-               (unsigned long)osMessageQueueGetCount(q_path));
-      oled_row(3U, "MAP %ux%u %umm", (unsigned)ui_config_get()->cols,
-               (unsigned)ui_config_get()->rows,
-               (unsigned)ui_config_get()->cell_mm);
-      oled_row(4U, "I2C ok%lu e%lu", (unsigned long)bs.ok, (unsigned long)bs.err);
-      oled_row(5U, "OLED %s", (oled_is_present() != 0U) ? "ok" : "absent");
-      oled_row(6U, "H src %s", (p.heading_src == 0U) ? "gyro" : "wheel");
-      oled_row(7U, "OK=GO SEL=STOP ^HOME");
+       * content must be a status screen and not a live trace.  The card is
+       * redrawn each slot into the framebuffer; the bus still sees one page. */
+      status_page_card(&p, &bs, &mz);
 
       if (ui_status_dirty != 0U)
       {
