@@ -51,6 +51,7 @@
  * -------------------------------------------------------------------------- */
 
 #include "maze.h"
+#include "astar.h"
 #include "board_pins.h"
 
 #include <math.h>
@@ -85,6 +86,10 @@ typedef struct
 
 static maze_int_t  s_maze;
 static maze_stats_t s_stats;
+
+/* Decision D3: 0 = flood_nav (default), 1 = A* on the OGM.  Only the PathGen
+ * task writes it, so no lock is needed for the read inside maze_plan_leg. */
+static uint8_t s_astar_planner;
 
 /* ========================================================================== */
 /* small helpers                                                              */
@@ -805,6 +810,112 @@ static uint8_t maze_stopped(const pose_t *pose)
           (maze_abs(pose->w_dps) <= MAZE_STOPPED_DPS)) ? 1U : 0U;
 }
 
+/* ---- the A* branch of the planner switch (D3) ---------------------------- *
+ * Runs ONLY when maze_set_planner(1) selected it.  Returns 1 when it handled
+ * the leg (kind is set), 0 when the caller must fall back to flood_nav (no OGM,
+ * start/goal outside the map, or an argument error).  A genuine NO_PATH is a
+ * handled leg - it is an answer, not a fallback.
+ *
+ * Coordinate note: A* plans the AXLE from pose to the goal CELL CENTRE, while
+ * the controller and maze_at_goal_center() talk about the BODY centre, 45 mm
+ * ahead.  The last waypoint is therefore pulled back 45 mm along the final
+ * approach, exactly like flood_nav's targets (maze.h, coordinate contract). */
+static uint8_t maze_plan_leg_astar(const pose_t *pose, const flood_nav_cell_t *cell,
+                                   path_point_t *pts, uint16_t max_points,
+                                   maze_leg_result_t *kind, int *out_n)
+{
+  astar_point_t apts[Q_PATH_CAPACITY];
+  astar_stats_t ast;
+  uint16_t      n = 0U;
+  uint16_t      cap;
+  float         gx = 0.0f;
+  float         gy = 0.0f;
+  uint16_t      i;
+  astar_result_t r;
+
+  if ((ogm_valid() == 0U) || (maze_goal_point(&gx, &gy) != 0))
+  {
+    return 0U;
+  }
+  *out_n = 0;
+  if ((cell->col == s_maze.cfg.goal.col) && (cell->row == s_maze.cfg.goal.row) &&
+      (maze_at_goal_center(pose) != 0U))
+  {
+    *kind = (maze_stopped(pose) != 0U) ? MAZE_LEG_FINISHED : MAZE_LEG_WAIT;
+    return 1U;
+  }
+
+  cap = (max_points < (uint16_t)Q_PATH_CAPACITY) ? max_points : (uint16_t)Q_PATH_CAPACITY;
+  r = astar_plan_ogm((int32_t)lroundf(pose->x_mm), (int32_t)lroundf(pose->y_mm),
+                     (int32_t)lroundf(gx), (int32_t)lroundf(gy),
+                     apts, cap, &n, &ast);
+  if (r == ASTAR_NO_PATH)
+  {
+    *kind = MAZE_LEG_NO_PATH;
+    return 1U;
+  }
+  if ((r != ASTAR_OK) || (n == 0U))
+  {
+    return 0U;   /* fall back: the OGM is not usable this cycle */
+  }
+
+  /* Pull the final axle target back so the BODY centre reaches the cell centre. */
+  if (n >= 2U)
+  {
+    float dx = (float)(apts[n - 1U].x_mm - apts[n - 2U].x_mm);
+    float dy = (float)(apts[n - 1U].y_mm - apts[n - 2U].y_mm);
+    float len = sqrtf((dx * dx) + (dy * dy));
+
+    if (len > MAZE_CENTER_FORWARD_MM)
+    {
+      apts[n - 1U].x_mm -= (int32_t)lroundf(MAZE_CENTER_FORWARD_MM * dx / len);
+      apts[n - 1U].y_mm -= (int32_t)lroundf(MAZE_CENTER_FORWARD_MM * dy / len);
+    }
+  }
+
+  for (i = 0U; i < n; i++)
+  {
+    pts[i].x_mm = (int16_t)apts[i].x_mm;
+    pts[i].y_mm = (int16_t)apts[i].y_mm;
+    pts[i].flags = (i + 1U == n) ? (uint8_t)PATH_FLAG_FINAL : 0U;
+    pts[i].reserved = 0U;
+    pts[i].index = i;
+  }
+
+  /* The abandon path needs "which way was the car trying to go" in map terms. */
+  {
+    float mdx = (float)(apts[0].x_mm - (int32_t)lroundf(pose->x_mm));
+    float mdy = (float)(apts[0].y_mm - (int32_t)lroundf(pose->y_mm));
+    float east;
+    float north;
+
+    maze_xy_to_map(mdx, mdy, &east, &north);
+    s_last_cell = *cell;
+    if (maze_abs(east) >= maze_abs(north))
+    {
+      s_last_dir = (east >= 0.0f) ? (uint8_t)FLOOD_NAV_EAST : (uint8_t)FLOOD_NAV_WEST;
+    }
+    else
+    {
+      s_last_dir = (north >= 0.0f) ? (uint8_t)FLOOD_NAV_NORTH : (uint8_t)FLOOD_NAV_SOUTH;
+    }
+    s_last_valid = 1U;
+  }
+  *kind = MAZE_LEG_PATH;
+  *out_n = (int)n;
+  return 1U;
+}
+
+void maze_set_planner(uint8_t astar_on)
+{
+  s_astar_planner = (astar_on != 0U) ? 1U : 0U;
+}
+
+uint8_t maze_planner(void)
+{
+  return s_astar_planner;
+}
+
 int maze_plan_leg(const pose_t *pose, path_point_t *pts, uint16_t max_points,
                   maze_leg_result_t *kind)
 {
@@ -841,6 +952,15 @@ int maze_plan_leg(const pose_t *pose, path_point_t *pts, uint16_t max_points,
     /* Dead reckoning says we left the map: no map entry can be trusted after
      * that, so refuse instead of picking an edge cell. */
     return -1;
+  }
+
+  /* Decision D3: A* is a parallel option, default off.  A helper return of 0
+   * means "this cycle cannot use A*" (no OGM yet, start/goal outside it), and
+   * the flood_nav path below handles the leg exactly as before. */
+  if ((s_astar_planner != 0U) &&
+      (maze_plan_leg_astar(pose, &cell, pts, max_points, kind, &n) != 0U))
+  {
+    return n;
   }
 
   memset(&location, 0, sizeof(location));

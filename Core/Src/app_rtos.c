@@ -1611,6 +1611,20 @@ static void console_poll(void)
       }
     }
   }
+  else if ((ch == (uint8_t)'p') || (ch == (uint8_t)'P'))
+  {
+    /* Planner switch (D3).  Default is flood_nav; this is the "parallel"
+     * comparison the plan promises.  It does not move the car by itself: the
+     * next leg is planned by whichever planner is selected.  If A* has no OGM
+     * (no maze run yet) or the goal is outside the map, maze_plan_leg falls
+     * back to flood_nav for that leg. */
+    uint8_t on = (maze_planner() != 0U) ? 0U : 1U;
+
+    maze_set_planner(on);
+    dbg_printf("[plan] %s%s\r\n",
+               (on != 0U) ? "A* on the OGM" : "flood_nav",
+               (on != 0U) ? " (falls back if the OGM is not ready)" : "");
+  }
   else if ((ch == (uint8_t)'c') || (ch == (uint8_t)'C'))
   {
     /* Zero the odometry - via the command queue, not by poking the Pose task's
@@ -1901,7 +1915,7 @@ static void status_line_1hz(void)
 
   /* ---- line 2: pose, Q_Path, path progress, maze ----------------------- */
   h10 = (int32_t)lroundf(p.heading_deg * 10.0f);
-  dbg_printf("[1s] P: eh%ld.%ld ex%ld ey%ld | QP: %lu | PATH: g%lu r%lu | MZ: %c %lu,%lu l%lu e%lu | MAP: %s k%lu/%u o%lu s%lu u%lu\r\n",
+  dbg_printf("[1s] P: eh%ld.%ld ex%ld ey%ld | QP: %lu | PATH: g%lu r%lu | MZ: %c%s %lu,%lu l%lu e%lu | MAP: %s k%lu/%u o%lu s%lu u%lu\r\n",
              (long)(h10 / 10),
              (long)((h10 % 10 < 0) ? -(h10 % 10) : (h10 % 10)),
              (long)lroundf(p.x_mm),
@@ -1910,6 +1924,7 @@ static void status_line_1hz(void)
              (unsigned long)ps.generated,
              (unsigned long)ps.reached,
              maze_state_letter(mz.state),
+             (maze_planner() != 0U) ? "*" : "",
              (unsigned long)mz.goal_col,
              (unsigned long)mz.goal_row,
              (unsigned long)mz.legs,

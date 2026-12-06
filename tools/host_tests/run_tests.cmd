@@ -43,6 +43,7 @@ test_pose.exe || set FAILED=1
 
 echo === test_maze (adapter: pose<->map, flood_nav planning, edge observation, guard) ===
 %CC% %FLAGS% %INC% test_maze.c ..\..\Core\Src\maze.c ..\..\Core\Src\path.c ^
+  ..\..\Core\Src\ogm.c ..\..\Core\Src\astar.c ^
   ..\..\navigation\flood_nav\flood_nav.c ..\..\navigation\lidar_guard\lidar_guard.c ^
   -o test_maze.exe -lm || goto :fail
 test_maze.exe || set FAILED=1

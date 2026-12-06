@@ -250,6 +250,19 @@ int maze_ogm_window(ogm_config_t *out, uint8_t *clipped);
  * field is configured. */
 int maze_goal_point(float *x_mm, float *y_mm);
 
+/* ---- planner switch (decision D3) ---------------------------------------- *
+ * Default 0: flood_nav.  1: A* on the live OGM.  The switch exists so the two
+ * planners can be compared on the same field without rebuilding, and so the
+ * proven 2/2 single trip keeps its default.  When A* is on but the OGM is not
+ * configured (or the start/goal is outside it), maze_plan_leg falls back to
+ * flood_nav for that leg rather than refusing to move.
+ *
+ * Toggled by console 'p'.  It is a single byte written from the console task
+ * and read by PathGen: the store is atomic, and the worst case is one leg
+ * planned with the previous choice. */
+void maze_set_planner(uint8_t astar_on);
+uint8_t maze_planner(void);
+
 /* Leave RUNNING for `reason` (IDLE when the caller cancelled).  Does not touch
  * the waypoint queue or the motor - the caller owns those. */
 void maze_stop(maze_state_t reason);

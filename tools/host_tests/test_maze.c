@@ -928,6 +928,61 @@ static void test_ogm_window(void)
   check(oc.window.cols == OGM_MAX_COLS, "ogm window: clipped to the full budget");
 }
 
+/* The planner switch (D3): default flood_nav, A* as a parallel option, and a
+ * per-leg fallback when the OGM is not usable.  The OGM here is deliberately
+ * empty (all unknown) - A* must still produce an optimistic leg, which is the
+ * "unknown is traversable" policy the plan chose. */
+static void test_astar_planner(void)
+{
+  flood_nav_config_t cfg;
+  pose_t pose;
+  path_point_t pts[Q_PATH_CAPACITY];
+  maze_leg_result_t kind;
+  ogm_config_t oc;
+  uint8_t clipped;
+  int n;
+
+  five_by_five_cfg(&cfg);
+  check(maze_begin(&cfg) == 0, "astar switch: 5x5 begins");
+
+  /* A* selected but no OGM configured: the leg must fall back to flood_nav. */
+  ogm_init();
+  maze_set_planner(1U);
+  check(maze_planner() == 1U, "astar switch: on");
+  pose = make_pose(0.0f, 0.0f, 90.0f, 0.0f, 0.0f);
+  kind = MAZE_LEG_ERROR;
+  n = maze_plan_leg(&pose, pts, Q_PATH_CAPACITY, &kind);
+  check((n > 0) && (kind == MAZE_LEG_PATH),
+        "astar switch: no OGM -> flood_nav still plans");
+
+  /* Configure the OGM window; with an empty map A* plans optimistically. */
+  check(maze_ogm_window(&oc, &clipped) == 0, "astar switch: window");
+  check(ogm_begin(&oc) == 0, "astar switch: OGM configured");
+  kind = MAZE_LEG_ERROR;
+  n = maze_plan_leg(&pose, pts, Q_PATH_CAPACITY, &kind);
+  check((n > 0) && (kind == MAZE_LEG_PATH), "astar switch: A* emits a leg");
+  check((pts[n - 1].flags & PATH_FLAG_FINAL) != 0, "astar switch: last point is final");
+  {
+    /* The exact exit centre is (2800,2800); the axle target is pulled back
+     * 45 mm along the final approach, so the Manhattan gap is ~45 mm. */
+    float gx = 2800.0f - (float)pts[n - 1].x_mm;
+    float gy = 2800.0f - (float)pts[n - 1].y_mm;
+    float gap = ((gx < 0.0f) ? -gx : gx) + ((gy < 0.0f) ? -gy : gy);
+
+    printf("astar switch: %d points, final axle target %d,%d (gap %.0f mm)\n",
+           n, (int)pts[n - 1].x_mm, (int)pts[n - 1].y_mm, (double)gap);
+    check((gap > 40.0f) && (gap < 50.0f),
+          "astar switch: the body centre target is the exit cell centre");
+  }
+
+  /* Back to the default planner. */
+  maze_set_planner(0U);
+  check(maze_planner() == 0U, "astar switch: off");
+  kind = MAZE_LEG_ERROR;
+  n = maze_plan_leg(&pose, pts, Q_PATH_CAPACITY, &kind);
+  check((n > 0) && (kind == MAZE_LEG_PATH), "astar switch: flood_nav is back");
+}
+
 int main(void)
 {
   test_north_run();
@@ -943,6 +998,7 @@ int main(void)
   test_goal_settle();
   test_config();
   test_ogm_window();
+  test_astar_planner();
   printf("\n%s: %d checks, %d failures\n",
          (failures == 0) ? "PASS" : "FAIL", checks, failures);
   return (failures == 0) ? 0 : 1;
