@@ -1703,88 +1703,6 @@ static char maze_state_letter(uint8_t state)
   }
 }
 
-/* ========================================================================== */
-/* Optional icon page (2026-12-06) - an imitation of the teammate's menu      */
-/* ========================================================================== */
-/* WHAT THIS IS: a second, opt-in status page drawn in the visual language of
- * the teammate's UI (a hand-held video of it, not a checkout): three boxed
- * icons across the top, a centred title, centred data lines, and a key legend
- * at the bottom, with the large state letter in the right-hand box.
- *
- * WHAT THIS IS NOT: his code.  The firmware in that video is newer than the
- * Src.zip he sent (the zip only has the older text pages), so this reproduces
- * the look, not the behaviour: no icon carousel, no K1/K2 page switching, no
- * segmented field bar, and the CJK glyph he uses has no equivalent in our 6x8
- * ASCII table (the state letter stands in for it).
- *
- * DEFAULT IS STILL THE CLASSIC PAGE.  A run must not depend on a UI experiment,
- * so this page appears only after NEXT is pressed on the status page; the eight
- * text rows remain what the panel shows out of the box.
- *
- * COST: ~250 us of framebuffer work per 50 ms slot, no bus access, and the page
- * scheduler still pushes one page per call - the I2C load is unchanged. */
-static uint8_t ui_icon_page;
-
-/* Centre a 6 px/char string on the panel: x = (128 - 6*len) / 2. */
-static void centered_text(uint8_t y, const char *text)
-{
-  uint8_t len = 0U;
-  uint8_t x;
-
-  while ((text[len] != '\0') && (len < OLED_COLS))
-  {
-    len++;
-  }
-  x = (uint8_t)((OLED_W - ((uint16_t)len * OLED_CELL_W)) / 2U);
-  (void)oled_show_text_scaled(x, y, text, 1U);
-}
-
-/* A 3x3 maze glyph in a 14x14 area: outer frame plus two internal walls, which
- * makes it read as a maze instead of a box. */
-static void draw_maze_glyph(uint8_t x, uint8_t y)
-{
-  (void)oled_draw_rect(x, y, 14U, 14U);
-  (void)oled_fill_rect((uint8_t)(x + 4U), (uint8_t)(y + 1U), 1U, 4U);
-  (void)oled_fill_rect((uint8_t)(x + 4U), (uint8_t)(y + 4U), 6U, 1U);
-  (void)oled_fill_rect((uint8_t)(x + 9U), (uint8_t)(y + 4U), 1U, 5U);
-  (void)oled_fill_rect((uint8_t)(x + 1U), (uint8_t)(y + 9U), 4U, 1U);
-  (void)oled_fill_rect((uint8_t)(x + 4U), (uint8_t)(y + 9U), 1U, 4U);
-}
-
-static void status_page_icon(const pose_t *p, const maze_stats_t *mz)
-{
-  const ui_config_t *uc = ui_config_get();
-  char buf[24];
-  char letter[2];
-
-  oled_clear();
-
-  /* three boxed icons: previous, this unit (maze), current state */
-  (void)oled_draw_rect(10U, 0U, 18U, 18U);
-  (void)oled_draw_rect(55U, 0U, 18U, 18U);
-  (void)oled_draw_rect(100U, 0U, 18U, 18U);
-  (void)oled_show_text_scaled(13U, 1U, "<", 2U);
-  draw_maze_glyph(57U, 2U);
-  letter[0] = maze_state_letter(mz->state);
-  letter[1] = '\0';
-  (void)oled_show_text_scaled(103U, 1U, letter, 2U);
-
-  centered_text(19U, "Maze settings");
-
-  (void)snprintf(buf, sizeof(buf), "X%ld Y%ld H%ld",
-                 (long)lroundf(p->x_mm), (long)lroundf(p->y_mm),
-                 (long)lroundf(p->heading_deg));
-  centered_text(28U, buf);
-
-  (void)snprintf(buf, sizeof(buf), "MAP %ux%u LEG %lu",
-                 (unsigned)uc->cols, (unsigned)uc->rows,
-                 (unsigned long)mz->run_legs);
-  centered_text(37U, buf);
-
-  centered_text(46U, "OK=GO  SEL=STOP");
-  centered_text(55U, "PREV=HOME NEXT=UI");
-}
-
 static void status_line_1hz(void)
 {
   static lidar_stats_t   ls;
@@ -1988,9 +1906,6 @@ static void ui_enter_config(void)
   menu_init(&ui_menu, ui_config_get());
   ui_page = UI_PAGE_CONFIG;
   ui_invalidate();   /* every row is new: pushed 3 per slot, so 2-3 slots */
-  /* The icon page draws boxes across the full width; the editor's text rows
-   * only cover x=0..125, so their right edge would survive.  Clear once. */
-  oled_clear();
   dbg_printf("[ui] config page: %s %ux%u %umm start %u,%u exit %u,%u\r\n",
              ui_config_preset_name(ui_menu.cfg.preset),
              (unsigned)ui_menu.cfg.cols, (unsigned)ui_menu.cfg.rows,
@@ -2153,15 +2068,6 @@ static void ui_handle_buttons(void)
       (void)cmd_sink(&stop);
       dbg_printf("[ui] STOP from the panel\r\n");
     }
-    else if ((key == BTN_NEXT) && (ev == BTN_EV_DOWN))
-    {
-      /* Status page only: NEXT is otherwise unused there, so it toggles the
-       * optional icon page (status_page_icon).  The classic eight-line page
-       * stays the default - a run must not depend on a UI experiment. */
-      ui_icon_page = (ui_icon_page != 0U) ? 0U : 1U;
-      ui_status_dirty = 1U;   /* repaint the whole frame on the switch */
-      dbg_printf("[ui] status page: %s\r\n", (ui_icon_page != 0U) ? "icons" : "text");
-    }
     else
     {
       /* PREV/NEXT have no meaning outside the editor (the potentiometer will
@@ -2236,24 +2142,17 @@ static void oled_task(void *argument)
 
       /* One page per slot: 8 slots = 400 ms for a full frame, which is why the
        * content must be a status screen and not a live trace. */
-      if (ui_icon_page != 0U)
-      {
-        status_page_icon(&p, &mz);
-      }
-      else
-      {
-        oled_row(0U, "NAV v0.5 MZ%c >CFG", maze_state_letter(mz.state));
-        oled_row(1U, "X%6ld Y%6ld", (long)lroundf(p.x_mm), (long)lroundf(p.y_mm));
-        oled_row(2U, "H%6ld QP%3lu", (long)lroundf(p.heading_deg),
-                 (unsigned long)osMessageQueueGetCount(q_path));
-        oled_row(3U, "MAP %ux%u %umm", (unsigned)ui_config_get()->cols,
-                 (unsigned)ui_config_get()->rows,
-                 (unsigned)ui_config_get()->cell_mm);
-        oled_row(4U, "I2C ok%lu e%lu", (unsigned long)bs.ok, (unsigned long)bs.err);
-        oled_row(5U, "OLED %s", (oled_is_present() != 0U) ? "ok" : "absent");
-        oled_row(6U, "H src %s", (p.heading_src == 0U) ? "gyro" : "wheel");
-        oled_row(7U, "OK=GO SEL=STOP ^HOME");
-      }
+      oled_row(0U, "NAV v0.5 MZ%c >CFG", maze_state_letter(mz.state));
+      oled_row(1U, "X%6ld Y%6ld", (long)lroundf(p.x_mm), (long)lroundf(p.y_mm));
+      oled_row(2U, "H%6ld QP%3lu", (long)lroundf(p.heading_deg),
+               (unsigned long)osMessageQueueGetCount(q_path));
+      oled_row(3U, "MAP %ux%u %umm", (unsigned)ui_config_get()->cols,
+               (unsigned)ui_config_get()->rows,
+               (unsigned)ui_config_get()->cell_mm);
+      oled_row(4U, "I2C ok%lu e%lu", (unsigned long)bs.ok, (unsigned long)bs.err);
+      oled_row(5U, "OLED %s", (oled_is_present() != 0U) ? "ok" : "absent");
+      oled_row(6U, "H src %s", (p.heading_src == 0U) ? "gyro" : "wheel");
+      oled_row(7U, "OK=GO SEL=STOP ^HOME");
 
       if (ui_status_dirty != 0U)
       {
