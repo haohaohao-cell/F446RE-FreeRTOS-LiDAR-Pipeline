@@ -222,6 +222,51 @@ static volatile uint32_t cont_scale_pct = 100U; /* PathGen: continuous governor 
 static volatile uint8_t  nav_run_active;     /* PathGen: a maze run is going    */
 static char maze_state_letter(uint8_t state);
 
+/* ---- STOP: a generation counter, not a consumable flag (REFACTOR A3) ------- *
+ * STOP used to be the event flag APP_NAV_EVT_STOP alone, and BOTH the PID task
+ * (osEventFlagsWait, clear-on-read) and PathGen (waits on it) consumed it.
+ * Whoever read it first cleared it for the other: if the PID task took it while
+ * PathGen was planning, PathGen emitted a fresh horizon/leg right after the
+ * STOP and the car drove on.
+ * Now every STOP increments nav_stop_gen, and each consumer compares it with
+ * the value it last saw - nobody can "use up" a STOP for anybody else.  The
+ * event flag is still set, but only as a WAKE-UP for PathGen's waits; nobody
+ * draws a conclusion from the flag itself. */
+static volatile uint32_t nav_stop_gen;
+
+static void nav_raise_stop(void)
+{
+  taskENTER_CRITICAL();
+  nav_stop_gen++;
+  taskEXIT_CRITICAL();
+  (void)osEventFlagsSet(evt_nav, APP_NAV_EVT_STOP);
+}
+
+static uint32_t nav_stop_snapshot(void)
+{
+  return nav_stop_gen;   /* aligned 32-bit read: atomic */
+}
+
+/* 1 when a STOP was raised since `snap` was taken. */
+static uint8_t nav_stopped_since(uint32_t snap)
+{
+  return (nav_stop_gen != snap) ? 1U : 0U;
+}
+
+/* PathGen only: the STOP generation at the start of the current maze run.  A
+ * run ends as soon as nav_stop_gen moves past it - checked before every plan,
+ * before every emit and after every wait, so no horizon or leg can be sent
+ * after a STOP that arrived while the planner was busy. */
+static uint32_t run_stop_snap;
+
+static uint8_t run_stop_requested(void)
+{
+  /* The flag is only a wake-up: drop it so the next wait does not return at
+   * once on a STOP that has already been accounted for. */
+  (void)osEventFlagsClear(evt_nav, (uint32_t)APP_NAV_EVT_STOP);
+  return nav_stopped_since(run_stop_snap);
+}
+
 /* Block until the LiDAR has published a verdict at least once, or give up
  * after MAZE_GUARD_WARMUP_MS.  Shared by maze_run() and the 'G' path so both
  * modes start from the same state: without it the control task's very first
@@ -429,7 +474,7 @@ static int cmd_sink(const cmd_msg_t *msg)
   if ((msg->type == (uint8_t)CMD_TYPE_STOP) || (msg->type == (uint8_t)CMD_TYPE_ZERO))
   {
     (void)osMessageQueueReset(q_path);
-    (void)osEventFlagsSet(evt_nav, APP_NAV_EVT_STOP);
+    nav_raise_stop();
 
     if (msg->type == (uint8_t)CMD_TYPE_ZERO)
     {
@@ -448,7 +493,7 @@ static int cmd_sink(const cmd_msg_t *msg)
   if (((msg->type == (uint8_t)CMD_TYPE_GO) || (msg->type == (uint8_t)CMD_TYPE_MAZE)) &&
       (maze_guard_armed() != 0U))
   {
-    (void)osEventFlagsSet(evt_nav, APP_NAV_EVT_STOP);
+    nav_raise_stop();
   }
 
   if (osMessageQueuePut(q_cmd, msg, 0U, 0U) != osOK)
@@ -648,6 +693,7 @@ static void pid_motor_task(void *argument)
   uint8_t  have_wp = 0U;
   uint8_t  stopped = 1U;
   uint32_t now_ms;
+  uint32_t stop_seen = nav_stop_snapshot();   /* last STOP generation handled */
   (void)argument;
 
   path_tracker_reset(&tracker);
@@ -680,8 +726,7 @@ static void pid_motor_task(void *argument)
      * stop_ev == cycles, the motor was stopped every cycle and the car never
      * moved.  Any CMSIS-RTOS2 error code has bit31 set, while event flags only
      * use the low 24 bits, so mask the error case away first. */
-    nav_flags = osEventFlagsWait(evt_nav,
-                                 (uint32_t)APP_NAV_EVT_STOP | (uint32_t)APP_NAV_EVT_NEW_PATH,
+    nav_flags = osEventFlagsWait(evt_nav, (uint32_t)APP_NAV_EVT_NEW_PATH,
                                  osFlagsWaitAny, 0U);
 
     if ((nav_flags & 0x80000000U) != 0U)
@@ -689,8 +734,11 @@ static void pid_motor_task(void *argument)
       nav_flags = 0U;   /* error code, not a flag word: nothing happened */
     }
 
-    if ((nav_flags & (uint32_t)APP_NAV_EVT_STOP) != 0U)
+    /* STOP is read from the generation counter (REFACTOR A3), so this task no
+     * longer clears the flag PathGen is waiting on. */
+    if (nav_stopped_since(stop_seen) != 0U)
     {
+      stop_seen = nav_stop_snapshot();
       have_wp = 0U;
       stopped = 1U;
       motor_stop();
@@ -1198,7 +1246,7 @@ static uint8_t maze_emit_leg(const path_point_t *pts, int n)
       path_note_put_timeout();
       rtos_stats.q_path_timeout++;
       (void)osMessageQueueReset(q_path);
-      (void)osEventFlagsSet(evt_nav, APP_NAV_EVT_STOP);
+      nav_raise_stop();
       dbg_printf("[maze] Q_Path full after %d/%d points, leg abandoned\r\n", i, n);
       return 1U;
     }
@@ -1330,6 +1378,13 @@ static uint8_t maze_run_continuous(uint32_t *abandoned)
       maze_stop(MAZE_STATE_IDLE);
       return 1U;
     }
+    if (run_stop_requested() != 0U)
+    {
+      maze_cont_halt();
+      maze_stop(MAZE_STATE_IDLE);
+      dbg_printf("[maze] run stopped on request\r\n");
+      return 1U;
+    }
 
     /* 2. Edge map (only the fallback planner reads it).  Logged on change. */
     pose_get(&pose);
@@ -1430,6 +1485,12 @@ static uint8_t maze_run_continuous(uint32_t *abandoned)
       default:
         nopath = 0U;
         waited_ms = 0U;
+        /* A STOP that arrived while A* was running must win over this plan
+         * (REFACTOR A3): never emit a horizon after it. */
+        if (nav_stopped_since(run_stop_snap) != 0U)
+        {
+          break;   /* the check after the wait below ends the run */
+        }
         if ((info.changed != 0U) ||
             (osMessageQueueGetCount(q_path) < (uint32_t)MAZE_CONT_REFILL_AT))
         {
@@ -1484,8 +1545,9 @@ static uint8_t maze_run_continuous(uint32_t *abandoned)
       {
         flags = 0U;   /* timeout: the normal re-plan tick */
       }
-      if ((flags & (uint32_t)APP_NAV_EVT_STOP) != 0U)
+      if (run_stop_requested() != 0U)
       {
+        maze_cont_halt();
         maze_stop(MAZE_STATE_IDLE);
         dbg_printf("[maze] run stopped on request\r\n");
         return 1U;
@@ -1659,7 +1721,9 @@ static void maze_run(const cmd_msg_t *start)
     }
   }
 
-  (void)osEventFlagsClear(evt_nav, APP_NAV_EVT_BLOCKED | APP_NAV_EVT_LEG_DONE);
+  (void)osEventFlagsClear(evt_nav, APP_NAV_EVT_BLOCKED | APP_NAV_EVT_LEG_DONE |
+                                   APP_NAV_EVT_STOP);
+  run_stop_snap = nav_stop_snapshot();   /* STOPs from here on end this run */
   guard_block_reported = 0U;
   guard_run_owner = 1U;
   nav_run_active = 1U;
@@ -1696,6 +1760,12 @@ static void maze_run(const cmd_msg_t *start)
     {
       dbg_printf("[maze] interrupted by a new command, run ends\r\n");
       maze_stop(MAZE_STATE_IDLE);
+      break;
+    }
+    if (run_stop_requested() != 0U)
+    {
+      maze_stop(MAZE_STATE_IDLE);
+      dbg_printf("[maze] run stopped on request\r\n");
       break;
     }
 
@@ -1780,6 +1850,10 @@ static void maze_run(const cmd_msg_t *start)
      *    is consumed as the car drives, so the dashboard needs this snapshot,
      *    not the shrinking queue. */
     path_note_plan(maze_pts, (uint16_t)n);
+    if (nav_stopped_since(run_stop_snap) != 0U)
+    {
+      continue;   /* STOP arrived while planning: the loop top ends the run */
+    }
     if (maze_emit_leg(maze_pts, n) != 0U)
     {
       maze_stop(MAZE_STATE_ERROR);
@@ -1796,6 +1870,12 @@ static void maze_run(const cmd_msg_t *start)
                              (uint32_t)APP_NAV_EVT_LEG_DONE |
                              (uint32_t)APP_NAV_EVT_BLOCKED,
                              osFlagsWaitAny, MAZE_LEG_TIMEOUT_MS);
+    if (run_stop_requested() != 0U)
+    {
+      maze_stop(MAZE_STATE_IDLE);
+      dbg_printf("[maze] run stopped on request\r\n");
+      break;
+    }
 
     if ((flags & 0x80000000U) != 0U)
     {
@@ -1856,12 +1936,6 @@ static void maze_run(const cmd_msg_t *start)
                  (unsigned long)abandoned);
       osDelay(APP_PERIOD_SLOW_MS);
       continue;
-    }
-    if ((flags & (uint32_t)APP_NAV_EVT_STOP) != 0U)
-    {
-      maze_stop(MAZE_STATE_IDLE);
-      dbg_printf("[maze] run stopped on request\r\n");
-      break;
     }
 
     /* Nothing was refused and nothing stopped: LEG_DONE.  The car has just
@@ -1990,7 +2064,7 @@ static void path_task(void *argument)
       {
         dbg_printf("[nav] Q_Path full after %d/%d points, path abandoned\r\n", i, n);
         (void)osMessageQueueReset(q_path);
-        (void)osEventFlagsSet(evt_nav, APP_NAV_EVT_STOP);
+        nav_raise_stop();
       }
       else
       {
@@ -2009,7 +2083,7 @@ static void path_task(void *argument)
     else if (cmd.type == (uint8_t)CMD_TYPE_STOP)
     {
       (void)osMessageQueueReset(q_path);
-      (void)osEventFlagsSet(evt_nav, APP_NAV_EVT_STOP);
+      nav_raise_stop();
       path_note_aborted();
       /* An explicit stop ends whatever owned the guard.  The control task also
        * disarms when it runs out of waypoints, but that branch does not run if
@@ -2026,7 +2100,7 @@ static void path_task(void *argument)
        * stop first, then ask the Pose task - the only owner of the encoder
        * totals - to zero, so a torn 32-bit total cannot happen. */
       (void)osMessageQueueReset(q_path);
-      (void)osEventFlagsSet(evt_nav, APP_NAV_EVT_STOP);
+      nav_raise_stop();
       path_note_aborted();
       guard_run_owner = 0U;
       maze_guard_arm(0U);
