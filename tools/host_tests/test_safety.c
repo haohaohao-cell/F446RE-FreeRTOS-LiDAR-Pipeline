@@ -346,6 +346,34 @@ static void test_supervisor(void)
 }
 
 /* -------------------------------------------------------------------------- */
+/* REFACTOR A2 (2026-12-07): a stamp NEWER than the caller's `now` (the caller
+ * was preempted between sampling the tick and the check, and a higher-priority
+ * task stamped meanwhile) must read as fresh, not as 4.29e9 ms old. */
+static void test_newer_stamp_is_fresh(void)
+{
+  safety_init();
+  safety_arm(1U);
+  safety_tick_control(5000U);
+  safety_tick_pose(5000U);
+  safety_tick_lidar(5000U, 1U);
+  safety_tick_imu(5000U, 1U);
+  check(safety_health(4998U) == 0U, "stamps 2 ms newer than now: healthy (no wrap)");
+  check(safety_peek(4990U) == 0U, "peek with stamps 10 ms newer than now: healthy");
+  check(safety_supervise(1U, 4998U) == 0U, "supervisor at run start, newer stamps: no trip");
+  check(safety_supervise(1U, 4999U) == 0U, "supervisor during run, newer stamps: no trip");
+  /* Genuinely old stamps still trip. */
+  check((safety_peek(5000U + SAFETY_CONTROL_STALE_MS + 1U) & BIT(SAFETY_FAULT_CONTROL)) != 0U,
+        "a really old control stamp is still stale");
+  /* Tick counter wrap-around: stamp just before 2^32, now just after. */
+  safety_init();
+  safety_arm(1U);
+  safety_tick_control(0xFFFFFFF0UL);
+  safety_tick_pose(0xFFFFFFF0UL);
+  safety_tick_lidar(0xFFFFFFF0UL, 1U);
+  safety_tick_imu(0xFFFFFFF0UL, 1U);
+  check(safety_health(0x00000010UL) == 0U, "32 ms across the 2^32 tick wrap: healthy");
+}
+
 int main(void)
 {
   test_boot_and_liveness();
@@ -354,6 +382,7 @@ int main(void)
   test_battery_and_estop();
   test_text();
   test_supervisor();
+  test_newer_stamp_is_fresh();
 
   printf("\nPASS: %d checks, %d failures\n", checks, failures);
   return (failures == 0) ? 0 : 1;

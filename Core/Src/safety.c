@@ -36,6 +36,24 @@ static void safety_latch_bit(safety_fault_t fault)
   }
 }
 
+/* Age of a stamp, in ms.  REFACTOR A2 (2026-12-07): this used to be a plain
+ * `(uint32_t)(now - last)`.  A caller samples `now`, gets preempted by a
+ * higher-priority task that stamps a NEWER tick, then subtracts: the unsigned
+ * difference wraps to ~4.29e9 and reads as "stale for 49 days" - a false
+ * control-stale fault that cut the motors mid-run.  A stamp newer than `now`
+ * is simply fresh (age 0).  SAFETY_NEVER (never stamped) stays maximally old. */
+static uint32_t safety_age(uint32_t now_ms, uint32_t last_ms)
+{
+  int32_t d;
+
+  if (last_ms == SAFETY_NEVER)
+  {
+    return SAFETY_NEVER;
+  }
+  d = (int32_t)(now_ms - last_ms);
+  return (d < 0) ? 0U : (uint32_t)d;
+}
+
 void safety_init(void)
 {
   (void)memset(&s_safety, 0, sizeof(s_safety));
@@ -117,7 +135,7 @@ void safety_update_motion(int16_t rpm_l, int16_t rpm_r,
     }
     else
     {
-      s_safety.stall_ms = (uint32_t)(now_ms - s_safety.stall_since_ms);
+      s_safety.stall_ms = safety_age(now_ms, s_safety.stall_since_ms);
       if (s_safety.stall_ms >= SAFETY_STALL_MS)
       {
         safety_latch_bit(SAFETY_FAULT_STALL);
@@ -148,7 +166,7 @@ void safety_update_battery(uint16_t mv, uint32_t now_ms)
       s_safety.battery_low_active = 1U;
       s_safety.battery_low_ms = now_ms;
     }
-    else if ((uint32_t)(now_ms - s_safety.battery_low_ms) >= SAFETY_BATTERY_LOW_MS)
+    else if (safety_age(now_ms, s_safety.battery_low_ms) >= SAFETY_BATTERY_LOW_MS)
     {
       safety_latch_bit(SAFETY_FAULT_BATTERY);
     }
@@ -187,31 +205,39 @@ void safety_require_imu(uint8_t on)
   s_safety.require_imu = (on != 0U) ? 1U : 0U;
 }
 
-uint32_t safety_health(uint32_t now_ms)
+/* The live (stamp-based) part of the health mask.  One implementation for
+ * safety_health() and safety_peek(), which used to carry two copies. */
+static uint32_t safety_live_mask(uint32_t now_ms)
 {
-  uint32_t h = s_safety.latched;
-  uint32_t fresh;
+  uint32_t h = 0U;
 
   if (s_safety.armed != 0U)
   {
-    if ((uint32_t)(now_ms - s_safety.last_control_ms) > SAFETY_CONTROL_STALE_MS)
+    if (safety_age(now_ms, s_safety.last_control_ms) > SAFETY_CONTROL_STALE_MS)
     {
       h |= SAFETY_FAULT_BIT(SAFETY_FAULT_CONTROL);
     }
-    if ((uint32_t)(now_ms - s_safety.last_pose_ms) > SAFETY_POSE_STALE_MS)
+    if (safety_age(now_ms, s_safety.last_pose_ms) > SAFETY_POSE_STALE_MS)
     {
       h |= SAFETY_FAULT_BIT(SAFETY_FAULT_POSE);
     }
-    if ((uint32_t)(now_ms - s_safety.last_lidar_ms) > SAFETY_LIDAR_STALE_MS)
+    if (safety_age(now_ms, s_safety.last_lidar_ms) > SAFETY_LIDAR_STALE_MS)
     {
       h |= SAFETY_FAULT_BIT(SAFETY_FAULT_LIDAR);
     }
     if ((s_safety.require_imu != 0U) &&
-        ((uint32_t)(now_ms - s_safety.last_imu_ms) > SAFETY_IMU_STALE_MS))
+        (safety_age(now_ms, s_safety.last_imu_ms) > SAFETY_IMU_STALE_MS))
     {
       h |= SAFETY_FAULT_BIT(SAFETY_FAULT_IMU);
     }
   }
+  return h;
+}
+
+uint32_t safety_health(uint32_t now_ms)
+{
+  uint32_t h = s_safety.latched | safety_live_mask(now_ms);
+  uint32_t fresh;
 
   /* Count rising edges of LIVE faults only; latched ones were counted when they
    * latched, and counting them twice would make the log lie. */
@@ -245,29 +271,7 @@ uint8_t safety_watchdog_ok(uint32_t now_ms)
  * supervisor, which runs at 20 Hz while safety_health() is the 1 Hz logger's. */
 uint32_t safety_peek(uint32_t now_ms)
 {
-  uint32_t h = s_safety.latched;
-
-  if (s_safety.armed != 0U)
-  {
-    if ((uint32_t)(now_ms - s_safety.last_control_ms) > SAFETY_CONTROL_STALE_MS)
-    {
-      h |= SAFETY_FAULT_BIT(SAFETY_FAULT_CONTROL);
-    }
-    if ((uint32_t)(now_ms - s_safety.last_pose_ms) > SAFETY_POSE_STALE_MS)
-    {
-      h |= SAFETY_FAULT_BIT(SAFETY_FAULT_POSE);
-    }
-    if ((uint32_t)(now_ms - s_safety.last_lidar_ms) > SAFETY_LIDAR_STALE_MS)
-    {
-      h |= SAFETY_FAULT_BIT(SAFETY_FAULT_LIDAR);
-    }
-    if ((s_safety.require_imu != 0U) &&
-        ((uint32_t)(now_ms - s_safety.last_imu_ms) > SAFETY_IMU_STALE_MS))
-    {
-      h |= SAFETY_FAULT_BIT(SAFETY_FAULT_IMU);
-    }
-  }
-  return h;
+  return s_safety.latched | safety_live_mask(now_ms);
 }
 
 /* ---- supervisor (2026-12-06): state is declared at the top of the file --- */

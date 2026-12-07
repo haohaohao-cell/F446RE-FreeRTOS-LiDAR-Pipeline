@@ -73,7 +73,6 @@
 #include "astar.h"
 #include "icp.h"
 #include "sensor_filter.h"
-#include "safety.h"
 #include "ui_config.h"
 #include "menu.h"
 #include "buttons.h"
@@ -669,7 +668,6 @@ static void pid_motor_task(void *argument)
     tick += APP_PERIOD_FAST_MS;
     timing_begin(APP_TIMING_PID_MOTOR, APP_PERIOD_FAST_MS * 1000U);
     now_ms = HAL_GetTick();
-    safety_tick_control(now_ms);
 
     /* Consume the one-shot navigation notifications.
      *
@@ -954,21 +952,10 @@ static void pid_motor_task(void *argument)
     }
     nav_pivot_holds = tracker.pivot_holds;
 
-    /* ---- supervision: one motion sample per control period ---------------- *
-     * Duty is converted from CCR counts to percent here, because safety.c must
-     * stay free of board constants (it is host-tested). */
-    {
-      int16_t out_l = 0;
-      int16_t out_r = 0;
-      int16_t pct_l;
-      int16_t pct_r;
-
-      motor_get_output(&out_l, &out_r);
-      pct_l = (int16_t)(((int32_t)out_l * 100) / (int32_t)BOARD_MOTOR_PWM_PERIOD);
-      pct_r = (int16_t)(((int32_t)out_r * 100) / (int32_t)BOARD_MOTOR_PWM_PERIOD);
-      safety_update_motion(encoder_left_rpm(), encoder_right_rpm(),
-                           pct_l, pct_r, now_ms);
-    }
+    /* REFACTOR A2 (2026-12-07): the safety supervisor (safety.c) is decoupled
+     * from the running firmware at the operator's request - no stamps, no stall
+     * samples, no automatic stop.  The module and its host test stay, so it can
+     * be wired back in once it has been validated on its own. */
 
     timing_end(APP_TIMING_PID_MOTOR);
     osDelayUntil(tick);
@@ -991,11 +978,7 @@ static void imu_task(void *argument)
      * task context so the bus mutex can be held across the transfer. */
     if (osSemaphoreAcquire(sem_imu, APP_IMU_WAIT_MS) == osOK)
     {
-      int rc = imu_sample_once();
-
-      /* A failed sample is not a liveness tick: the supervision layer must be
-       * able to see "the task runs but the sensor is blind". */
-      safety_tick_imu(HAL_GetTick(), (rc == 0) ? 1U : 0U);
+      (void)imu_sample_once();   /* failures are counted inside imu.c */
     }
     else
     {
@@ -1031,7 +1014,6 @@ static void pose_task(void *argument)
     }
 
     pose_update(APP_PERIOD_FAST_MS);
-    safety_tick_pose(HAL_GetTick());
 
     timing_end(APP_TIMING_POSE);
     osDelayUntil(tick);
@@ -1070,13 +1052,6 @@ static void lidar_task(void *argument)
 
       lidar_parser_process(&desc, &result);
       result.tick = osKernelGetTickCount();
-      /* Safety timestamps all use HAL_GetTick() (TIM7).  result.tick is a
-       * KERNEL tick (SysTick), which starts ~1.2 s later because the IMU init
-       * retries before the scheduler does - mixing the two made the LiDAR look
-       * permanently stale (found on the board, 2026-12-06).  The guard and the
-       * telemetry keep using result.tick; only the health gate needs the same
-       * clock as safety_health(). */
-      safety_tick_lidar(HAL_GetTick(), 1U);
 
       if (result.parse_us > rtos_stats.max_parse_us)
       {
@@ -2376,28 +2351,8 @@ static void bt_tx_task(void *argument)
     console_poll();
     slot++;
 
-    /* ---- safety supervisor, 20 Hz (safety.h, safety_supervise) ------------
-     * A fault that appears DURING a run ends it: the same STOP 'S' performs
-     * (Q_Path cleared, PID task -> motor_stop, the run loop exits).  If the
-     * fault is the control task itself, nobody would execute that STOP, so the
-     * PWM is cut here directly - the one exception to "the PID task owns the
-     * motor", and only for the case where that owner is dead. */
-    {
-      uint8_t  active = ((nav_run_active != 0U) || (maze_guard_armed() != 0U)) ? 1U : 0U;
-      uint32_t trip = safety_supervise(active, HAL_GetTick());
-
-      if (trip != 0U)
-      {
-        (void)osMessageQueueReset(q_path);
-        (void)osEventFlagsSet(evt_nav, APP_NAV_EVT_STOP);
-        if ((trip & SAFETY_FAULT_BIT(SAFETY_FAULT_CONTROL)) != 0U)
-        {
-          motor_emergency_off();
-        }
-        dbg_printf("[safety] %s during the run -> SAFE STOP (motors off, run ended)\r\n",
-                   safety_fault_text(trip));
-      }
-    }
+    /* The 20 Hz safety supervisor that used to run here (it could end a run and
+     * cut the PWM) is decoupled - REFACTOR A2, see the note in the PID task. */
 
     /* Slot policy: odd slots carry the 10 Hz binary data frame (the PC viewer
      * depends on that rate), even slots are free, and every 20th slot - always
@@ -2756,32 +2711,10 @@ static void status_line_1hz(void)
              (unsigned long)mz.observations,
              (unsigned long)mz.no_return_bins);
 
-  /* ---- line 8: supervision (brief 5f) ---------------------------------- *
-   * h is the current fault mask (0 = healthy).  ev are the rising-edge counts
-   * of the four LIVE faults; st/bt/es are the latched EVENT faults.  A healthy
-   * line reads "h00000000 none | ev c0 p0 l0 i0 | lat st0 bt0 es0". */
-  {
-    safety_stats_t sf;
-    /* FRESH timestamp on purpose: now_ms was sampled at the top of this
-     * function, before ~40 ms of formatting/statistics.  The 10 ms tasks tick
-     * during that window, so their stamps are AHEAD of now_ms and the unsigned
-     * age underflows to a huge value - which showed up as false
-     * control/pose/imu-stale events, one per second, on the board. */
-    uint32_t h = safety_health(HAL_GetTick());
-
-    safety_get_stats(&sf);
-    dbg_printf("[1s] SAFE: h%08lx %s | ev c%lu p%lu l%lu i%lu | lat st%lu bt%lu es%lu | sup base %02lx trips %lu\r\n",
-               (unsigned long)h, safety_fault_text(h),
-               (unsigned long)sf.events[SAFETY_FAULT_CONTROL],
-               (unsigned long)sf.events[SAFETY_FAULT_POSE],
-               (unsigned long)sf.events[SAFETY_FAULT_LIDAR],
-               (unsigned long)sf.events[SAFETY_FAULT_IMU],
-               (unsigned long)sf.events[SAFETY_FAULT_STALL],
-               (unsigned long)sf.events[SAFETY_FAULT_BATTERY],
-               (unsigned long)sf.events[SAFETY_FAULT_ESTOP],
-               (unsigned long)safety_supervise_base(),
-               (unsigned long)safety_supervise_trips());
-  }
+  /* ---- line 8: supervision - decoupled (REFACTOR A2, 2026-12-07) -------- *
+   * The safety module is not fed and not consulted any more; the line stays so
+   * the 1 Hz block keeps its shape for the PC tools. */
+  dbg_printf("[1s] SAFE: off (safety supervisor decoupled)\r\n");
   {
     /* ICP: match / accept counts, mean accepted correction per step, and the
      * last ICP-minus-odometry difference.  "SHADOW" = measured, not applied. */
@@ -3384,11 +3317,8 @@ void app_rtos_init(void)
   /* The OGM is configured per maze run (maze_ogm_window -> ogm_begin); init
    * only clears the window/statistics so the 1 Hz MAP field starts as "--". */
   ogm_init();
-  /* Supervision (brief 5f).  Armed here so the four task loops only have to
-   * note their liveness; the 1 Hz logger is the single consumer of
-   * safety_health().  The IWDG itself is still OFF (see safety.h). */
-  safety_init();
-  safety_arm(1U);
+  /* Supervision (safety.c) is decoupled - REFACTOR A2: not initialised, not
+   * armed, not fed.  Re-wire deliberately when it is taken back into use. */
 
   /* Which drive frame is compiled in.  After a chassis rework (caster moved to
    * the rear, body turned 180 degrees) LEFT and RIGHT are swapped, and a wrong
