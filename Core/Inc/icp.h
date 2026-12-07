@@ -39,11 +39,12 @@
  * returns a rejection instead, which is the honest answer.  Matching against
  * the OGM is a later refinement, not this prototype.
  *
- * INTEGRATION STATUS (honest): the module is host-tested but is NOT yet called
- * from the Pose task.  Wiring it in needs a second scan buffer and a 100 ms
- * trigger in the LiDAR task, and that must be measured on the board first
- * (R12: >3 ms or a deeper Q_Lidar is the abort condition).  Until then the
- * firmware pose is still pure dead reckoning.
+ * INTEGRATION STATUS (2026-12-06): wired into the LiDAR task through
+ * icp_track_step() every APP_ICP_PERIOD_MS.  Default SHADOW mode: it matches
+ * and reports (1 Hz ICP line) but does not touch the pose; the console key
+ * 'j' switches the correction on (pose_correct()).  The shadow default keeps
+ * the proven dead-reckoning runs unchanged until the correction has been
+ * validated on the field.
  * -------------------------------------------------------------------------- */
 
 #ifndef ICP_H
@@ -171,5 +172,41 @@ float icp_angle_diff_deg(float a_deg, float b_deg);
 
 const char *icp_status_text(icp_status_t s);
 const char *icp_fuse_text(icp_fuse_t f);
+
+/* ========================================================================== */
+/* Tracker (firmware integration, 2026-12-06)                                 */
+/* ========================================================================== */
+/* Consecutive-scan matcher with the odometry as seed.  Call once per ICP
+ * period with the current 360-bin scan and the odometry pose at that moment.
+ * Returns the fusion decision; for BLEND / SNAP, *corr is what to ADD to the
+ * pose (pose frame, mm / deg).  `apply` tells the tracker whether the caller
+ * will actually apply it (it then chains from the corrected pose); in shadow
+ * mode (apply = 0) it chains from plain odometry, so its numbers measure the
+ * odometry error per interval without changing anything.
+ * LiDAR task only: the clouds are static. */
+typedef struct
+{
+  uint32_t     runs;           /* matches attempted                          */
+  uint32_t     matched;        /* icp_match() == ICP_OK                      */
+  uint32_t     match_rejected;
+  uint32_t     fuse_rejected;  /* matched, but outside the fusion gates      */
+  uint32_t     accepted;       /* BLEND or SNAP                              */
+  uint32_t     applied;        /* accepted while apply was on                */
+  uint32_t     too_few;        /* scan had < ICP_MIN_POINTS points           */
+  float        sum_abs_mm;     /* sum of |correction| over accepted steps    */
+  float        sum_abs_deg;
+  float        last_dx_mm;     /* ICP - odometry, last matched step          */
+  float        last_dy_mm;
+  float        last_dth_deg;
+  icp_result_t last;
+  uint8_t      last_fuse;      /* icp_fuse_t                                 */
+} icp_track_stats_t;
+
+void       icp_track_reset(void);
+icp_fuse_t icp_track_step(const uint16_t *dist_mm, const uint32_t *age_ms,
+                          const uint8_t *has_return, uint8_t lidar_cw,
+                          const icp_pose_t *odom, uint8_t apply,
+                          icp_pose_t *corr);
+void       icp_track_get_stats(icp_track_stats_t *out);
 
 #endif /* ICP_H */

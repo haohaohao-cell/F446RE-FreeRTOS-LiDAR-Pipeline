@@ -23,6 +23,12 @@
 
 #include "ogm.h"
 
+/* The Debug build is -O0 for the whole project; the planner files are the
+ * hot path of every 200 ms re-plan, so they are optimised on their own
+ * (astar.c, ogm.c, path_smooth.c, maze.c).  Breakpoints here may skip lines. */
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC optimize ("O2")
+#endif
 /* ========================================================================== */
 /* Work arrays (D10: 8.0 KB total, counted in README section 9)               */
 /* ========================================================================== */
@@ -133,6 +139,28 @@ uint8_t astar_grid_unknown(const astar_grid_t *g, uint16_t col, uint16_t row)
   return ((g->unknown[idx >> 3] & (uint8_t)(1U << (idx & 7U))) != 0U) ? 1U : 0U;
 }
 
+/* Bit sets over the OGM, one row of OGM_MAX_COLS bits each (3 words).
+ *   s_dil_h  occupied cell within +-ASTAR_INFLATE_OGM_CELLS in the same row
+ *   s_free   the cell itself is OGM_FREE
+ * Static (2 x 960 B), PathGen task only, like the rest of this file. */
+#define ASTAR_OGM_WORDS  ((OGM_MAX_COLS + 31U) / 32U)
+static uint32_t s_dil_h[OGM_MAX_ROWS][ASTAR_OGM_WORDS];
+static uint32_t s_free[OGM_MAX_ROWS][ASTAR_OGM_WORDS];
+
+static uint8_t astar_bit(const uint32_t *row, int32_t c)
+{
+  return ((row[(uint32_t)c >> 5] >> ((uint32_t)c & 31U)) & 1UL) != 0UL ? 1U : 0U;
+}
+
+/* SAME RESULT AS THE ORIGINAL 8x8 SCAN, ~15x LESS WORK (2026-12-06).
+ * A planning cell (c, r) covers OGM cells oc0..oc0+1 x or0..or0+1 and is
+ * blocked when an occupied OGM cell lies in [oc0-3, oc0+4] x [or0-3, or0+4].
+ * That window is separable: dilate every OGM row horizontally by +-3 once
+ * (sliding count, one ogm_row() per row), then OR the 8 dilated rows of the
+ * window and test the two columns.  The old loop called ogm_cell_state() 64
+ * times per planning cell - ~100 000 calls per re-plan, which at -O0 on the
+ * F446 was most of the measured 0.36-0.53 s.  test_astar.c checks the two
+ * against each other cell by cell. */
 int astar_grid_from_ogm(astar_grid_t *g)
 {
   const ogm_window_t *w;
@@ -140,13 +168,15 @@ int astar_grid_from_ogm(astar_grid_t *g)
   uint16_t pr;
   uint16_t c;
   uint16_t r;
+  const int32_t R = (int32_t)ASTAR_INFLATE_OGM_CELLS;
 
   if ((g == NULL) || (ogm_valid() == 0U))
   {
     return ASTAR_ERR_GRID;
   }
   w = ogm_get_window();
-  if ((w->cols == 0U) || (w->rows == 0U))
+  if ((w->cols == 0U) || (w->rows == 0U) ||
+      (w->cols > OGM_MAX_COLS) || (w->rows > OGM_MAX_ROWS))
   {
     return ASTAR_ERR_GRID;
   }
@@ -164,65 +194,96 @@ int astar_grid_from_ogm(astar_grid_t *g)
     return ASTAR_ERR_GRID;
   }
 
+  /* 1. Per OGM row: free bits, and occupied dilated +-R along the row. */
+  for (r = 0U; r < w->rows; r++)
+  {
+    const int8_t *row = ogm_row(r);
+    uint8_t  occ[OGM_MAX_COLS];
+    int32_t  cnt = 0;
+    int32_t  cc;
+
+    (void)memset(s_dil_h[r], 0, sizeof(s_dil_h[r]));
+    (void)memset(s_free[r], 0, sizeof(s_free[r]));
+    if (row == NULL)
+    {
+      continue;
+    }
+    for (cc = 0; cc < (int32_t)w->cols; cc++)
+    {
+      occ[cc] = (row[cc] >= (int8_t)OGM_OCC_LOGODDS) ? 1U : 0U;
+      if (row[cc] <= (int8_t)OGM_FREE_LOGODDS)
+      {
+        s_free[r][(uint32_t)cc >> 5] |= (1UL << ((uint32_t)cc & 31U));
+      }
+    }
+    /* Sliding window [cc-R, cc+R]: prime with [0, R-1]. */
+    for (cc = 0; (cc < R) && (cc < (int32_t)w->cols); cc++)
+    {
+      cnt += (int32_t)occ[cc];
+    }
+    for (cc = 0; cc < (int32_t)w->cols; cc++)
+    {
+      if ((cc + R) < (int32_t)w->cols)
+      {
+        cnt += (int32_t)occ[cc + R];
+      }
+      if ((cc - R - 1) >= 0)
+      {
+        cnt -= (int32_t)occ[cc - R - 1];
+      }
+      if (cnt > 0)
+      {
+        s_dil_h[r][(uint32_t)cc >> 5] |= (1UL << ((uint32_t)cc & 31U));
+      }
+    }
+  }
+
+  /* 2. Per planning row: OR the dilated rows [or0-R, or0+1+R], then decide. */
   for (r = 0U; r < pr; r++)
   {
+    uint32_t vert[ASTAR_OGM_WORDS];
+    int32_t  or0 = (int32_t)r * 2;
+    int32_t  oy;
+    uint32_t k;
+
+    for (k = 0U; k < ASTAR_OGM_WORDS; k++)
+    {
+      vert[k] = 0UL;
+    }
+    for (oy = or0 - R; oy <= (or0 + 1 + R); oy++)
+    {
+      if ((oy < 0) || (oy >= (int32_t)w->rows))
+      {
+        continue;
+      }
+      for (k = 0U; k < ASTAR_OGM_WORDS; k++)
+      {
+        vert[k] |= s_dil_h[oy][k];
+      }
+    }
+
     for (c = 0U; c < pc; c++)
     {
       int32_t oc0 = (int32_t)c * 2;
-      int32_t or0 = (int32_t)r * 2;
-      int32_t ox;
-      int32_t oy;
-      uint8_t blocked = 0U;
+      uint8_t blocked;
       uint8_t unknown = 0U;
-      uint8_t all_free = 1U;
 
-      /* Inflation: any occupied OGM cell within the radius of the 2x2 block. */
-      for (oy = -(int32_t)ASTAR_INFLATE_OGM_CELLS; oy <= (1 + (int32_t)ASTAR_INFLATE_OGM_CELLS); oy++)
+      blocked = astar_bit(vert, oc0);
+      if ((oc0 + 1) < (int32_t)w->cols)
       {
-        for (ox = -(int32_t)ASTAR_INFLATE_OGM_CELLS; ox <= (1 + (int32_t)ASTAR_INFLATE_OGM_CELLS); ox++)
-        {
-          int32_t tc = oc0 + ox;
-          int32_t tr = or0 + oy;
-
-          if ((tc < 0) || (tr < 0) || (tc >= (int32_t)w->cols) || (tr >= (int32_t)w->rows))
-          {
-            continue;
-          }
-          if (ogm_cell_state((uint16_t)tc, (uint16_t)tr) == OGM_OCCUPIED)
-          {
-            blocked = 1U;
-          }
-        }
+        blocked |= astar_bit(vert, oc0 + 1);
       }
-
       if (blocked == 0U)
       {
         /* The cell's own 2x2 footprint decides free vs unknown.  A footprint
          * with one OGM cell outside the window is not fully known. */
-        for (oy = 0; oy <= 1; oy++)
-        {
-          for (ox = 0; ox <= 1; ox++)
-          {
-            int32_t tc = oc0 + ox;
-            int32_t tr = or0 + oy;
-
-            if ((tc >= (int32_t)w->cols) || (tr >= (int32_t)w->rows))
-            {
-              all_free = 0U;
-              continue;
-            }
-            if (ogm_cell_state((uint16_t)tc, (uint16_t)tr) != OGM_FREE)
-            {
-              all_free = 0U;
-            }
-          }
-        }
-        if (all_free == 0U)
+        if (((oc0 + 1) >= (int32_t)w->cols) || ((or0 + 1) >= (int32_t)w->rows) ||
+            (astar_bit(s_free[or0], oc0) == 0U) || (astar_bit(s_free[or0], oc0 + 1) == 0U) ||
+            (astar_bit(s_free[or0 + 1], oc0) == 0U) || (astar_bit(s_free[or0 + 1], oc0 + 1) == 0U))
         {
           unknown = 1U;
         }
       }
-
       (void)astar_grid_set(g, c, r, blocked, unknown);
     }
   }

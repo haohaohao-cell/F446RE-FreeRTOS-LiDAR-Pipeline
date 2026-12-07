@@ -21,6 +21,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "motor.h"
 #include "app.h"
 #include "app_rtos.h"
 /* USER CODE END Includes */
@@ -399,6 +400,7 @@ void Error_Handler(void)
   /* USER CODE BEGIN Error_Handler_Debug */
   /* User can add his own implementation to report the HAL error return state */
   __disable_irq();
+  motor_emergency_off();   /* never leave the last PWM duty driving the car */
   while (1)
   {
   }

@@ -278,6 +278,135 @@ static void test_lpf(void)
 }
 
 /* -------------------------------------------------------------------------- */
+/* Gyro Z filter: median-3 spike rejection + ZUPT bias tracking (B5)          */
+/* -------------------------------------------------------------------------- */
+#define T_LSB  16.4f   /* +-2000 dps range; any positive scale works here */
+#define T_DT   0.01f   /* 100 Hz IMU task */
+
+static int16_t dps_to_raw(float dps)
+{
+  float r = dps * T_LSB;
+  return (int16_t)((r >= 0.0f) ? (r + 0.5f) : (r - 0.5f));
+}
+
+static void test_gyro(void)
+{
+  gyro_filter_t f;
+  float y;
+  int i;
+
+  /* Bad arguments are harmless. */
+  check(gyro_filter_step(NULL, 100, T_LSB, 0U, T_DT) == 0.0f, "gyro: NULL filter -> 0");
+  gyro_filter_init(&f, 0.0f);
+  check(gyro_filter_step(&f, 100, 0.0f, 0U, T_DT) == 0.0f, "gyro: zero scale -> 0");
+
+  /* Pass-through before three samples exist, bias subtracted. */
+  gyro_filter_init(&f, 1.0f);
+  y = gyro_filter_step(&f, dps_to_raw(11.0f), T_LSB, 0U, T_DT);
+  check(fabsf(y - 10.0f) < 0.05f, "gyro: first sample passes, bias removed");
+
+  /* A steady turn is reproduced exactly (median of equal samples). */
+  gyro_filter_init(&f, 0.0f);
+  for (i = 0; i < 10; i++)
+  {
+    y = gyro_filter_step(&f, dps_to_raw(90.0f), T_LSB, 0U, T_DT);
+  }
+  check(fabsf(y - 90.0f) < 0.05f, "gyro: steady 90 dps turn is kept");
+  check(f.spikes == 0U, "gyro: a steady signal has no spikes");
+
+  /* One corrupted read of +1800 dps while driving straight is removed. */
+  {
+    float heading = 0.0f;
+    float heading_raw = 0.0f;
+
+    gyro_filter_init(&f, 0.0f);
+    for (i = 0; i < 50; i++)
+    {
+      int16_t raw = (i == 25) ? dps_to_raw(1800.0f) : 0;
+
+      heading += gyro_filter_step(&f, raw, T_LSB, 0U, T_DT) * T_DT;
+      heading_raw += ((float)raw / T_LSB) * T_DT;
+    }
+    printf("gyro: single spike -> heading error %.2f deg filtered, %.2f deg raw\n",
+           (double)heading, (double)heading_raw);
+    check(fabsf(heading) < 0.01f, "gyro: a single-sample spike does not reach the heading");
+    check(heading_raw > 17.0f, "gyro: (reference) unfiltered spike costs ~18 deg");
+    check(f.spikes >= 1U, "gyro: the spike is counted");
+  }
+
+  /* A real step into a turn is delayed by at most one sample, not lost. */
+  gyro_filter_init(&f, 0.0f);
+  (void)gyro_filter_step(&f, 0, T_LSB, 0U, T_DT);
+  (void)gyro_filter_step(&f, 0, T_LSB, 0U, T_DT);
+  y = gyro_filter_step(&f, dps_to_raw(60.0f), T_LSB, 0U, T_DT);
+  check(fabsf(y) < 0.05f, "gyro: step edge held for one sample");
+  y = gyro_filter_step(&f, dps_to_raw(60.0f), T_LSB, 0U, T_DT);
+  check(fabsf(y - 60.0f) < 0.05f, "gyro: step passes on the second sample");
+
+  /* ZUPT: parked with a residual bias of 0.5 dps.  Before GYRO_STILL_MS the
+   * rate is integrated; after, the output is exactly 0 and the bias follows. */
+  {
+    float heading = 0.0f;
+    int   n_before = (int)(GYRO_STILL_MS / 10U);
+
+    gyro_filter_init(&f, 0.0f);
+    for (i = 0; i < n_before - 2; i++)
+    {
+      y = gyro_filter_step(&f, dps_to_raw(0.5f), T_LSB, 1U, T_DT);
+    }
+    check(f.still == 0U, "gyro: ZUPT waits for GYRO_STILL_MS");
+    check(fabsf(y - 0.5f) < 0.05f, "gyro: before ZUPT the residual is integrated");
+
+    gyro_filter_init(&f, 0.0f);
+    for (i = 0; i < 6000; i++)   /* 60 s parked */
+    {
+      heading += gyro_filter_step(&f, dps_to_raw(0.5f), T_LSB, 1U, T_DT) * T_DT;
+    }
+    printf("gyro: 60 s parked with 0.5 dps bias -> drift %.3f deg (raw would be 30 deg), bias %.3f\n",
+           (double)heading, (double)f.bias_dps);
+    check(f.still == 1U, "gyro: ZUPT active while parked");
+    check(heading < 0.3f, "gyro: parked drift bounded by the ZUPT window");
+    check(fabsf(f.bias_dps - 0.5f) < 0.02f, "gyro: bias converges to the parked rate");
+    check(f.zupt_samples > 5000U, "gyro: ZUPT samples counted");
+
+    /* Bias step is capped: one sample can never move it more than the cap. */
+    {
+      float before = f.bias_dps;
+
+      (void)gyro_filter_step(&f, dps_to_raw(1.9f), T_LSB, 1U, T_DT);
+      check(fabsf(f.bias_dps - before) <= GYRO_BIAS_STEP_MAX + 1e-6f, "gyro: bias step is capped");
+    }
+  }
+
+  /* A slow turn while DRIVING is never absorbed into the bias. */
+  {
+    float heading = 0.0f;
+
+    gyro_filter_init(&f, 0.0f);
+    for (i = 0; i < 1000; i++)   /* 10 s at 1 dps, wheels moving */
+    {
+      heading += gyro_filter_step(&f, dps_to_raw(1.0f), T_LSB, 0U, T_DT) * T_DT;
+    }
+    /* Expected value uses the QUANTISED rate: 1 dps * 16.4 LSB rounds to 16
+     * counts = 0.9756 dps, so 10 s integrates to 9.76 deg, not 10. */
+    check(fabsf(heading - ((float)dps_to_raw(1.0f) / T_LSB) * 10.0f) < 0.05f,
+          "gyro: slow turn while driving is integrated");
+    check(f.bias_dps == 0.0f, "gyro: bias untouched while the wheels move");
+    check(f.zupt_samples == 0U, "gyro: no ZUPT while driving");
+  }
+
+  /* Wheels still but the gyro sees a real rotation (car pushed/turned by hand,
+   * or a pivot the encoders missed): above GYRO_STILL_DPS it is not zeroed. */
+  gyro_filter_init(&f, 0.0f);
+  for (i = 0; i < 200; i++)
+  {
+    y = gyro_filter_step(&f, dps_to_raw(5.0f), T_LSB, 1U, T_DT);
+  }
+  check(fabsf(y - 5.0f) < 0.05f, "gyro: a real rotation above the still band is kept");
+  check(f.still == 0U, "gyro: no ZUPT above GYRO_STILL_DPS");
+}
+
+/* -------------------------------------------------------------------------- */
 int main(void)
 {
   test_clean();
@@ -289,6 +418,7 @@ int main(void)
   test_idempotent();
   test_median();
   test_lpf();
+  test_gyro();
 
   printf("\nPASS: %d checks, %d failures\n", checks, failures);
   return (failures == 0) ? 0 : 1;

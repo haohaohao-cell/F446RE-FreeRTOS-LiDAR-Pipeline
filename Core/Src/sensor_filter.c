@@ -216,3 +216,75 @@ float lpf_step(lpf_t *f, float x)
   f->y += f->alpha * (x - f->y);
   return f->y;
 }
+
+/* ========================================================================== */
+/* Gyro Z filter (see sensor_filter.h)                                        */
+/* ========================================================================== */
+static int16_t gyro_median3(int16_t a, int16_t b, int16_t c)
+{
+  if (a > b) { int16_t t = a; a = b; b = t; }
+  if (b > c) { int16_t t = b; b = c; c = t; }
+  if (a > b) { int16_t t = a; a = b; b = t; }
+  return b;
+}
+
+void gyro_filter_init(gyro_filter_t *f, float bias_dps)
+{
+  if (f == NULL)
+  {
+    return;
+  }
+  (void)memset(f, 0, sizeof(*f));
+  f->bias_dps = bias_dps;
+}
+
+float gyro_filter_step(gyro_filter_t *f, int16_t raw, float lsb_per_dps,
+                       uint8_t wheels_still, float dt_s)
+{
+  int16_t m;
+  float   meas;
+  float   rate;
+
+  if ((f == NULL) || (lsb_per_dps <= 0.0f))
+  {
+    return 0.0f;
+  }
+  f->hist[0] = f->hist[1];
+  f->hist[1] = f->hist[2];
+  f->hist[2] = raw;
+  if (f->n < 3U)
+  {
+    f->n++;
+  }
+  /* Until three samples exist the median is undefined: pass through. */
+  m = (f->n < 3U) ? raw : gyro_median3(f->hist[0], f->hist[1], f->hist[2]);
+  if (m != raw)
+  {
+    f->spikes++;
+  }
+  meas = (float)m / lsb_per_dps;
+  rate = meas - f->bias_dps;
+
+  if ((wheels_still != 0U) && (rate < GYRO_STILL_DPS) && (rate > -GYRO_STILL_DPS))
+  {
+    f->still_s += (dt_s > 0.0f) ? dt_s : 0.0f;
+  }
+  else
+  {
+    f->still_s = 0.0f;
+  }
+
+  if (f->still_s >= ((float)GYRO_STILL_MS / 1000.0f))
+  {
+    float step = GYRO_BIAS_GAIN * (meas - f->bias_dps);
+
+    if (step > GYRO_BIAS_STEP_MAX)  { step = GYRO_BIAS_STEP_MAX; }
+    if (step < -GYRO_BIAS_STEP_MAX) { step = -GYRO_BIAS_STEP_MAX; }
+    f->bias_dps += step;
+    f->still = 1U;
+    f->zupt_samples++;
+    return 0.0f;   /* known still: nothing to integrate */
+  }
+  f->still = 0U;
+  return rate;
+}

@@ -1,3 +1,21 @@
+/* =============================================================================
+ * 【中文导读】encoder.c —— 编码器测速（TIM1/TIM8 硬件正交解码）
+ *
+ * 不占用 CPU 去数脉冲：把定时器配成"编码器模式 3"，硬件自己按 A/B 两相的
+ * 上下沿做 4 倍频计数（x4 解码），CPU 每个周期只读一次 CNT 差值。
+ *   11 线编码器 x 30 减速比 x 4 倍频 = 1320 counts/轮子转一圈
+ * 于是   rpm = (Δcounts / 周期ms) * 1000 / 1320 * 60
+ *
+ * 三个关键点：
+ *   1. 16 位计数器会回绕：用 (int16_t)(now - last) 直接做有符号减法，
+ *      回绕自然被处理掉（补码减法的性质），不需要 if 判断。
+ *   2. 硬件输入滤波 IC1F/IC2F 设成 1111（fDTS/32, N=8，约 3 µs）。原来的
+ *      190 ns 太短，电机电刷噪声会被当成真实边沿——实测右轮"反转 265 rpm"
+ *      其实全是噪声，这一条是本文件最重要的硬件经验。
+ *   3. 速度再做一阶低通（alpha=0.45）后才交给 PID，抑制 10 ms 窗口内的
+ *      量化跳动；滤波越重越平滑，但相位滞后越大，PID 会更难稳。
+ * ========================================================================== */
+
 #include "encoder.h"
 #include "board_pins.h"
 #include "main.h"
@@ -136,6 +154,7 @@ static int16_t read_delta(encoder_ch_t *ch, uint32_t period_ms)
   int16_t  raw_delta;
   int16_t  signed_delta;
 
+  /* 第一次采样只建立基准：上电时 CNT 是任意值，直接当增量会得到一个巨大的假速度。 */
   if (ch->primed == 0U)
   {
     /* First sample after a zero: the counter may be anywhere, so take the
@@ -145,6 +164,9 @@ static int16_t read_delta(encoder_ch_t *ch, uint32_t period_ms)
     return 0;
   }
 
+  /* 这里就是 16 位回绕的全部处理：两个 uint16 相减再强转 int16，
+   * 只要两次采样之间走过不到半圈（±32767 counts），结果就是真实增量。
+   * 10 ms 内轮子不可能转过半圈（1320 counts/rev），所以这个前提成立。 */
   raw_delta    = (int16_t)(now - (uint16_t)ch->last_count);
   ch->last_count = (int16_t)now;
   signed_delta = (int16_t)(raw_delta * ch->forward_sign);
@@ -153,10 +175,13 @@ static int16_t read_delta(encoder_ch_t *ch, uint32_t period_ms)
 
   if (period_ms != 0U)
   {
+    /* counts/ms -> RPM 的换算：先换成每分钟的计数( *60000/period )，
+     * 再除以每转计数 1320。60000 = 1000 ms * 60 s。 */
     /* counts/ms -> RPM:  (delta / period_ms) * 1000 / 1320 * 60 */
     float scale = 60000.0f / ((float)period_ms * BOARD_ENC_COUNTS_PER_REV);
     float inst  = (float)signed_delta * scale;
 
+    /* 一阶低通：y = y + alpha*(x - y)。alpha 越大越跟手、越小越平滑。 */
     ch->filtered = clamp_f(ch->filtered + (ENCODER_FILTER_ALPHA *
                                            (inst - ch->filtered)),
                            -32768.0f, 32767.0f);

@@ -1,3 +1,22 @@
+/* =============================================================================
+ * 【中文导读】pose.c —— 里程计：编码器算位移，陀螺算朝向
+ *
+ * 输出的位姿是 (x_mm, y_mm, heading_deg)：
+ *   - 位置：左右轮增量取平均，乘"每计数多少毫米"再分解到 x/y；
+ *   - 朝向：优先用陀螺（MPU-6500 的 Z 轴角速度积分），陀螺失效时退回
+ *           "左右轮差 / 轮距"的差速运动学。
+ *
+ * 为什么位置用轮子、朝向却优先用陀螺（这是差速底盘的关键取舍）：
+ *   轮式里程计对"打滑"和"两轮直径不等"极其敏感，朝向误差会随时间无界累积；
+ *   陀螺测的是绝对角速度，短时间内不漂（这里上电做了零偏标定，实测 0.05°/s），
+ *   所以用它做朝向基准，轮子只负责"走了多远"。
+ *
+ * 坐标系约定（最容易搞错、也最值得记的一点）：
+ *   导航约定 +y 是车头朝前，而上电时车头朝向 +y 对应数学角 90°，
+ *   所以 pose_init() 里 heading_deg 初值是 90，不是 0。全工程只有这一处
+ *   做这个转换（POSE_IMU_TO_NAV_DEG），改错它车就会"横着走"。
+ * ========================================================================== */
+
 /* -----------------------------------------------------------------------------
  * pose.c - odometry from TIM1/TIM8 counts + gyro heading.
  *
@@ -36,6 +55,15 @@
 
 static pose_t      s_pose;
 static pose_stats_t s_stats;
+static uint8_t     s_resync_pending;   /* wheels bridged a clipped gyro stretch */
+
+/* ICP correction (pose_correct): requested by the LiDAR task, applied by the
+ * Pose task at the start of its next update, under the same lock. */
+static float       s_head_off_deg;     /* accumulated heading correction       */
+static float       s_corr_x;
+static float       s_corr_y;
+static float       s_corr_th;
+static uint8_t     s_corr_pending;
 
 static void pose_lock(void)
 {
@@ -73,6 +101,12 @@ void pose_reset(void)
   s_pose.heading_deg = 90.0f;
   s_pose.v_mm_s = 0.0f;
   s_pose.w_dps = 0.0f;
+  s_resync_pending = 0U;
+  s_head_off_deg = 0.0f;   /* the gyro is re-zeroed below: no offset either */
+  s_corr_pending = 0U;
+  s_corr_x = 0.0f;
+  s_corr_y = 0.0f;
+  s_corr_th = 0.0f;
   pose_unlock();
 
   encoder_zero();
@@ -92,25 +126,84 @@ void pose_update(uint32_t period_ms)
   uint32_t period = (period_ms < POSE_MIN_PERIOD_MS) ? POSE_MIN_PERIOD_MS : period_ms;
 
   (void)encoder_sample(period, &d_left, &d_right);
+  /* Hint for the gyro's zero-velocity bias tracking: no encoder count on
+   * either wheel this period means the car is not driving. */
+  imu_set_wheels_still(((d_left == 0) && (d_right == 0)) ? 1U : 0U);
 
+  /* 轮子走过的毫米数：计数 * 每计数毫米数（周长/每转计数）。 */
   dl_mm = (float)d_left * BOARD_MM_PER_COUNT;
   dr_mm = (float)d_right * BOARD_MM_PER_COUNT;
   dt_s = (float)period / 1000.0f;
 
   pose_lock();
+  /* A correction requested by the ICP tracker (pose_correct) is applied here,
+   * inside the owner's own update, so x/y/heading change in one step.  The
+   * heading part is kept as an offset on top of the gyro, because the gyro
+   * branch below ASSIGNS the heading every period and would otherwise undo it
+   * on the next cycle. */
+  if (s_corr_pending != 0U)
+  {
+    s_pose.x_mm += s_corr_x;
+    s_pose.y_mm += s_corr_y;
+    s_pose.heading_deg += s_corr_th;
+    s_head_off_deg += s_corr_th;
+    while (s_head_off_deg > 180.0f)  { s_head_off_deg -= 360.0f; }
+    while (s_head_off_deg < -180.0f) { s_head_off_deg += 360.0f; }
+    s_corr_x = 0.0f;
+    s_corr_y = 0.0f;
+    s_corr_th = 0.0f;
+    s_corr_pending = 0U;
+    s_stats.corrections++;
+  }
+  /* 车体中心速度 = 两轮平均速度（差速底盘的运动学）。 */
   s_pose.v_mm_s = ((dl_mm + dr_mm) * 0.5f) / dt_s;
 
   imu_get(&imu);
-  if (imu.valid != 0U)
+  if ((imu.valid != 0U) && (imu.saturated == 0U) && (s_resync_pending != 0U))
   {
+    /* The gyro is back in range after a clipped stretch that pose bridged with
+     * the wheels: hand the bridged heading to the IMU so the two agree.  The
+     * IMU applies it on ITS next sample, so keep bridging until the gyro
+     * heading actually matches (or 5 periods, whichever first) - otherwise the
+     * pose would snap back to the under-counted value for one period. */
+    float want = s_pose.heading_deg;
+    float diff = (imu.heading_deg + POSE_IMU_TO_NAV_DEG + s_head_off_deg) - want;
+
+    while (diff > 180.0f)  { diff -= 360.0f; }
+    while (diff < -180.0f) { diff += 360.0f; }
+    dtheta_deg = ((dr_mm - dl_mm) / BOARD_TRACK_WIDTH_MM) * POSE_DEG_PER_RAD;
+    s_pose.heading_deg += dtheta_deg;
+    s_pose.heading_src = 1U;
+    if ((s_resync_pending == 1U) || ((diff > 2.0f) || (diff < -2.0f)))
+    {
+      imu_set_heading(s_pose.heading_deg - POSE_IMU_TO_NAV_DEG - s_head_off_deg);
+    }
+    if (((diff <= 2.0f) && (diff >= -2.0f) && (s_resync_pending > 1U)) ||
+        (s_resync_pending >= 6U))
+    {
+      s_resync_pending = 0U;
+    }
+    else
+    {
+      s_resync_pending++;
+    }
+  }
+  else if ((imu.valid != 0U) && (imu.saturated == 0U))
+  {
+    /* 陀螺给的是"相对上电时刻"的绝对角度，所以这里直接赋值而不是累加——
+     * 这正是朝向不随时间漂的原因。+90° 把"陀螺零点=车头方向"换算成
+     * 位姿系的数学角（+x 为 0°）。 */
     /* Gyro heading is absolute (relative to boot), so it is assigned directly
      * rather than integrated - that is why no drift accumulates here.  The
      * offset converts "gyro zero = car forward" into the pose frame. */
-    float gyro_nav = imu.heading_deg + POSE_IMU_TO_NAV_DEG;
+    float gyro_nav = imu.heading_deg + POSE_IMU_TO_NAV_DEG + s_head_off_deg;
 
+    /* 角度都归一到 (-180, 180]，后面所有"角度差"的比较才安全。 */
     while (gyro_nav > 180.0f)  { gyro_nav -= 360.0f; }
     while (gyro_nav < -180.0f) { gyro_nav += 360.0f; }
 
+    /* 本周期转过的角度，同样要处理跨 ±180° 的回绕（例如 179° -> -179°，
+     * 真实只转了 -2°，不能算成 -358°）。 */
     dtheta_deg = gyro_nav - s_pose.heading_deg;
     while (dtheta_deg > 180.0f)  { dtheta_deg -= 360.0f; }
     while (dtheta_deg < -180.0f) { dtheta_deg += 360.0f; }
@@ -120,15 +213,29 @@ void pose_update(uint32_t period_ms)
   }
   else
   {
+    /* 陀螺不可用时的退路：差速运动学 Δθ = (右轮 - 左轮)/轮距。
+     * 注意这里会累积漂移，但"能退化"比"卡住不动"好，统计里也会记 imu_missing。 */
     /* Fallback: the wheel difference over the track width. */
     dtheta_deg = ((dr_mm - dl_mm) / BOARD_TRACK_WIDTH_MM) * POSE_DEG_PER_RAD;
     s_pose.heading_deg += dtheta_deg;
     s_pose.heading_src = 1U;
-    s_stats.imu_missing++;
+    if ((imu.valid != 0U) && (imu.saturated != 0U))
+    {
+      /* Gyro clipped: the wheels carry the heading until it is back. */
+      s_resync_pending = 1U;
+      s_stats.gyro_saturated++;
+    }
+    else
+    {
+      s_stats.imu_missing++;
+    }
   }
   while (s_pose.heading_deg > 180.0f)  { s_pose.heading_deg -= 360.0f; }
   while (s_pose.heading_deg < -180.0f) { s_pose.heading_deg += 360.0f; }
 
+  /* 一阶欧拉积分：用本周期的朝向把位移分解到 x/y。
+   * 10 ms 周期、速度不超过约 300 mm/s 时，单步只走 3 mm，
+   * 一阶近似带来的误差远小于轮子打滑，没必要上二阶。 */
   heading_rad = s_pose.heading_deg * POSE_RAD_PER_DEG;
   s_pose.x_mm += s_pose.v_mm_s * dt_s * cosf(heading_rad);
   s_pose.y_mm += s_pose.v_mm_s * dt_s * sinf(heading_rad);
@@ -152,6 +259,16 @@ void pose_get(pose_t *out)
   }
   pose_lock();
   memcpy(out, &s_pose, sizeof(*out));
+  pose_unlock();
+}
+
+void pose_correct(float dx_mm, float dy_mm, float dtheta_deg)
+{
+  pose_lock();
+  s_corr_x += dx_mm;
+  s_corr_y += dy_mm;
+  s_corr_th += dtheta_deg;
+  s_corr_pending = 1U;
   pose_unlock();
 }
 

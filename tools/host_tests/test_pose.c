@@ -33,6 +33,10 @@ int32_t encoder_right_total(void) { return 0; }
 
 void imu_get(imu_sample_t *out) { *out = stub_imu; }
 void imu_reset_heading(void) { stub_imu.heading_deg = 0.0f; }
+static float stub_set_heading = -999.0f;
+void imu_set_heading(float deg) { stub_set_heading = deg; stub_imu.heading_deg = deg; }
+static uint8_t stub_wheels_still = 0xFFU;
+void imu_set_wheels_still(uint8_t still) { stub_wheels_still = still; }
 
 /* ---- helpers ------------------------------------------------------------- */
 static int failures;
@@ -125,6 +129,63 @@ int main(void)
   /* Heading wraps and stays in (-180, 180]. */
   pose_reset();
   stub_imu.valid = 1U;
+  {
+    /* Gyro clipped (2026-12-06 field loss of control): the wheels must carry
+     * the heading, and when the gyro comes back the IMU is re-synced to the
+     * bridged heading instead of snapping back to its under-counted value. */
+    float h_before;
+    float h_bridge;
+
+    stub_imu.heading_deg = 0.0f;
+    stub_imu.saturated = 0U;
+    step(1, 0, 0);
+    pose_get(&p);
+    h_before = p.heading_deg;
+    stub_imu.saturated = 1U;
+    stub_imu.heading_deg = 5.0f;          /* the clipped gyro under-counts */
+    step(5, -100, 100);                    /* CCW in place, wheels say a lot */
+    pose_get(&p);
+    h_bridge = p.heading_deg;
+    printf("saturated bridge: %.2f -> %.2f\n", h_before, h_bridge);
+    check(p.heading_src == 1U, "saturated gyro: heading comes from the wheels");
+    check(h_bridge - h_before > 20.0f, "saturated gyro: the wheel-bridged turn is counted");
+    stub_imu.saturated = 0U;
+    stub_set_heading = -999.0f;
+    step(1, 0, 0);
+    pose_get(&p);
+    check(fabsf(stub_set_heading - (h_bridge - 90.0f)) < 0.5f,
+          "gyro back in range: IMU re-synced to the bridged heading");
+    check(fabsf(p.heading_deg - h_bridge) < 0.5f, "re-sync does not jump the pose heading");
+    step(3, 0, 0);
+    pose_get(&p);
+    check(fabsf(p.heading_deg - h_bridge) < 0.5f && p.heading_src == 0U,
+          "after re-sync the gyro drives the heading again, without a jump");
+    /* A slow IMU: the re-sync is not applied before pose looks again. */
+    pose_reset();
+    stub_imu.heading_deg = 0.0f;
+    stub_imu.saturated = 1U;
+    step(5, -100, 100);
+    pose_get(&p);
+    h_bridge = p.heading_deg;
+    stub_imu.saturated = 0U;
+    stub_imu.heading_deg = 3.0f;           /* stale: the IMU has not applied it */
+    {
+      /* The stub applies imu_set_heading immediately; emulate a slow IMU by
+       * overwriting it back for one period. */
+      stub_dl = 0;
+      stub_dr = 0;
+      stub_tick += 10U;
+      pose_update(10U);
+      stub_imu.heading_deg = 3.0f;
+      stub_tick += 10U;
+      pose_update(10U);
+    }
+    pose_get(&p);
+    check(fabsf(p.heading_deg - h_bridge) < 0.5f,
+          "slow IMU re-sync: the pose keeps the bridged heading, no snap-back");
+  }
+  pose_reset();
+  stub_imu.valid = 1U;
   stub_imu.heading_deg = 170.0f;
   step(1, 0, 0);
   pose_get(&p);
@@ -146,6 +207,52 @@ int main(void)
     pose_update(0U);
     pose_get(&p);
     check(isfinite(p.v_mm_s) && isfinite(p.x_mm), "zero period does not produce inf/nan");
+  }
+
+  /* Wheels-still hint for the gyro ZUPT. */
+  step(1, 0, 0);
+  check(stub_wheels_still == 1U, "no encoder counts -> wheels still");
+  step(1, 3, 0);
+  check(stub_wheels_still == 0U, "one wheel moving -> not still");
+  step(1, -2, 2);
+  check(stub_wheels_still == 0U, "pivot -> not still");
+
+  /* pose_correct (ICP): applied by the next update, and the heading part
+   * survives the gyro branch, which ASSIGNS the heading every period. */
+  {
+    pose_stats_t ps0;
+    pose_stats_t ps1;
+    pose_t before;
+
+    stub_imu.valid = 1U;
+    stub_imu.saturated = 0U;
+    stub_imu.heading_deg = 0.0f;
+    pose_reset();
+    step(2, 0, 0);
+    pose_get(&before);
+    pose_get_stats(&ps0);
+    pose_correct(12.0f, -7.0f, 3.0f);
+    pose_get(&p);
+    check(p.x_mm == before.x_mm, "pose_correct only queues; the Pose task applies it");
+    step(1, 0, 0);
+    pose_get(&p);
+    pose_get_stats(&ps1);
+    check(fabsf(p.x_mm - (before.x_mm + 12.0f)) < 0.01f &&
+          fabsf(p.y_mm - (before.y_mm - 7.0f)) < 0.01f, "pose_correct moves x/y");
+    check(fabsf(p.heading_deg - 93.0f) < 0.01f, "pose_correct turns the heading");
+    check(ps1.corrections == ps0.corrections + 1U, "correction counted");
+    step(20, 0, 0);
+    pose_get(&p);
+    check(fabsf(p.heading_deg - 93.0f) < 0.01f, "heading correction is kept against the gyro");
+    stub_imu.heading_deg = 10.0f;     /* the gyro then turns 10 deg */
+    step(1, 0, 0);
+    pose_get(&p);
+    check(fabsf(p.heading_deg - 103.0f) < 0.01f, "later gyro rotation adds on top of the correction");
+    pose_reset();
+    stub_imu.heading_deg = 0.0f;
+    step(1, 0, 0);
+    pose_get(&p);
+    check(fabsf(p.heading_deg - 90.0f) < 0.01f, "pose_reset drops the correction offset");
   }
 
   printf("\n%d checks, %d failures\n", checks, failures);

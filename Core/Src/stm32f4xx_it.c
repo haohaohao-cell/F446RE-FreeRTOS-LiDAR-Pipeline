@@ -24,6 +24,7 @@
 /* USER CODE BEGIN Includes */
 #include "bt_rx.h"
 #include "log.h"
+#include "motor.h"   /* motor_emergency_off(): every fault handler kills the PWM first */
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -76,7 +77,7 @@ extern UART_HandleTypeDef huart3;
 void NMI_Handler(void)
 {
   /* USER CODE BEGIN NonMaskableInt_IRQn 0 */
-
+  motor_emergency_off();
   /* USER CODE END NonMaskableInt_IRQn 0 */
   /* USER CODE BEGIN NonMaskableInt_IRQn 1 */
    while (1)
@@ -91,7 +92,9 @@ void NMI_Handler(void)
 void HardFault_Handler(void)
 {
   /* USER CODE BEGIN HardFault_IRQn 0 */
-
+  /* The CPU is about to spin here for ever; without this the last PWM duty
+   * keeps the car driving (field safety, 2026-12-06). */
+  motor_emergency_off();
   /* USER CODE END HardFault_IRQn 0 */
   while (1)
   {
@@ -106,7 +109,7 @@ void HardFault_Handler(void)
 void MemManage_Handler(void)
 {
   /* USER CODE BEGIN MemoryManagement_IRQn 0 */
-
+  motor_emergency_off();
   /* USER CODE END MemoryManagement_IRQn 0 */
   while (1)
   {
@@ -121,7 +124,7 @@ void MemManage_Handler(void)
 void BusFault_Handler(void)
 {
   /* USER CODE BEGIN BusFault_IRQn 0 */
-
+  motor_emergency_off();
   /* USER CODE END BusFault_IRQn 0 */
   while (1)
   {
@@ -136,7 +139,7 @@ void BusFault_Handler(void)
 void UsageFault_Handler(void)
 {
   /* USER CODE BEGIN UsageFault_IRQn 0 */
-
+  motor_emergency_off();
   /* USER CODE END UsageFault_IRQn 0 */
   while (1)
   {

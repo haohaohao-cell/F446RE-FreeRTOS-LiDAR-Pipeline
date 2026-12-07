@@ -47,6 +47,10 @@ from PIL import Image, ImageDraw, ImageTk
 SYNC = b"\xAA\x55"
 TYPE_DATA = 0x01
 TYPE_STATS = 0x02
+TYPE_NAV = 0x03
+# NAV payload (Core/Inc/telemetry.h): u32, 12 x i16, 4 x u8/i8, 5 x u16, 4 x u8
+NAV_FMT = "<I12hBBBb5H4B"
+NAV_FIXED = struct.calcsize(NAV_FMT)   # 46
 N_POINTS = 360
 BAUD = 115200
 
@@ -113,6 +117,13 @@ class Telemetry:
         self.new_data = False
         self.flags = 0
         self.bypass = False
+        # NAV frame (type 0x03): latest values + mirrored firmware log lines.
+        self.nav: dict = {}
+        self.nav_frames = 0
+        self.new_nav = False
+        self.log_lines: deque = deque(maxlen=2000)
+        self.log_total = 0
+        self._log_buf = ""
 
     @property
     def heading(self) -> float:
@@ -148,6 +159,44 @@ class Telemetry:
                 self._data(payload)
             elif ftype == TYPE_STATS:
                 self._stats(payload)
+            elif ftype == TYPE_NAV:
+                self._nav(payload)
+
+    def _nav(self, payload: bytes) -> None:
+        """NAV frame (telemetry.h, 2026-12-06): diagnosis values + log text."""
+        if len(payload) < NAV_FIXED + 1:
+            return
+        v = struct.unpack_from(NAV_FMT, payload, 0)
+        keys = ("t_ms", "x", "y", "h_cdeg", "gz_ddps", "v", "w_ddps",
+                "tgt_l", "tgt_r", "fb_l", "fb_r", "pwm_l", "pwm_r",
+                "state", "planner", "flags", "guard",
+                "plan_us", "plan_us_max", "gyro_sat", "windup", "pivot_holds",
+                "q_path", "goal_col", "goal_row", "scale_pct")
+        d = dict(zip(keys, v))
+        d["h"] = d.pop("h_cdeg") / 100.0
+        d["gz"] = d.pop("gz_ddps") / 10.0
+        d["w"] = d.pop("w_ddps") / 10.0
+        d["state"] = chr(d["state"]) if 32 <= d["state"] < 127 else "?"
+        d["planner"] = chr(d["planner"]) if 32 <= d["planner"] < 127 else "?"
+        fl = d["flags"]
+        d["bypass"] = bool(fl & 0x01)
+        d["gyro_clip"] = bool(fl & 0x02)
+        d["heading_wheels"] = bool(fl & 0x04)
+        d["guard_armed"] = bool(fl & 0x08)
+        d["run"] = bool(fl & 0x10)
+        self.nav = d
+        self.nav_frames += 1
+        self.new_nav = True
+        n = payload[NAV_FIXED]
+        if n:
+            text = payload[NAV_FIXED + 1:NAV_FIXED + 1 + n].decode("ascii", "replace")
+            self._log_buf += text
+            while "\n" in self._log_buf:
+                line, _, self._log_buf = self._log_buf.partition("\n")
+                line = line.strip()
+                if line:
+                    self.log_lines.append(line)
+                    self.log_total += 1
 
     def _data(self, payload: bytes) -> None:
         if len(payload) < 10 + 2 * N_POINTS:
@@ -269,7 +318,27 @@ class SimSource:
             x ^= byte
         head = SYNC + bytes((TYPE_DATA, len(payload) & 0xFF, (len(payload) >> 8) & 0xFF))
         self.n += 1
-        return head + payload + bytes((x,))
+        out = head + payload + bytes((x,))
+        out += self._nav_frame(t, hx, hy, heading)
+        return out
+
+    def _nav_frame(self, t: float, hx: float, hy: float, heading: float) -> bytes:
+        """A synthetic NAV frame (type 0x03) so the web page's diagnosis card
+        and log panel can be checked without the car."""
+        log = b""
+        if self.n % 30 == 1:
+            log = f"[cont] path {40 + self.n % 7} pts, {int(3000 - (t * 50) % 3000)} mm left | sim\n".encode()
+        rpm = 70
+        nav = struct.pack(NAV_FMT, int(t * 1000) & 0xFFFFFFFF, int(hx), int(hy),
+                          int(((heading + 180) % 360 - 180) * 100), 250, 240, 250,
+                          rpm, rpm, rpm - 2, rpm + 1, 600, 610,
+                          ord("R"), ord("C"), 0x10, 0,
+                          1800, 4200, 0, 3, 1, 12, 5, 1, 100)
+        payload = nav + bytes((len(log),)) + log
+        x = TYPE_NAV ^ (len(payload) & 0xFF) ^ ((len(payload) >> 8) & 0xFF)
+        for byte in payload:
+            x ^= byte
+        return SYNC + bytes((TYPE_NAV, len(payload) & 0xFF, (len(payload) >> 8) & 0xFF)) + payload + bytes((x,))
 
 
 sim_clock: dict[str, float] = {}

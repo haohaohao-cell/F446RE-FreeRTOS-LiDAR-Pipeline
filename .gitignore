@@ -24,6 +24,7 @@ build/
 
 # ---- runtime logs produced by tools/*.cmd -------------------------------
 tools/logs/
+pc_app/web_dash_run.log*
 
 # ---- host unit-test binaries (tools/host_tests, see its README) ---------
 tools/host_tests/*.exe

@@ -57,6 +57,14 @@
 #include <math.h>
 #include <string.h>
 
+/* Planner hot path (observation + every 200 ms re-plan): optimised even in the
+ * -O0 Debug build.  Breakpoints in this file may skip lines. */
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC optimize ("O2")
+#endif
+
+/* Collision-gate tuning lives in maze.h (MAZE_GUARD_*); the host closed loop
+ * sweeps it with -D, hence #ifndef there. */
 #define MAZE_RAD_PER_DEG  0.01745329251994329577
 #define MAZE_DEG_PER_RAD  57.29577951308232088
 
@@ -70,7 +78,7 @@ static const int8_t MAZE_DIR_N[4] = { 1, 0, -1, 0 };
  * counter-clockwise.  MAZE_LIDAR_CW = 1 feeds bin b to the guard as bin
  * (360 - b) and rotates observations by -b degrees; if a scan with a known
  * object on the left ends up on the right, this constant is the whole fix. */
-#define MAZE_LIDAR_CW      1
+#define MAZE_LIDAR_CW      ((int)MAZE_LIDAR_CW_FLAG)
 
 /* ========================================================================== */
 /* internal state                                                             */
@@ -87,9 +95,10 @@ typedef struct
 static maze_int_t  s_maze;
 static maze_stats_t s_stats;
 
-/* Decision D3: 0 = flood_nav (default), 1 = A* on the OGM.  Only the PathGen
- * task writes it, so no lock is needed for the read inside maze_plan_leg. */
-static uint8_t s_astar_planner;
+/* Planner mode, MAZE_PLANNER_* (maze.h section 7).  Default since 2026-12-06:
+ * continuous.  Only the PathGen task reads it while planning; the console
+ * writes one byte. */
+static uint8_t s_astar_planner = (uint8_t)MAZE_PLANNER_CONT;
 
 /* ========================================================================== */
 /* small helpers                                                              */
@@ -395,6 +404,61 @@ static void maze_edge_put(flood_nav_cell_t cell, unsigned int d,
                     (uint8_t)(((uint8_t)edge & 3U) << shift));
 }
 
+/* ---- sticky walls (2026-12-06) --------------------------------------------
+ * Every edge that has ever been recorded WALL, one bit per (row, direction,
+ * column) - uint32_t so all 32 columns fit.  Painted into the continuous
+ * planner's A* grid on every plan (maze_cont_paint_walls); see maze.h,
+ * "CONFIRMED WALLS ARE PERMANENT".  Unlike s_edge_bits, a later OPEN vote does
+ * NOT clear a bit here: only a traversal or a forgotten map does. */
+static uint32_t s_wall_sticky[FLOOD_NAV_MAX_ROWS][4];
+static uint32_t s_wall_sticky_n;
+/* Set while maze_abandon_leg() writes its walls: a guard veto is weaker
+ * evidence than a scan (it may be a box, or a whole cell sealed after
+ * MAZE_FAIL_LIMIT refusals, including the edge the car came in by), so it
+ * steers flood_nav but is not made permanent in the A* grid. */
+static uint8_t  s_sticky_off;
+
+static uint8_t maze_sticky_get(flood_nav_cell_t cell, unsigned int d)
+{
+  if (maze_edge_slot_valid(cell, d) == 0U)
+  {
+    return 0U;
+  }
+  return ((s_wall_sticky[cell.row - 1U][d] & (1UL << (cell.col - 1U))) != 0UL) ? 1U : 0U;
+}
+
+static void maze_sticky_put(flood_nav_cell_t cell, unsigned int d, uint8_t on)
+{
+  uint32_t bit;
+
+  if (maze_edge_slot_valid(cell, d) == 0U)
+  {
+    return;
+  }
+  bit = 1UL << (cell.col - 1U);
+  if (on != 0U)
+  {
+    if ((s_wall_sticky[cell.row - 1U][d] & bit) == 0UL)
+    {
+      s_wall_sticky_n++;
+    }
+    s_wall_sticky[cell.row - 1U][d] |= bit;
+  }
+  else
+  {
+    if ((s_wall_sticky[cell.row - 1U][d] & bit) != 0UL)
+    {
+      s_wall_sticky_n--;
+    }
+    s_wall_sticky[cell.row - 1U][d] &= ~bit;
+  }
+}
+
+uint32_t maze_sticky_walls(void)
+{
+  return s_wall_sticky_n;
+}
+
 /* One confirmed edge: the planner, and the copy that survives the next init.
  * flood_nav_observe() mirrors an edge to its neighbour (its own invariant), so
  * the copy mirrors too - that is what makes a replay idempotent. */
@@ -408,11 +472,24 @@ static flood_nav_result_t maze_map_observe(flood_nav_cell_t cell,
   if (result == FLOOD_NAV_READY)
   {
     flood_nav_cell_t neighbour;
+    uint8_t has_neighbour = maze_neighbor(cell, d, &neighbour);
 
     maze_edge_put(cell, d, edge);
-    if (maze_neighbor(cell, d, &neighbour) != 0U)
+    if (has_neighbour != 0U)
     {
       maze_edge_put(neighbour, (d + 2U) & 3U, edge);
+    }
+    /* Sticky: a WALL is remembered for the A* grid even if a later vote says
+     * OPEN.  A traversed edge is never made sticky - the chassis went through
+     * it, which outranks any scan (same rule as the observers). */
+    if ((edge == FLOOD_NAV_WALL) && (s_sticky_off == 0U) &&
+        (maze_traversed_marked(cell, d) == 0U))
+    {
+      maze_sticky_put(cell, d, 1U);
+      if (has_neighbour != 0U)
+      {
+        maze_sticky_put(neighbour, (d + 2U) & 3U, 1U);
+      }
     }
   }
   return result;
@@ -465,6 +542,8 @@ void maze_forget_map(void)
   memset(s_edge_bits, 0, sizeof(s_edge_bits));
   s_edge_known = 0U;
   memset(s_traversed_edge, 0, sizeof(s_traversed_edge));
+  memset(s_wall_sticky, 0, sizeof(s_wall_sticky));
+  s_wall_sticky_n = 0U;
   memset(s_cell_fail, 0, sizeof(s_cell_fail));
   s_last_valid = 0U;
 }
@@ -658,6 +737,8 @@ static void maze_seed_field(void)
 /* ========================================================================== */
 /* public: lifecycle                                                          */
 /* ========================================================================== */
+static void maze_cont_forget(void);   /* continuous-mode section below */
+
 void maze_init(void)
 {
   memset(&s_maze, 0, sizeof(s_maze));
@@ -730,6 +811,7 @@ int maze_begin(const flood_nav_config_t *cfg)
   s_stats.map_carried = ((keep != 0U) && (s_edge_known > 0U)) ? 1U : 0U;
   s_stats.map_inherited_edges = s_edge_known;
 
+  maze_cont_forget();   /* a tabu point belongs to the run that set it */
   maze_seed_field();
   return 0;
 }
@@ -752,6 +834,9 @@ void maze_note_traversed(void)
   }
   maze_traversed_mark(s_last_cell, s_last_dir);
   maze_traversed_mark(neighbour, (s_last_dir + 2U) & 3U);
+  /* Driven through: whatever made it sticky was wrong. */
+  maze_sticky_put(s_last_cell, s_last_dir, 0U);
+  maze_sticky_put(neighbour, (s_last_dir + 2U) & 3U, 0U);
   (void)maze_map_observe(s_last_cell, s_last_dir, FLOOD_NAV_OPEN);
   (void)maze_map_observe(neighbour, (s_last_dir + 2U) & 3U, FLOOD_NAV_OPEN);
 }
@@ -878,7 +963,7 @@ static uint8_t maze_plan_leg_astar(const pose_t *pose, const flood_nav_cell_t *c
     pts[i].x_mm = (int16_t)apts[i].x_mm;
     pts[i].y_mm = (int16_t)apts[i].y_mm;
     pts[i].flags = (i + 1U == n) ? (uint8_t)PATH_FLAG_FINAL : 0U;
-    pts[i].reserved = 0U;
+    pts[i].v_cap = 0U;
     pts[i].index = i;
   }
 
@@ -908,12 +993,647 @@ static uint8_t maze_plan_leg_astar(const pose_t *pose, const flood_nav_cell_t *c
 
 void maze_set_planner(uint8_t astar_on)
 {
-  s_astar_planner = (astar_on != 0U) ? 1U : 0U;
+  s_astar_planner = (astar_on > MAZE_PLANNER_CONT) ? (uint8_t)MAZE_PLANNER_CONT : astar_on;
 }
 
 uint8_t maze_planner(void)
 {
   return s_astar_planner;
+}
+
+uint8_t maze_planner_letter(void)
+{
+  switch (s_astar_planner)
+  {
+    case MAZE_PLANNER_FLOOD: return (uint8_t)'F';
+    case MAZE_PLANNER_ASTAR: return (uint8_t)'A';
+    default:                 return (uint8_t)'C';
+  }
+}
+
+/* ========================================================================== */
+/* continuous mode (maze.h section 7)                                         */
+/* ========================================================================== */
+/* All of it is PathGen-only state, like flood_nav's.  Static: ~4 KB together
+ * with path_smooth's work array, none of it on the 1.5 KB PathGen stack. */
+static astar_grid_t      s_cgrid;
+static astar_point_t     s_capts[MAZE_CONT_ASTAR_POINTS];
+static psm_point_t       s_cpath[PSM_MAX_POINTS];   /* the path the car is on */
+static psm_point_t       s_ctmp[PSM_MAX_POINTS];    /* a fresh candidate      */
+static uint16_t          s_cn;
+static uint16_t          s_cidx;
+static uint8_t           s_cvalid;
+static uint8_t           s_cgoal_end;
+static float             s_cscale = 1.0f;
+static maze_cont_stats_t s_cstats;
+
+/* Debounce / tabu state (maze.h, "DEBOUNCE WHEN THE KEPT PATH IS BLOCKED"). */
+static uint8_t           s_cflip;        /* consecutive reversal plans       */
+static uint8_t           s_ctabu_left;   /* plans the tabu point stays active*/
+static float             s_ctabu_x;
+static float             s_ctabu_y;
+
+static void maze_cont_forget(void)
+{
+  s_cflip = 0U;
+  s_ctabu_left = 0U;
+}
+
+/* Distance from (px, py) to the segment (ax, ay)-(bx, by). */
+static float maze_seg_dist(float px, float py, float ax, float ay, float bx, float by)
+{
+  float vx = bx - ax;
+  float vy = by - ay;
+  float l2 = (vx * vx) + (vy * vy);
+  float t = 0.0f;
+  float dx;
+  float dy;
+
+  if (l2 > 0.0f)
+  {
+    t = (((px - ax) * vx) + ((py - ay) * vy)) / l2;
+    t = (t < 0.0f) ? 0.0f : ((t > 1.0f) ? 1.0f : t);
+  }
+  dx = px - (ax + (t * vx));
+  dy = py - (ay + (t * vy));
+  return sqrtf((dx * dx) + (dy * dy));
+}
+
+/* Paint one segment (pose frame) into the grid as a capsule: MAZE_WALL_PAINT_MM
+ * everywhere, only MAZE_WALL_CORE_MM within MAZE_WALL_NEAR_CAR_MM of the car. */
+static void maze_paint_segment(astar_grid_t *g, float ax, float ay, float bx, float by,
+                               float car_x, float car_y)
+{
+  const float r = MAZE_WALL_PAINT_MM;
+  float lo_x = ((ax < bx) ? ax : bx) - r;
+  float hi_x = ((ax > bx) ? ax : bx) + r;
+  float lo_y = ((ay < by) ? ay : by) - r;
+  float hi_y = ((ay > by) ? ay : by) + r;
+  int32_t c0 = (int32_t)floorf((lo_x - (float)g->min_x_mm) / (float)ASTAR_PLAN_MM);
+  int32_t c1 = (int32_t)floorf((hi_x - (float)g->min_x_mm) / (float)ASTAR_PLAN_MM);
+  int32_t r0 = (int32_t)floorf((lo_y - (float)g->min_y_mm) / (float)ASTAR_PLAN_MM);
+  int32_t r1 = (int32_t)floorf((hi_y - (float)g->min_y_mm) / (float)ASTAR_PLAN_MM);
+  int32_t c;
+  int32_t rr;
+
+  if (c0 < 0) { c0 = 0; }
+  if (r0 < 0) { r0 = 0; }
+  if (c1 >= (int32_t)g->cols) { c1 = (int32_t)g->cols - 1; }
+  if (r1 >= (int32_t)g->rows) { r1 = (int32_t)g->rows - 1; }
+
+  for (rr = r0; rr <= r1; rr++)
+  {
+    for (c = c0; c <= c1; c++)
+    {
+      float cx = (float)g->min_x_mm + ((float)c * (float)ASTAR_PLAN_MM) + (0.5f * (float)ASTAR_PLAN_MM);
+      float cy = (float)g->min_y_mm + ((float)rr * (float)ASTAR_PLAN_MM) + (0.5f * (float)ASTAR_PLAN_MM);
+      float d = maze_seg_dist(cx, cy, ax, ay, bx, by);
+      float ex = cx - car_x;
+      float ey = cy - car_y;
+      float lim = (((ex * ex) + (ey * ey)) < (MAZE_WALL_NEAR_CAR_MM * MAZE_WALL_NEAR_CAR_MM))
+                  ? MAZE_WALL_CORE_MM : r;
+
+      if (d <= lim)
+      {
+        (void)astar_grid_set(g, (uint16_t)c, (uint16_t)rr, 1U,
+                             astar_grid_unknown(g, (uint16_t)c, (uint16_t)rr));
+      }
+    }
+  }
+}
+
+/* Every sticky WALL edge, whole length and both corners, into the A* grid.
+ * Returns the number of edges painted.  Each edge is stored on both sides, so
+ * SOUTH/WEST are skipped when the neighbour's NORTH/EAST bit covers them. */
+static uint16_t maze_cont_paint_walls(astar_grid_t *g, float car_x, float car_y)
+{
+  float cell_mm = (float)s_maze.cfg.cell_mm;
+  float half = 0.5f * cell_mm;
+  uint16_t painted = 0U;
+  uint16_t row;
+  uint16_t col;
+
+  if (s_wall_sticky_n == 0U)
+  {
+    return 0U;
+  }
+  for (row = 1U; row <= s_maze.cfg.rows; row++)
+  {
+    for (col = 1U; col <= s_maze.cfg.cols; col++)
+    {
+      flood_nav_cell_t cell;
+      unsigned int d;
+
+      cell.col = col;
+      cell.row = row;
+      for (d = 0U; d < 4U; d++)
+      {
+        flood_nav_cell_t nb;
+        float ne = (float)MAZE_DIR_E[d];
+        float nn = (float)MAZE_DIR_N[d];
+        float mx;
+        float my;
+        float ax;
+        float ay;
+        float bx;
+        float by;
+
+        if (maze_sticky_get(cell, d) == 0U)
+        {
+          continue;
+        }
+        if (((d == (unsigned int)FLOOD_NAV_SOUTH) || (d == (unsigned int)FLOOD_NAV_WEST)) &&
+            (maze_neighbor(cell, d, &nb) != 0U) &&
+            (maze_sticky_get(nb, (d + 2U) & 3U) != 0U))
+        {
+          continue;   /* painted from the other side */
+        }
+        mx = (((float)col - (float)s_maze.cfg.start.col) * cell_mm) + (half * ne);
+        my = (((float)s_maze.cfg.start.row - (float)row) * cell_mm) + (half * nn);
+        /* tangent = (nn, -ne); the segment runs corner to corner */
+        maze_map_to_pose(mx + (half * nn), my - (half * ne), &ax, &ay);
+        maze_map_to_pose(mx - (half * nn), my + (half * ne), &bx, &by);
+        maze_paint_segment(g, ax, ay, bx, by, car_x, car_y);
+        painted++;
+      }
+    }
+  }
+  return painted;
+}
+
+/* Unit direction of a path from point `from`: towards the first point at least
+ * MAZE_CONT_DIR_PROBE_MM away from (x, y) (or the last point).  0 if the path
+ * never leaves the car. */
+static uint8_t maze_path_dir(const psm_point_t *p, uint16_t n, uint16_t from,
+                             float x, float y, float *ux, float *uy)
+{
+  uint16_t i;
+  float dx = 0.0f;
+  float dy = 0.0f;
+  float len;
+
+  for (i = from; i < n; i++)
+  {
+    dx = (float)p[i].x_mm - x;
+    dy = (float)p[i].y_mm - y;
+    if (((dx * dx) + (dy * dy)) >= (MAZE_CONT_DIR_PROBE_MM * MAZE_CONT_DIR_PROBE_MM))
+    {
+      break;
+    }
+  }
+  len = sqrtf((dx * dx) + (dy * dy));
+  if (len < 1.0f)
+  {
+    return 0U;
+  }
+  *ux = dx / len;
+  *uy = dy / len;
+  return 1U;
+}
+
+static uint8_t maze_grid_blocked_xy(const astar_grid_t *g, float x, float y)
+{
+  float fc = (x - (float)g->min_x_mm) / (float)ASTAR_PLAN_MM;
+  float fr = (y - (float)g->min_y_mm) / (float)ASTAR_PLAN_MM;
+
+  if ((fc < 0.0f) || (fr < 0.0f))
+  {
+    return 1U;
+  }
+  return astar_grid_blocked(g, (uint16_t)fc, (uint16_t)fr);
+}
+
+/* Where the kept path is blocked: its first point outside PSM_EXEMPT_MM of the
+ * car that lies in a blocked cell.  Falls back to the path point
+ * MAZE_CONT_TABU_RADIUS_MM ahead (the sampling of psm_cost is finer than the
+ * 60 mm path points, so the blocked sample may sit between two of them). */
+static void maze_block_point(const astar_grid_t *g, const psm_point_t *p, uint16_t n,
+                             uint16_t from, float x, float y, float *bx, float *by)
+{
+  uint16_t i;
+  uint16_t ahead = from;
+
+  for (i = from; i < n; i++)
+  {
+    float dx = (float)p[i].x_mm - x;
+    float dy = (float)p[i].y_mm - y;
+    float d2 = (dx * dx) + (dy * dy);
+
+    if ((ahead == from) && (d2 >= (MAZE_CONT_TABU_RADIUS_MM * MAZE_CONT_TABU_RADIUS_MM)))
+    {
+      ahead = i;
+    }
+    if ((d2 > (PSM_EXEMPT_MM * PSM_EXEMPT_MM)) && (maze_grid_blocked_xy(g, (float)p[i].x_mm, (float)p[i].y_mm) != 0U))
+    {
+      *bx = (float)p[i].x_mm;
+      *by = (float)p[i].y_mm;
+      return;
+    }
+  }
+  if (ahead >= n)
+  {
+    ahead = (n > 0U) ? (uint16_t)(n - 1U) : 0U;
+  }
+  *bx = (float)p[ahead].x_mm;
+  *by = (float)p[ahead].y_mm;
+}
+
+/* Does the path pass within MAZE_CONT_TABU_RADIUS_MM of the tabu point? */
+static uint8_t maze_path_hits_tabu(const psm_point_t *p, uint16_t n)
+{
+  uint16_t i;
+
+  for (i = 0U; i < n; i++)
+  {
+    float dx = (float)p[i].x_mm - s_ctabu_x;
+    float dy = (float)p[i].y_mm - s_ctabu_y;
+
+    if (((dx * dx) + (dy * dy)) <= (MAZE_CONT_TABU_RADIUS_MM * MAZE_CONT_TABU_RADIUS_MM))
+    {
+      return 1U;
+    }
+  }
+  return 0U;
+}
+
+void maze_cont_set_speed_scale(float scale)
+{
+  s_cscale = (scale < 0.1f) ? 0.1f : ((scale > 1.0f) ? 1.0f : scale);
+}
+
+void maze_cont_reset(void)
+{
+  s_cvalid = 0U;
+  s_cn = 0U;
+  s_cidx = 0U;
+  s_cgoal_end = 0U;
+  s_cflip = 0U;      /* the tabu point survives: a veto is not a new run */
+}
+
+uint16_t maze_cont_path(const psm_point_t **pts)
+{
+  if (pts != NULL)
+  {
+    *pts = s_cpath;
+  }
+  return (s_cvalid != 0U) ? s_cn : 0U;
+}
+
+void maze_cont_get_stats(maze_cont_stats_t *out)
+{
+  if (out != NULL)
+  {
+    *out = s_cstats;
+  }
+}
+
+void maze_cont_note_refused(void)
+{
+  s_cstats.refused++;
+}
+
+/* Move the end of a smoothed path so the BODY centre (45 mm ahead of the
+ * axle) ends on the goal centre.  The approach direction is taken from the
+ * path itself over its last ~150 mm - that is the heading the car will have
+ * when it gets there.  Points that would now lie past the new end are
+ * dropped.  Returns the new point count (>= 1). */
+static uint16_t maze_cont_pull_back(psm_point_t *p, uint16_t n)
+{
+  float gx;
+  float gy;
+  float dx = 0.0f;
+  float dy = 0.0f;
+  float len;
+  float tx;
+  float ty;
+  int32_t k;
+
+  if (n < 2U)
+  {
+    return n;
+  }
+  gx = (float)p[n - 1U].x_mm;
+  gy = (float)p[n - 1U].y_mm;
+  for (k = (int32_t)n - 2; k >= 0; k--)
+  {
+    dx = gx - (float)p[k].x_mm;
+    dy = gy - (float)p[k].y_mm;
+    if (((dx * dx) + (dy * dy)) >= (150.0f * 150.0f))
+    {
+      break;
+    }
+  }
+  len = sqrtf((dx * dx) + (dy * dy));
+  if (len <= MAZE_CENTER_FORWARD_MM)
+  {
+    return n;   /* the whole path is shorter than the offset: leave it */
+  }
+  dx /= len;
+  dy /= len;
+  tx = gx - (MAZE_CENTER_FORWARD_MM * dx);
+  ty = gy - (MAZE_CENTER_FORWARD_MM * dy);
+
+  /* Drop every point at or beyond the new target along the approach. */
+  while (n > 1U)
+  {
+    float ax = (float)p[n - 2U].x_mm - tx;
+    float ay = (float)p[n - 2U].y_mm - ty;
+
+    if (((ax * dx) + (ay * dy)) < -5.0f)
+    {
+      break;
+    }
+    n--;
+  }
+  p[n - 1U].x_mm = (int16_t)lroundf(tx);
+  p[n - 1U].y_mm = (int16_t)lroundf(ty);
+  return n;
+}
+
+maze_cont_result_t maze_plan_continuous(const pose_t *pose, path_point_t *pts,
+                                        uint16_t cap, uint16_t *n,
+                                        maze_cont_info_t *info)
+{
+  maze_cont_info_t inf;
+  flood_nav_cell_t cell;
+  float            east;
+  float            north;
+  float            gx = 0.0f;
+  float            gy = 0.0f;
+  float            px;
+  float            py;
+  uint32_t         cost_kept = PSM_COST_BLOCKED;
+  uint32_t         cost_new = PSM_COST_BLOCKED;
+  uint16_t         an = 0U;
+  astar_stats_t    ast;
+  astar_result_t   ar;
+  int              nn = 0;
+  uint8_t          new_goal_end = 0U;
+  uint8_t          adopt = 0U;
+
+  memset(&inf, 0, sizeof(inf));
+  inf.astar = (int32_t)ASTAR_ERR_GRID;
+  if (n != NULL)
+  {
+    *n = 0U;
+  }
+  if ((pose == NULL) || (pts == NULL) || (n == NULL) || (cap == 0U) ||
+      (s_maze.initialized == 0U))
+  {
+    return MAZE_CONT_ERROR;
+  }
+  if ((ogm_valid() == 0U) || (maze_goal_point(&gx, &gy) != 0))
+  {
+    return MAZE_CONT_FALLBACK;
+  }
+
+  maze_pose_to_map(pose, &east, &north);
+  if (maze_cell_of(east, north, &cell) == 0U)
+  {
+    return MAZE_CONT_ERROR;   /* dead reckoning left the field */
+  }
+
+  /* Arrived: the same rule as the leg mode, on the BODY centre. */
+  if ((cell.col == s_maze.cfg.goal.col) && (cell.row == s_maze.cfg.goal.row) &&
+      (maze_at_goal_center(pose) != 0U))
+  {
+    if (info != NULL)
+    {
+      *info = inf;
+    }
+    return (maze_stopped(pose) != 0U) ? MAZE_CONT_FINISHED : MAZE_CONT_WAIT;
+  }
+
+  if (astar_grid_from_ogm(&s_cgrid) != 0)
+  {
+    return MAZE_CONT_FALLBACK;
+  }
+  px = pose->x_mm;
+  py = pose->y_mm;
+
+  /* Confirmed walls, permanently (maze.h): the OGM may have lost them, the
+   * edge map has not. */
+  inf.walls_painted = maze_cont_paint_walls(&s_cgrid, px, py);
+
+  /* Deadlock breaker: stopped at the end of the kept path but NOT at the goal
+   * centre (pose noise, a nudge).  Its FINAL point is already "reached", so
+   * re-sending it would never move the car; plan a fresh approach instead. */
+  if ((s_cvalid != 0U) && (s_cn > 0U) && (maze_stopped(pose) != 0U))
+  {
+    float ex = (float)s_cpath[s_cn - 1U].x_mm - px;
+    float ey = (float)s_cpath[s_cn - 1U].y_mm - py;
+
+    if (((ex * ex) + (ey * ey)) <= (PATH_ARRIVE_MM * PATH_ARRIVE_MM))
+    {
+      s_cvalid = 0U;
+    }
+  }
+
+  /* 1. Where is the car on the path it is following, and is that path still
+   *    good on today's grid? */
+  if (s_cvalid != 0U)
+  {
+    float d = 0.0f;
+
+    s_cidx = psm_project(s_cpath, s_cn, s_cidx, MAZE_CONT_PROJ_WINDOW, px, py, &d);
+    inf.offpath_mm = d;
+    if (d > MAZE_CONT_OFFPATH_MM)
+    {
+      s_cvalid = 0U;
+    }
+    else
+    {
+      cost_kept = psm_cost(&s_cgrid, s_cpath, s_cn, s_cidx, px, py);
+    }
+  }
+
+  /* 2. A fresh plan from where the car is to the goal cell centre. */
+  s_cstats.plans++;
+  ar = astar_plan(&s_cgrid, (int32_t)lroundf(px), (int32_t)lroundf(py),
+                  (int32_t)lroundf(gx), (int32_t)lroundf(gy),
+                  s_capts, MAZE_CONT_ASTAR_POINTS, &an, &ast);
+  inf.astar = (int32_t)ar;
+  inf.expanded = ast.expanded;
+
+  if ((ar == ASTAR_OK) && (an >= 1U))
+  {
+    psm_stats_t st;
+
+    /* The body-centre pull-back is applied AFTER smoothing (see
+     * maze_cont_pull_back).  Applying it to A*'s last raw segment, as the leg
+     * mode does, was wrong here: the goal centre (2800,2800) sits on a corner
+     * of the 100 mm planning lattice, so that segment is a 50-70 mm stub in an
+     * arbitrary direction.  Host sim, 120 mm/s: the car approached heading
+     * east, the pull-back went south, the body stopped 47 mm east of the goal
+     * centre, and the run deadlocked on an already-reached FINAL point. */
+    nn = psm_build(&s_cgrid, s_capts, an, s_ctmp, PSM_MAX_POINTS, &st);
+    if (nn >= 1)
+    {
+      nn = (int)maze_cont_pull_back(s_ctmp, (uint16_t)nn);
+    }
+    if (nn >= 1)
+    {
+      inf.arcs = st.arcs;
+      new_goal_end = ((ast.truncated == 0U) && (st.truncated == 0U)) ? 1U : 0U;
+      cost_new = psm_cost(&s_cgrid, s_ctmp, (uint16_t)nn, 0U, px, py);
+      if (cost_new == PSM_COST_BLOCKED)
+      {
+        /* The smoothed path touches a cell A* would not enter only inside the
+         * exempt start/goal cells; anything else is a smoothing defect, and
+         * the raw A* polyline is never worse - but rather than trust either,
+         * treat it as a valid plan with its own length as the cost. */
+        cost_new = psm_length(s_ctmp, (uint16_t)nn, 0U);
+      }
+    }
+  }
+  inf.cost_kept = cost_kept;
+  inf.cost_new = (nn >= 1) ? cost_new : PSM_COST_BLOCKED;
+
+  /* 3. Hysteresis, with the debounce for a blocked kept path and the tabu
+   *    penalty for the place an earlier path was blocked (maze.h). */
+  if (s_ctabu_left > 0U)
+  {
+    s_ctabu_left--;
+  }
+  if (nn >= 1)
+  {
+    if (s_cvalid == 0U)
+    {
+      adopt = 1U;
+      s_cflip = 0U;
+    }
+    else if (cost_kept == PSM_COST_BLOCKED)
+    {
+      float ku = 0.0f;
+      float kv = 0.0f;
+      float nu = 0.0f;
+      float nv = 0.0f;
+      uint8_t reverse = 0U;
+
+      if ((maze_path_dir(s_cpath, s_cn, s_cidx, px, py, &ku, &kv) != 0U) &&
+          (maze_path_dir(s_ctmp, (uint16_t)nn, 0U, px, py, &nu, &nv) != 0U) &&
+          (((ku * nu) + (kv * nv)) < MAZE_CONT_REVERSE_COS))
+      {
+        reverse = 1U;
+      }
+      if (reverse == 0U)
+      {
+        adopt = 1U;      /* same general direction: nothing to debounce */
+        s_cflip = 0U;
+      }
+      else if ((uint8_t)(s_cflip + 1U) >= (uint8_t)MAZE_CONT_FLIP_CONFIRM)
+      {
+        /* Confirmed U-turn.  Remember where the old path was blocked. */
+        adopt = 1U;
+        s_cflip = 0U;
+        maze_block_point(&s_cgrid, s_cpath, s_cn, s_cidx, px, py, &s_ctabu_x, &s_ctabu_y);
+        s_ctabu_left = (uint8_t)MAZE_CONT_TABU_PLANS;
+      }
+      else
+      {
+        /* Not yet: stop, keep the blocked path, look again next period.  A
+         * one-frame artefact clears itself here instead of costing two
+         * 180-degree pivots. */
+        s_cflip++;
+        s_cstats.holds++;
+        inf.hold = s_cflip;
+        inf.cost_kept = cost_kept;
+        inf.cost_new = cost_new;
+        if (info != NULL)
+        {
+          *info = inf;
+        }
+        return MAZE_CONT_HOLD;
+      }
+    }
+    else
+    {
+      uint32_t cost_cmp = cost_new;
+
+      s_cflip = 0U;
+      if ((s_ctabu_left > 0U) && (maze_path_hits_tabu(s_ctmp, (uint16_t)nn) != 0U))
+      {
+        cost_cmp = cost_new + (uint32_t)MAZE_CONT_TABU_PENALTY_MM;
+        inf.tabu = 1U;
+      }
+      if (((cost_cmp * 100U) < (cost_kept * (100U - MAZE_CONT_SWITCH_PCT))) &&
+          (cost_cmp < cost_kept) && ((cost_kept - cost_cmp) > MAZE_CONT_SWITCH_MM))
+      {
+        adopt = 1U;
+      }
+      else
+      {
+        s_cstats.kept++;
+        if ((inf.tabu != 0U) &&
+            ((cost_new * 100U) < (cost_kept * (100U - MAZE_CONT_SWITCH_PCT))) &&
+            (cost_new < cost_kept) && ((cost_kept - cost_new) > MAZE_CONT_SWITCH_MM))
+        {
+          s_cstats.tabu_kept++;   /* would have turned back without the tabu */
+        }
+      }
+    }
+  }
+  else
+  {
+    s_cflip = 0U;
+  }
+
+  if (adopt != 0U)
+  {
+    memcpy(s_cpath, s_ctmp, (size_t)nn * sizeof(s_cpath[0]));
+    s_cn = (uint16_t)nn;
+    s_cidx = 0U;
+    s_cvalid = 1U;
+    s_cgoal_end = new_goal_end;
+    inf.changed = 1U;
+    s_cstats.switches++;
+  }
+  else if ((s_cvalid == 0U) || (cost_kept == PSM_COST_BLOCKED))
+  {
+    /* Nothing usable: no fresh plan, and the kept one is gone or blocked. */
+    s_cvalid = 0U;
+    s_cstats.no_path++;
+    if (info != NULL)
+    {
+      *info = inf;
+    }
+    return ((ar == ASTAR_NO_PATH) || (ar == ASTAR_OK)) ? MAZE_CONT_NO_PATH
+                                                       : MAZE_CONT_FALLBACK;
+  }
+
+  /* 4. The horizon. */
+  *n = psm_horizon(s_cpath, s_cn, s_cidx, s_cgoal_end, s_cscale, pts, cap);
+  inf.ends_at_goal = s_cgoal_end;
+  inf.path_points = s_cn;
+  inf.progress = s_cidx;
+  inf.remaining_mm = psm_length(s_cpath, s_cn, s_cidx);
+
+  /* For maze_abandon_leg / the dashboard: which way is the car heading. */
+  if (*n > 0U)
+  {
+    float mdx = (float)pts[0].x_mm - px;
+    float mdy = (float)pts[0].y_mm - py;
+    float me;
+    float mn;
+
+    maze_xy_to_map(mdx, mdy, &me, &mn);
+    s_last_cell = cell;
+    if (maze_abs(me) >= maze_abs(mn))
+    {
+      s_last_dir = (me >= 0.0f) ? (uint8_t)FLOOD_NAV_EAST : (uint8_t)FLOOD_NAV_WEST;
+    }
+    else
+    {
+      s_last_dir = (mn >= 0.0f) ? (uint8_t)FLOOD_NAV_NORTH : (uint8_t)FLOOD_NAV_SOUTH;
+    }
+    s_last_valid = 1U;
+  }
+
+  if (info != NULL)
+  {
+    *info = inf;
+  }
+  return (*n > 0U) ? MAZE_CONT_DRIVE : MAZE_CONT_WAIT;
 }
 
 int maze_plan_leg(const pose_t *pose, path_point_t *pts, uint16_t max_points,
@@ -957,7 +1677,7 @@ int maze_plan_leg(const pose_t *pose, path_point_t *pts, uint16_t max_points,
   /* Decision D3: A* is a parallel option, default off.  A helper return of 0
    * means "this cycle cannot use A*" (no OGM yet, start/goal outside it), and
    * the flood_nav path below handles the leg exactly as before. */
-  if ((s_astar_planner != 0U) &&
+  if ((s_astar_planner == MAZE_PLANNER_ASTAR) &&
       (maze_plan_leg_astar(pose, &cell, pts, max_points, kind, &n) != 0U))
   {
     return n;
@@ -1484,7 +2204,7 @@ uint8_t maze_abandon_leg(void)
   }
 
   cell = s_last_cell;
-
+  s_sticky_off = 1U;   /* weak evidence: flood_nav only, see s_sticky_off */
   /* The motion the planner asked for was refused, so that edge is not free.
    * This is weaker evidence than a LiDAR vote - the obstacle may be an
    * obstacle rather than a wall - but flood_nav only has two states, and
@@ -1514,6 +2234,7 @@ uint8_t maze_abandon_leg(void)
     }
   }
 
+  s_sticky_off = 0U;
   s_stats.blocked++;
   s_last_valid = 0U;   /* one refusal, one wall: do not reuse it */
   return sealed;
@@ -1581,15 +2302,14 @@ int32_t maze_guard_evaluate(const pose_t *pose, float req_v_mm_s,
     s_guard_cfg.body_radius_mm = MAZE_BODY_RADIUS_MM;
     s_guard_cfg.center_forward_mm = MAZE_CENTER_FORWARD_MM;
     s_guard_cfg.max_age_ms = MAZE_SCAN_MAX_AGE_MS;
-    /* Safety margin raised on 2026-12-06 at the operator's request: the module
-     * defaults (20 + 30 mm) were the reference values, not a field measurement.
-     * 40 + 40 mm makes the envelope 180 mm instead of 150 mm, i.e. it vetoes
-     * ~30 mm earlier.  This has NO effect while the field runs on the 'u'
-     * bypass; it is the margin that will be active once the LiDAR is raised and
-     * the guard is re-enabled (the self-occlusion returns are inside every
-     * envelope, so raising it before the LiDAR is a no-op on the floor). */
-    s_guard_cfg.clearance_mm = 40.0f;
-    s_guard_cfg.range_error_mm = 40.0f;
+    /* Margins, delay and braking: maze.h MAZE_GUARD_* (sweep and reasoning
+     * there).  This has NO effect while the field runs on the 'u' bypass. */
+    s_guard_cfg.clearance_mm = MAZE_GUARD_CLEARANCE_MM;
+    s_guard_cfg.range_error_mm = MAZE_GUARD_RANGE_ERR_MM;
+    s_guard_cfg.reaction_ms = MAZE_GUARD_REACTION_MS;
+    s_guard_cfg.brake_mm_s2 = MAZE_GUARD_BRAKE_MM_S2;
+    s_guard_cfg.brake_deg_s2 = MAZE_GUARD_BRAKE_DEG_S2;
+    s_guard_cfg.max_age_ms = MAZE_GUARD_SCAN_AGE_MS;
     /* The module's own speed bounds (1000 mm/s, 360 deg/s) are left alone: they
      * are sanity limits, not tuning, and narrowing them to the controller's
      * clamps would turn a noisy pose reading into a spurious ERR_ARGUMENT veto

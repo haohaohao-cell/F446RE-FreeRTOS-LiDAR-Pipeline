@@ -241,6 +241,12 @@ uint16_t ogm_clearance_cells(uint16_t col, uint16_t row, uint16_t max_cells);
 void ogm_get_stats(ogm_stats_t *out);
 const ogm_window_t *ogm_get_window(void);
 
+/* Read-only pointer to one row of raw log-odds (OGM_MAX_COLS entries, only
+ * the first window.cols meaningful), or NULL outside the window.  For bulk
+ * readers (astar_grid_from_ogm): one call per row instead of one
+ * ogm_cell_state() call per cell, which at -O0 was most of a re-plan. */
+const int8_t *ogm_row(uint16_t row);
+
 /* ========================================================================== */
 /* 6. Host/field export (no stdio: the caller owns the sink)                  */
 /* ========================================================================== */

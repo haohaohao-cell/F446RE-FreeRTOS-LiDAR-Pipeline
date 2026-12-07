@@ -40,6 +40,8 @@ typedef struct
   float integral;
   float last_error;
   float output;
+  int16_t last_target;   /* previous target, for the sign-change reset   */
+  uint32_t windup_holds; /* cycles the integrator was frozen (saturated) */
 } motor_pid_t;
 
 typedef struct
@@ -75,6 +77,13 @@ void motor_sync_pwm_clock(void);
 /* Stop both wheels and reset both PID states.  Safe to call from any task. */
 void motor_stop(void);
 
+/* LAST-RESORT stop for fault handlers (HardFault, Error_Handler, stack
+ * overflow, malloc failure): zeroes the four motor compare registers and
+ * forces an update so the H-bridge inputs go low within one PWM period.
+ * Register writes only - no HAL, no RTOS, no locks - so it is safe with
+ * interrupts disabled and the scheduler dead.  Does not touch PID state. */
+void motor_emergency_off(void);
+
 /* ---- open loop, for bring-up only ---------------------------------------- */
 /* duty in percent, -100..+100, negative = reverse. */
 void motor_set_duty_percent(int16_t left_percent, int16_t right_percent);
@@ -89,6 +98,11 @@ void motor_update(int16_t left_rpm_feedback, int16_t right_rpm_feedback);
 
 /* Last applied signed PWM, for the observability line. */
 void motor_get_output(int16_t *left, int16_t *right);
+
+/* Ramped wheel targets the PID is tracking (RPM), and the cycles each
+ * integrator has been frozen by the anti-windup since boot.  For telemetry. */
+void motor_get_targets(int16_t *left, int16_t *right);
+uint32_t motor_windup_holds(void);
 
 /* Retune at run time (serial console).  Gains are copied to both wheels. */
 void motor_set_pid_gains(float kp, float ki, float kd);

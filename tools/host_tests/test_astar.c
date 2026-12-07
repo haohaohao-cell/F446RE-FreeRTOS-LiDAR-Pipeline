@@ -602,6 +602,134 @@ static void test_from_ogm(void)
   }
 }
 
+/* The ORIGINAL astar_grid_from_ogm (8x8 scan per planning cell through
+ * ogm_cell_state), kept here as the reference for the separable version. */
+static void ref_grid_from_ogm(astar_grid_t *g)
+{
+  const ogm_window_t *w = ogm_get_window();
+  uint16_t pc = (uint16_t)((w->cols + 1U) / 2U);
+  uint16_t pr = (uint16_t)((w->rows + 1U) / 2U);
+  uint16_t c;
+  uint16_t r;
+
+  if (pc > ASTAR_MAX_SIDE) pc = ASTAR_MAX_SIDE;
+  if (pr > ASTAR_MAX_SIDE) pr = ASTAR_MAX_SIDE;
+  (void)astar_grid_init(g, w->min_x_mm, w->min_y_mm, pc, pr);
+  for (r = 0U; r < pr; r++)
+  {
+    for (c = 0U; c < pc; c++)
+    {
+      int32_t oc0 = (int32_t)c * 2;
+      int32_t or0 = (int32_t)r * 2;
+      int32_t ox;
+      int32_t oy;
+      uint8_t blocked = 0U;
+      uint8_t all_free = 1U;
+
+      for (oy = -(int32_t)ASTAR_INFLATE_OGM_CELLS; oy <= (1 + (int32_t)ASTAR_INFLATE_OGM_CELLS); oy++)
+        for (ox = -(int32_t)ASTAR_INFLATE_OGM_CELLS; ox <= (1 + (int32_t)ASTAR_INFLATE_OGM_CELLS); ox++)
+        {
+          int32_t tc = oc0 + ox;
+          int32_t tr = or0 + oy;
+          if ((tc < 0) || (tr < 0) || (tc >= (int32_t)w->cols) || (tr >= (int32_t)w->rows)) continue;
+          if (ogm_cell_state((uint16_t)tc, (uint16_t)tr) == OGM_OCCUPIED) blocked = 1U;
+        }
+      if (blocked == 0U)
+      {
+        for (oy = 0; oy <= 1; oy++)
+          for (ox = 0; ox <= 1; ox++)
+          {
+            int32_t tc = oc0 + ox;
+            int32_t tr = or0 + oy;
+            if ((tc >= (int32_t)w->cols) || (tr >= (int32_t)w->rows)) { all_free = 0U; continue; }
+            if (ogm_cell_state((uint16_t)tc, (uint16_t)tr) != OGM_FREE) all_free = 0U;
+          }
+      }
+      (void)astar_grid_set(g, c, r, blocked, (blocked == 0U && all_free == 0U) ? 1U : 0U);
+    }
+  }
+}
+
+/* Random scans into windows of several (also odd) sizes; the fast builder
+ * must agree with the reference on every cell. */
+static void test_from_ogm_equivalence(void)
+{
+  static astar_grid_t ref;
+  static const uint16_t sizes[][2] = { {80,80}, {79,63}, {37,80}, {1,1}, {2,3}, {80,1}, {51,52} };
+  unsigned s;
+  int mismatches = 0;
+  int cells = 0;
+  int blocked_seen = 0;
+  uint32_t seed = 12345U;
+
+  for (s = 0U; s < sizeof(sizes) / sizeof(sizes[0]); s++)
+  {
+    int trial;
+
+    for (trial = 0; trial < 6; trial++)
+    {
+      ogm_config_t cfg;
+      int k;
+      uint16_t c;
+      uint16_t r;
+
+      ogm_init();
+      cfg.window.min_x_mm = -1000;
+      cfg.window.min_y_mm = -800;
+      cfg.window.cols = sizes[s][0];
+      cfg.window.rows = sizes[s][1];
+      cfg.lidar_cw = 1U;
+      (void)ogm_begin(&cfg);
+      for (k = 0; k < 4 + trial; k++)
+      {
+        pose_t p;
+        uint16_t dist[360];
+        uint32_t age[360];
+        uint8_t has[360];
+        uint16_t b;
+
+        (void)memset(&p, 0, sizeof(p));
+        p.valid = 1U;
+        seed = seed * 1103515245U + 12345U;
+        p.x_mm = -1000.0f + (float)((seed >> 8) % 4000U);
+        seed = seed * 1103515245U + 12345U;
+        p.y_mm = -800.0f + (float)((seed >> 8) % 4000U);
+        p.heading_deg = (float)((seed >> 4) % 360U);
+        for (b = 0U; b < 360U; b++)
+        {
+          seed = seed * 1103515245U + 12345U;
+          dist[b] = (uint16_t)(200U + ((seed >> 8) % 2500U));
+          age[b] = 0U;
+          has[b] = (((seed >> 20) % 7U) != 0U) ? 1U : 0U;
+        }
+        (void)ogm_update(&p, dist, age, has, 0U);
+      }
+      check(astar_grid_from_ogm(&grid) == 0, "equivalence: fast builder runs");
+      ref_grid_from_ogm(&ref);
+      if ((grid.cols != ref.cols) || (grid.rows != ref.rows))
+      {
+        mismatches++;
+        continue;
+      }
+      for (r = 0U; r < ref.rows; r++)
+        for (c = 0U; c < ref.cols; c++)
+        {
+          cells++;
+          if (astar_grid_blocked(&ref, c, r)) blocked_seen++;
+          if ((astar_grid_blocked(&grid, c, r) != astar_grid_blocked(&ref, c, r)) ||
+              (astar_grid_unknown(&grid, c, r) != astar_grid_unknown(&ref, c, r)))
+          {
+            mismatches++;
+          }
+        }
+    }
+  }
+  printf("from_ogm equivalence: %d cells compared, %d blocked, %d mismatches\n",
+         cells, blocked_seen, mismatches);
+  check(blocked_seen > 0, "equivalence: the random maps do block cells");
+  check(mismatches == 0, "equivalence: separable inflation == the original 8x8 scan, cell by cell");
+}
+
 /* -------------------------------------------------------------------------- */
 int main(void)
 {
@@ -614,6 +742,7 @@ int main(void)
   test_unknown_cost();
   test_random_against_dijkstra();
   test_from_ogm();
+  test_from_ogm_equivalence();
 
   printf("\nPASS: %d checks, %d failures\n", checks, failures);
   return (failures == 0) ? 0 : 1;

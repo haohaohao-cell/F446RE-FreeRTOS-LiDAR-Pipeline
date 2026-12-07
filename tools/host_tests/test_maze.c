@@ -16,6 +16,7 @@
  */
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "maze.h"
@@ -1058,6 +1059,788 @@ static void test_observe_ogm(void)
   ogm_init();
 }
 
+/* ------------------------------------------------------------------------- */
+/* Continuous mode, closed loop on the MAZE5 field (2026-12-06)              */
+/* ------------------------------------------------------------------------- */
+/* The world is the 5x5 / 700 mm maze with the corridor the 11-28 run took:
+ *   (1,5) E E E E (5,5) N (5,4) N (5,3) N (5,2)=dead end
+ *                        (5,3) W (4,3) N (4,2) N (4,1) E (5,1) = exit
+ * Every other internal edge is a wall.  A ray-cast LiDAR (360 bins, CW, 10 Hz,
+ * 4 m) feeds the real OGM; the real maze_plan_continuous() plans every 200 ms;
+ * the PID task's waypoint loop + path_track_step_rate() + a unicycle drive.
+ * Odometry is PERFECT here - drift is the field's problem, not this test's. */
+typedef struct { float x0, y0, x1, y1; } wall_t;
+
+static wall_t s_walls[80];
+static int    s_nwalls;
+
+static int edge_open(int c, int r, int c2, int r2)
+{
+  static const int open[][4] = {
+    {1,5,2,5},{2,5,3,5},{3,5,4,5},{4,5,5,5},{5,5,5,4},{5,4,5,3},{5,3,5,2},
+    {5,3,4,3},{4,3,4,2},{4,2,4,1},{4,1,5,1}
+  };
+  unsigned i;
+
+  for (i = 0; i < sizeof(open) / sizeof(open[0]); i++)
+  {
+    if ((open[i][0] == c && open[i][1] == r && open[i][2] == c2 && open[i][3] == r2) ||
+        (open[i][0] == c2 && open[i][1] == r2 && open[i][2] == c && open[i][3] == r))
+    {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static void add_wall(float x0, float y0, float x1, float y1)
+{
+  s_walls[s_nwalls].x0 = x0; s_walls[s_nwalls].y0 = y0;
+  s_walls[s_nwalls].x1 = x1; s_walls[s_nwalls].y1 = y1;
+  s_nwalls++;
+}
+
+static void build_world(int (*open_fn)(int, int, int, int))
+{
+  int c;
+  int r;
+
+  s_nwalls = 0;
+  /* Outer boundary: x in [-350, 3150], y in [-350, 3150]. */
+  add_wall(-350, -350, 3150, -350);
+  add_wall(-350, 3150, 3150, 3150);
+  add_wall(-350, -350, -350, 3150);
+  add_wall(3150, -350, 3150, 3150);
+  for (r = 1; r <= 5; r++)
+  {
+    for (c = 1; c <= 5; c++)
+    {
+      float cx = (float)(c - 1) * 700.0f;
+      float cy = (float)(5 - r) * 700.0f;
+
+      if (c < 5 && !open_fn(c, r, c + 1, r))
+      {
+        add_wall(cx + 350, cy - 350, cx + 350, cy + 350);   /* east edge */
+      }
+      if (r > 1 && !open_fn(c, r, c, r - 1))
+      {
+        add_wall(cx - 350, cy + 350, cx + 350, cy + 350);   /* north edge */
+      }
+    }
+  }
+}
+
+static void build_maze5_world(void)
+{
+  build_world(edge_open);
+}
+
+static float ray_cast(float x, float y, float ang_rad)
+{
+  float dx = cosf(ang_rad);
+  float dy = sinf(ang_rad);
+  float best = 1.0e9f;
+  int i;
+
+  for (i = 0; i < s_nwalls; i++)
+  {
+    float ex = s_walls[i].x1 - s_walls[i].x0;
+    float ey = s_walls[i].y1 - s_walls[i].y0;
+    float den = dx * ey - dy * ex;
+    float t;
+    float u;
+
+    if (fabsf(den) < 1e-9f) continue;
+    t = ((s_walls[i].x0 - x) * ey - (s_walls[i].y0 - y) * ex) / den;
+    u = ((s_walls[i].x0 - x) * dy - (s_walls[i].y0 - y) * dx) / den;
+    if (t > 0.0f && u >= 0.0f && u <= 1.0f && t < best) best = t;
+  }
+  return best;
+}
+
+static float wall_clearance(float x, float y)
+{
+  float best = 1.0e9f;
+  int i;
+
+  for (i = 0; i < s_nwalls; i++)
+  {
+    float vx = s_walls[i].x1 - s_walls[i].x0;
+    float vy = s_walls[i].y1 - s_walls[i].y0;
+    float l2 = vx * vx + vy * vy;
+    float t = ((x - s_walls[i].x0) * vx + (y - s_walls[i].y0) * vy) / l2;
+    float d;
+
+    t = (t < 0.0f) ? 0.0f : ((t > 1.0f) ? 1.0f : t);
+    d = hypotf(x - (s_walls[i].x0 + t * vx), y - (s_walls[i].y0 + t * vy));
+    if (d < best) best = d;
+  }
+  return best;
+}
+
+static void sim_scan(const pose_t *p)
+{
+  int b;
+
+  for (b = 0; b < (int)LIDAR_GUARD_BINS; b++)
+  {
+    float ang = (p->heading_deg - (float)b) * 0.0174532925f;   /* CW bins */
+    float d = ray_cast(p->x_mm, p->y_mm, ang);
+
+    scan_age[b] = 0U;
+    if (d < 4000.0f)
+    {
+      scan_dist[b] = (uint16_t)lroundf(d);
+      scan_ret[b] = 1U;
+    }
+    else
+    {
+      scan_dist[b] = 0U;
+      scan_ret[b] = 0U;
+    }
+  }
+}
+
+typedef struct
+{
+  int      finished;
+  float    time_s;
+  float    min_clear;
+  float    path_mm;
+  uint32_t plans;
+  uint32_t switches;
+  uint32_t no_path;
+  int      pivot_cycles;
+  uint16_t max_expanded;
+  uint32_t guard_checks;
+  uint32_t guard_vetoes;
+} cont_run_t;
+
+static cont_run_t run_continuous(float x0, float y0, float h0, int max_s, int verbose,
+                                 int enforce)
+{
+  static path_point_t q[Q_PATH_CAPACITY];
+  path_point_t h[Q_PATH_CAPACITY];
+  maze_cont_stats_t cs0;
+  maze_cont_stats_t cs1;
+  cont_run_t res;
+  path_tracker_t tr;
+  path_point_t wp;
+  pose_t pose;
+  int qn = 0;
+  int qi = 0;
+  int have = 0;
+  int k;
+  int scale_pct = 100;
+  int calm_k = 0;
+  const float circ = 3.14159265f * 65.0f;
+
+  memset(&res, 0, sizeof(res));
+  maze_cont_set_speed_scale(1.0f);
+  res.min_clear = 1.0e9f;
+  pose = make_pose(x0, y0, h0, 0.0f, 0.0f);
+  path_tracker_reset(&tr);
+  maze_cont_reset();
+  maze_cont_get_stats(&cs0);
+
+  sim_scan(&pose);
+  ogm_update(&pose, scan_dist, scan_age, scan_ret, 0U);
+  ogm_update(&pose, scan_dist, scan_age, scan_ret, 0U);
+
+  for (k = 0; k < max_s * 100; k++)
+  {
+    /* LiDAR, 10 Hz. */
+    if (k % 10 == 0)
+    {
+      sim_scan(&pose);
+      ogm_update(&pose, scan_dist, scan_age, scan_ret, 0U);
+    }
+
+    /* Planner, MAZE_CONT_PERIOD_MS. */
+    if (k % (int)(MAZE_CONT_PERIOD_MS / 10U) == 0)
+    {
+      maze_cont_info_t info;
+      uint16_t n = 0U;
+      maze_cont_result_t rr = maze_plan_continuous(&pose, h, Q_PATH_CAPACITY, &n, &info);
+
+      if (info.expanded > res.max_expanded) res.max_expanded = info.expanded;
+      if (rr == MAZE_CONT_FINISHED)
+      {
+        res.finished = 1;
+        break;
+      }
+      if (rr == MAZE_CONT_DRIVE && (info.changed || (qn - qi) < (int)MAZE_CONT_REFILL_AT))
+      {
+        memcpy(q, h, sizeof(h[0]) * n);
+        qn = n;
+        qi = 0;
+        have = 0;
+        if (verbose && info.changed)
+        {
+          printf("  t=%5.1f plan: %u pts, %lu mm left, kept %lu new %lu, goal %u\n",
+                 k * 0.01, info.path_points, (unsigned long)info.remaining_mm,
+                 (unsigned long)info.cost_kept, (unsigned long)info.cost_new,
+                 info.ends_at_goal);
+        }
+      }
+      else if (rr == MAZE_CONT_NO_PATH || rr == MAZE_CONT_ERROR || rr == MAZE_CONT_FALLBACK ||
+               rr == MAZE_CONT_HOLD)
+      {
+        qn = qi = 0;
+        have = 0;
+        if (verbose) printf("  t=%5.1f result %d\n", k * 0.01, (int)rr);
+      }
+    }
+
+    /* PID task. */
+    {
+      int16_t l = 0;
+      int16_t r = 0;
+      float v = 0.0f;
+      float w = 0.0f;
+      float hr;
+
+      if (have && path_arrived(&pose, &wp))
+      {
+        have = 0;
+      }
+      while (!have && qi < qn)
+      {
+        wp = q[qi++];
+        if (!path_arrived(&pose, &wp)) { have = 1; break; }
+      }
+      if (have)
+      {
+        float vl;
+        float vr;
+
+        path_track_step_rate(&tr, &pose, &wp, &l, &r);
+        vl = (float)l * circ / 60.0f;
+        vr = (float)r * circ / 60.0f;
+        v = 0.5f * (vl + vr);
+        w = (vr - vl) / 130.0f;
+        if (fabsf(v) < 1.0f && fabsf(w) > 0.01f) res.pivot_cycles++;
+      }
+      else
+      {
+        path_tracker_reset(&tr);
+      }
+      hr = pose.heading_deg * 0.0174532925f;
+      pose.x_mm += v * cosf(hr) * 0.01f;
+      pose.y_mm += v * sinf(hr) * 0.01f;
+      pose.heading_deg += w * 57.2957795f * 0.01f;
+      pose.v_mm_s = v;
+      pose.w_dps = w * 57.2957795f;
+      res.path_mm += fabsf(v) * 0.01f;
+      /* Shadow guard: what the real lidar_guard (maze.c config) would say
+       * about this motion, at the scan rate.  Reported, not enforced: the
+       * point is to measure how often 240 mm/s trips the placeholder brake
+       * model (reaction 200 ms, 200 mm/s^2) on a clean corridor. */
+      if (k % 10 == 5)
+      {
+        int32_t g = maze_guard_evaluate(&pose, v, w * 57.2957795f,
+                                        scan_dist, scan_age, scan_ret, 0U);
+        res.guard_checks++;
+        if (g != (int32_t)LIDAR_GUARD_ALLOW)
+        {
+          res.guard_vetoes++;
+          if (getenv("GUARD_DEBUG") != NULL && res.guard_vetoes <= 12U)
+          {
+            printf("  veto %lu: g=%ld pose %.0f,%.0f h%.0f v%.0f w%.0f clear %.0f\n",
+                   (unsigned long)res.guard_vetoes, (long)g, pose.x_mm, pose.y_mm,
+                   pose.heading_deg, v, w * 57.2957795f,
+                   wall_clearance(pose.x_mm + 45.0f * cosf(hr), pose.y_mm + 45.0f * sinf(hr)));
+          }
+          if (enforce)
+          {
+            /* What maze_run_continuous() does on BLOCKED: the PID task has
+             * stopped the car and cleared Q_Path; drop the kept path, slow
+             * down, wait 300 ms, re-plan. */
+            qn = qi = 0;
+            have = 0;
+            pose.v_mm_s = 0.0f;
+            pose.w_dps = 0.0f;
+            path_tracker_reset(&tr);
+            maze_cont_reset();
+            scale_pct = (scale_pct * 60) / 100;
+            if (scale_pct < 40) scale_pct = 40;
+            maze_cont_set_speed_scale((float)scale_pct / 100.0f);
+            calm_k = k;
+            k += (int)(MAZE_CONT_REFUSE_WAIT_MS / 10U);
+            continue;
+          }
+        }
+      }
+      if (enforce && scale_pct < 100 && (k - calm_k) > 200)
+      {
+        scale_pct += 10;
+        if (scale_pct > 100) scale_pct = 100;
+        maze_cont_set_speed_scale((float)scale_pct / 100.0f);
+        calm_k = k;
+      }
+      {
+        float bx = pose.x_mm + 45.0f * cosf(hr);
+        float by = pose.y_mm + 45.0f * sinf(hr);
+        float cl = wall_clearance(bx, by);
+        if (cl < res.min_clear) res.min_clear = cl;
+      }
+    }
+  }
+  res.time_s = (float)k * 0.01f;
+  maze_cont_get_stats(&cs1);
+  res.plans = cs1.plans - cs0.plans;
+  res.switches = cs1.switches - cs0.switches;
+  res.no_path = cs1.no_path - cs0.no_path;
+  if (verbose)
+  {
+    printf("  end pose %.0f,%.0f h%.0f\n", pose.x_mm, pose.y_mm, pose.heading_deg);
+  }
+  return res;
+}
+
+static void test_continuous(void)
+{
+  flood_nav_config_t cfg;
+  ogm_config_t oc;
+  uint8_t clipped;
+  cont_run_t r1;
+  cont_run_t r2;
+  path_point_t h[Q_PATH_CAPACITY];
+  uint16_t n = 0U;
+  maze_cont_info_t info;
+  pose_t pose;
+
+  build_maze5_world();
+  five_by_five_cfg(&cfg);
+  maze_forget_map();
+  check(maze_begin(&cfg) == 0, "continuous: 5x5 begins");
+
+  /* No OGM -> the run must fall back to the leg mode, not refuse to move. */
+  ogm_init();
+  pose = make_pose(0.0f, 0.0f, 90.0f, 0.0f, 0.0f);
+  check(maze_plan_continuous(&pose, h, Q_PATH_CAPACITY, &n, &info) == MAZE_CONT_FALLBACK,
+        "continuous: no OGM -> FALLBACK");
+  check(maze_plan_continuous(NULL, h, Q_PATH_CAPACITY, &n, &info) == MAZE_CONT_ERROR,
+        "continuous: NULL pose -> ERROR");
+
+  check(maze_ogm_window(&oc, &clipped) == 0, "continuous: window");
+  check(ogm_begin(&oc) == 0, "continuous: OGM configured");
+
+  /* Outward: Start -> Exit on an unknown map. */
+  printf("continuous Start->Exit:\n");
+  r1 = run_continuous(0.0f, 0.0f, 90.0f, 120, 1, 0);
+  printf("continuous out: finished=%d t=%.1fs driven=%.0f mm plans=%lu switches=%lu no_path=%lu "
+         "min_clear=%.0f mm pivot=%.2fs expanded<=%u\n",
+         r1.finished, r1.time_s, r1.path_mm, (unsigned long)r1.plans,
+         (unsigned long)r1.switches, (unsigned long)r1.no_path, r1.min_clear,
+         r1.pivot_cycles * 0.01, r1.max_expanded);
+  check(r1.finished == 1, "continuous: Start->Exit finishes on the MAZE5 corridor");
+  check(r1.min_clear > (float)MAZE_BODY_RADIUS_MM, "continuous: the body never touches a wall");
+  check(r1.time_s < 60.0f, "continuous: Start->Exit under 60 s at a 240 mm/s cruise");
+  printf("continuous out: shadow guard (placeholder brake model) would veto %lu of %lu checks\n",
+         (unsigned long)r1.guard_vetoes, (unsigned long)r1.guard_checks);
+
+  /* Return: Exit -> Start on the SAME OGM (no Z between legs). */
+  cfg.goal.col = 1U;
+  cfg.goal.row = 5U;
+  check(maze_begin(&cfg) == 0, "continuous: return leg begins");
+  check(ogm_valid() == 1U, "continuous: the OGM survives into the return leg");
+  {
+    float gx = 0.0f;
+    float gy = 0.0f;
+    pose_t end;
+    (void)maze_goal_point(&gx, &gy);
+    /* The car stopped with its body on the exit centre, facing east-ish. */
+    end = make_pose(2800.0f - 45.0f, 2800.0f, 0.0f, 0.0f, 0.0f);
+    printf("continuous Exit->Start (goal %.0f,%.0f):\n", gx, gy);
+    r2 = run_continuous(end.x_mm, end.y_mm, end.heading_deg, 120, 1, 0);
+  }
+  printf("continuous back: finished=%d t=%.1fs driven=%.0f mm plans=%lu switches=%lu "
+         "min_clear=%.0f mm pivot=%.2fs\n",
+         r2.finished, r2.time_s, r2.path_mm, (unsigned long)r2.plans,
+         (unsigned long)r2.switches, r2.min_clear, r2.pivot_cycles * 0.01);
+  check(r2.finished == 1, "continuous: Exit->Start finishes on the kept map");
+  check(r2.min_clear > (float)MAZE_BODY_RADIUS_MM, "continuous: return leg never touches a wall");
+  check(r2.path_mm <= r1.path_mm * 1.05f,
+        "continuous: the return leg drives no more than 5% further than the outward one");
+  check(r2.switches <= 5U, "continuous: the return leg plans on the kept map (few re-routes)");
+
+  /* The same outward run with the guard ENFORCED, exactly like the firmware
+   * loop (veto -> stop, drop the path, 60 % speed, 300 ms, re-plan; +10 % per
+   * 2 s calm).  The guard runs on the PLACEHOLDER brake model (reaction
+   * 200 ms, 200 mm/s^2) - the number this measures is "how much the
+   * unmeasured guard costs", which is why WP0's braking table matters. */
+  {
+    cont_run_t r3;
+
+    cfg.goal.col = 5U;
+    cfg.goal.row = 1U;
+    maze_forget_map();
+    check(maze_begin(&cfg) == 0, "continuous+guard: begins");
+    ogm_init();
+    check(ogm_begin(&oc) == 0, "continuous+guard: fresh OGM");
+    r3 = run_continuous(0.0f, 0.0f, 90.0f, 180, 0, 1);
+    /* MEASUREMENT, NOT A PASS CRITERION (2026-12-06).  With the placeholder
+     * guard model the car stalls at the (5,3)->(4,3) turn at every cruise
+     * speed tried (120/180/240 mm/s) and with any smoothing clearance
+     * (50-120 mm): the 0.4 s delay term and the 180 mm static radius leave no
+     * room for a rolling turn in a 700 mm corridor.  The field runs with the
+     * guard bypassed ('u') today; before it is re-enabled the WP0 braking
+     * table must replace reaction_ms / brake_mm_s2 (lidar_guard defaults) and
+     * this line must be re-read.  The firmware hands such a run over to the
+     * leg planner after MAZE_CONT_REFUSE_HANDOVER refusals. */
+    printf("continuous out + guard ENFORCED: finished=%d t=%.1fs "
+           "vetoes=%lu min_clear=%.0f mm  [brake rates are placeholders, maze.h]\n",
+           r3.finished, r3.time_s, (unsigned long)r3.guard_vetoes, r3.min_clear);
+    check(r3.guard_checks > 0U, "continuous+guard: the guard was evaluated");
+    /* Regression for the 12-06 guarded field run (gave up after 12 refusals):
+     * with the maze.h envelope the guarded car must get through the maze. */
+    check(r3.finished == 1, "continuous+guard: Start->Exit finishes with the guard ENFORCED");
+    check(r3.min_clear > (float)MAZE_BODY_RADIUS_MM, "continuous+guard: the body never touches a wall");
+    check(r3.time_s < 60.0f, "continuous+guard: under 60 s");
+  }
+
+  ogm_init();
+  maze_set_planner(MAZE_PLANNER_CONT);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Regression: both short cuts are walled (field run 2026-12-06)             */
+/* ------------------------------------------------------------------------- */
+/* The edge map knew (1,3)-east and (2,4)-north were walls, the OGM had lost
+ * them (pose drift / decay), and A* - planning on the OGM alone - kept sending
+ * the car back at them instead of exploring (1,2).
+ *
+ * World (5x5, 700 mm, start (1,5), goal (3,3)):
+ *   (1,5)-(1,4)  (1,4)-(2,4)  (1,4)-(1,3)  (1,3)-(1,2)  (1,2)-(2,2)
+ *   (2,2)-(3,2)  (3,2)-(3,3)  (2,3)-(3,3)                 everything else wall
+ * (2,3) touches the goal, so (1,4)->(2,4)->(2,3)->(3,3) and
+ * (1,4)->(1,3)->(2,3)->(3,3) are 3 cells, the real route via (1,2) is 5.
+ * The edge map learns the two walls from ray votes in the TRUE world; the OGM
+ * is then rebuilt in a world WITHOUT them, which is what the drifted map
+ * looked like. */
+static int s_drop_shortcut_walls;
+
+static int twowall_open(int c, int r, int c2, int r2)
+{
+  static const int open[][4] = {
+    {1,5,1,4},{1,4,2,4},{1,4,1,3},{1,3,1,2},{1,2,2,2},{2,2,3,2},{3,2,3,3},{2,3,3,3}
+  };
+  static const int shortcut[][4] = { {1,3,2,3},{2,4,2,3} };
+  unsigned i;
+
+  for (i = 0; i < sizeof(open) / sizeof(open[0]); i++)
+  {
+    if ((open[i][0] == c && open[i][1] == r && open[i][2] == c2 && open[i][3] == r2) ||
+        (open[i][0] == c2 && open[i][1] == r2 && open[i][2] == c && open[i][3] == r))
+    {
+      return 1;
+    }
+  }
+  if (s_drop_shortcut_walls)
+  {
+    for (i = 0; i < 2U; i++)
+    {
+      if ((shortcut[i][0] == c && shortcut[i][1] == r && shortcut[i][2] == c2 && shortcut[i][3] == r2) ||
+          (shortcut[i][0] == c2 && shortcut[i][1] == r2 && shortcut[i][2] == c && shortcut[i][3] == r))
+      {
+        return 1;
+      }
+    }
+  }
+  return 0;
+}
+
+/* Proper segment intersection (touching counts). */
+static int seg_cross(float ax, float ay, float bx, float by,
+                     float cx, float cy, float dx, float dy)
+{
+  float d1 = (dx - cx) * (ay - cy) - (dy - cy) * (ax - cx);
+  float d2 = (dx - cx) * (by - cy) - (dy - cy) * (bx - cx);
+  float d3 = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+  float d4 = (bx - ax) * (dy - ay) - (by - ay) * (dx - ax);
+
+  return ((d1 * d2) <= 0.0f) && ((d3 * d4) <= 0.0f);
+}
+
+static int path_crosses(const psm_point_t *p, uint16_t n,
+                        float cx, float cy, float dx, float dy)
+{
+  uint16_t i;
+
+  for (i = 0U; i + 1U < n; i++)
+  {
+    if (seg_cross(p[i].x_mm, p[i].y_mm, p[i + 1U].x_mm, p[i + 1U].y_mm, cx, cy, dx, dy))
+    {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int path_near(const psm_point_t *p, uint16_t n, float x, float y, float r)
+{
+  uint16_t i;
+
+  for (i = 0U; i < n; i++)
+  {
+    if (hypotf((float)p[i].x_mm - x, (float)p[i].y_mm - y) <= r)
+    {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static void ogm_fill(const float (*cells)[2], int ncells, int reps)
+{
+  int i;
+  int k;
+
+  for (i = 0; i < ncells; i++)
+  {
+    pose_t p = make_pose(cells[i][0], cells[i][1], 90.0f, 0.0f, 0.0f);
+
+    for (k = 0; k < reps; k++)
+    {
+      sim_scan(&p);
+      ogm_update(&p, scan_dist, scan_age, scan_ret, 0U);
+    }
+  }
+}
+
+static void test_cont_two_walls(void)
+{
+  static const float learn_at[][2] = { {0.0f, 1400.0f}, {700.0f, 700.0f} };   /* (1,3), (2,4) */
+  static const float scan_at[][2] = {
+    {0.0f, 0.0f}, {0.0f, 700.0f}, {700.0f, 700.0f}, {0.0f, 1400.0f}, {700.0f, 1400.0f},
+    {0.0f, 2100.0f}, {700.0f, 2100.0f}, {1400.0f, 2100.0f}, {1400.0f, 1400.0f}
+  };
+  flood_nav_config_t cfg;
+  ogm_config_t oc;
+  uint8_t clipped;
+  path_point_t h[Q_PATH_CAPACITY];
+  maze_cont_info_t info;
+  maze_cont_result_t rr;
+  const psm_point_t *pp = NULL;
+  uint16_t pn;
+  uint16_t n = 0U;
+  pose_t pose;
+  int i;
+  int crossed;
+
+  five_by_five_cfg(&cfg);
+  cfg.goal.col = 3U;
+  cfg.goal.row = 3U;
+  maze_forget_map();
+  check(maze_begin(&cfg) == 0, "two walls: 5x5 begins, goal (3,3)");
+  check(maze_sticky_walls() == 0U, "two walls: a forgotten map has no sticky walls");
+
+  /* 1. The edge map learns the true walls (ray vote: no OGM configured). */
+  ogm_init();
+  s_drop_shortcut_walls = 0;
+  build_world(twowall_open);
+  for (i = 0; i < 2; i++)
+  {
+    pose = make_pose(learn_at[i][0], learn_at[i][1], 90.0f, 0.0f, 0.0f);
+    sim_scan(&pose);
+    (void)maze_observe_scan(&pose, scan_dist, scan_age, scan_ret);
+  }
+  check(maze_sticky_walls() >= 4U, "two walls: (1,3)E and (2,4)N recorded as sticky walls (both sides)");
+
+  /* 2. The OGM no longer has them. */
+  check(maze_ogm_window(&oc, &clipped) == 0, "two walls: window");
+  check(ogm_begin(&oc) == 0, "two walls: fresh OGM");
+  s_drop_shortcut_walls = 1;
+  build_world(twowall_open);
+  ogm_fill(scan_at, (int)(sizeof(scan_at) / sizeof(scan_at[0])), 3);
+
+  /* 3. Plan from (1,4). */
+  pose = make_pose(0.0f, 700.0f, 90.0f, 0.0f, 0.0f);
+  maze_cont_reset();
+  rr = maze_plan_continuous(&pose, h, Q_PATH_CAPACITY, &n, &info);
+  pn = maze_cont_path(&pp);
+  check(rr == MAZE_CONT_DRIVE, "two walls: continuous plan drives");
+  check(info.walls_painted >= 2U, "two walls: the sticky walls were painted into the A* grid");
+  crossed = path_crosses(pp, pn, 350.0f, 1050.0f, 350.0f, 1750.0f) ||
+            path_crosses(pp, pn, 350.0f, 1050.0f, 1050.0f, 1050.0f);
+  check(!crossed, "two walls: the path crosses neither (1,3)E nor (2,4)N");
+  check(path_near(pp, pn, 0.0f, 2100.0f, 250.0f),
+        "two walls: the path explores via (1,2)");
+  printf("two walls: %u path points, %lu mm, %u walls painted, crossed=%d\n",
+         pn, (unsigned long)info.remaining_mm, info.walls_painted, crossed);
+
+  /* 4. A traversal of an edge takes it out of the sticky set again (the
+   *    chassis outranks the scan).  Not driven here: just the forget path. */
+  maze_forget_map();
+  check(maze_sticky_walls() == 0U, "two walls: maze_forget_map clears the sticky walls");
+
+  s_drop_shortcut_walls = 0;
+  ogm_init();
+}
+
+/* ------------------------------------------------------------------------- */
+/* Debounce + tabu when the kept path is blocked                             */
+/* ------------------------------------------------------------------------- */
+/* Ring world: only the outer ring of cells is open.  The car sits at (1,3)
+ * facing north; the goal (5,1) is 6 cells away going north, 10 going south.
+ * A block across (1,2)-(1,1) turns the only fresh plan into a U-turn. */
+static int s_ring_block;
+
+static int ring_open(int c, int r, int c2, int r2)
+{
+  if (c == c2)   /* vertical edge: open on column 1 and 5 */
+  {
+    if (c == 1 && s_ring_block && ((r == 2 && r2 == 1) || (r == 1 && r2 == 2)))
+    {
+      return 0;
+    }
+    return (c == 1 || c == 5);
+  }
+  return (r == 1 || r == 5);   /* horizontal edge: open on row 1 and 5 */
+}
+
+static void ring_ogm(const ogm_config_t *oc, int fresh)
+{
+  float cells[16][2];
+  int nc = 0;
+  int c;
+  int r;
+
+  for (r = 1; r <= 5; r++)
+  {
+    for (c = 1; c <= 5; c++)
+    {
+      if (c == 1 || c == 5 || r == 1 || r == 5)
+      {
+        cells[nc][0] = (float)(c - 1) * 700.0f;
+        cells[nc][1] = (float)(5 - r) * 700.0f;
+        nc++;
+      }
+    }
+  }
+  if (fresh)
+  {
+    ogm_init();
+    (void)ogm_begin(oc);
+  }
+  build_world(ring_open);
+  ogm_fill((const float (*)[2])cells, nc, 3);
+}
+
+static float path_dir_y(void)
+{
+  const psm_point_t *pp = NULL;
+  uint16_t pn = maze_cont_path(&pp);
+  uint16_t i;
+
+  for (i = 0U; i < pn; i++)
+  {
+    if (hypotf((float)pp[i].x_mm - 0.0f, (float)pp[i].y_mm - 1400.0f) >= 150.0f)
+    {
+      return (float)pp[i].y_mm - 1400.0f;
+    }
+  }
+  return 0.0f;
+}
+
+static void block_from_car(const pose_t *pose)
+{
+  int k;
+
+  s_ring_block = 1;
+  build_world(ring_open);
+  for (k = 0; k < 6; k++)
+  {
+    sim_scan(pose);
+    ogm_update(pose, scan_dist, scan_age, scan_ret, 0U);
+  }
+}
+
+static void test_cont_debounce(void)
+{
+  flood_nav_config_t cfg;
+  ogm_config_t oc;
+  uint8_t clipped;
+  path_point_t h[Q_PATH_CAPACITY];
+  maze_cont_info_t info;
+  maze_cont_result_t rr;
+  maze_cont_stats_t s0;
+  maze_cont_stats_t s1;
+  uint16_t n = 0U;
+  pose_t pose;
+  uint32_t k;
+  uint32_t switched_after = 0U;
+
+  five_by_five_cfg(&cfg);
+  maze_forget_map();
+  check(maze_begin(&cfg) == 0, "debounce: 5x5 begins, goal (5,1)");
+  check(maze_ogm_window(&oc, &clipped) == 0, "debounce: window");
+  s_ring_block = 0;
+  ring_ogm(&oc, 1);
+  maze_cont_get_stats(&s0);
+
+  pose = make_pose(0.0f, 1400.0f, 90.0f, 0.0f, 0.0f);
+  maze_cont_reset();
+  rr = maze_plan_continuous(&pose, h, Q_PATH_CAPACITY, &n, &info);
+  check(rr == MAZE_CONT_DRIVE && info.changed == 1U, "debounce: first plan adopted");
+  check(path_dir_y() > 100.0f, "debounce: first plan heads north (the short way)");
+
+  /* A one-frame block: HOLD, then the block is gone and the path is kept. */
+  block_from_car(&pose);
+  rr = maze_plan_continuous(&pose, h, Q_PATH_CAPACITY, &n, &info);
+  check(rr == MAZE_CONT_HOLD && info.hold == 1U, "debounce: blocked + U-turn plan -> HOLD 1");
+  check(path_dir_y() > 100.0f, "debounce: the kept path is not replaced while holding");
+  s_ring_block = 0;
+  ring_ogm(&oc, 1);
+  rr = maze_plan_continuous(&pose, h, Q_PATH_CAPACITY, &n, &info);
+  check(rr == MAZE_CONT_DRIVE && info.changed == 0U,
+        "debounce: block gone on the next frame -> no U-turn at all");
+  check(path_dir_y() > 100.0f, "debounce: still heading north");
+
+  /* A persistent block: HOLD for FLIP_CONFIRM-1 plans, then the U-turn. */
+  block_from_car(&pose);
+  for (k = 1U; k < (uint32_t)MAZE_CONT_FLIP_CONFIRM; k++)
+  {
+    rr = maze_plan_continuous(&pose, h, Q_PATH_CAPACITY, &n, &info);
+    check(rr == MAZE_CONT_HOLD && info.hold == (uint8_t)k, "debounce: persistent block held");
+  }
+  rr = maze_plan_continuous(&pose, h, Q_PATH_CAPACITY, &n, &info);
+  check(rr == MAZE_CONT_DRIVE && info.changed == 1U,
+        "debounce: U-turn adopted after MAZE_CONT_FLIP_CONFIRM plans");
+  check(path_dir_y() < -100.0f, "debounce: the adopted path heads south (round the ring)");
+
+  /* The block disappears (OGM artefact).  The way north is 2800 mm shorter,
+   * but it runs through the tabu point: kept for the tabu window, and only
+   * then does the ordinary hysteresis turn the car back. */
+  s_ring_block = 0;
+  ring_ogm(&oc, 1);
+  rr = maze_plan_continuous(&pose, h, Q_PATH_CAPACITY, &n, &info);
+  check(rr == MAZE_CONT_DRIVE && info.changed == 0U && info.tabu == 1U,
+        "debounce: the cheaper way back through the blocked spot is tabu");
+  check(path_dir_y() < -100.0f, "debounce: still heading south under the tabu");
+  for (k = 2U; k <= (uint32_t)MAZE_CONT_TABU_PLANS + 3U; k++)
+  {
+    rr = maze_plan_continuous(&pose, h, Q_PATH_CAPACITY, &n, &info);
+    if (rr == MAZE_CONT_DRIVE && info.changed == 1U)
+    {
+      switched_after = k;
+      break;
+    }
+  }
+  check(switched_after >= (uint32_t)MAZE_CONT_TABU_PLANS - 1U,
+        "debounce: no switch back while the tabu is active");
+  check(switched_after != 0U, "debounce: the tabu expires and the short way is taken again");
+  maze_cont_get_stats(&s1);
+  printf("debounce: holds=%lu tabu_kept=%lu switched back after %lu plans\n",
+         (unsigned long)(s1.holds - s0.holds), (unsigned long)(s1.tabu_kept - s0.tabu_kept),
+         (unsigned long)switched_after);
+
+  s_ring_block = 0;
+  ogm_init();
+  maze_forget_map();
+}
+
 int main(void)
 {
   test_north_run();
@@ -1075,6 +1858,9 @@ int main(void)
   test_ogm_window();
   test_astar_planner();
   test_observe_ogm();
+  test_continuous();
+  test_cont_two_walls();
+  test_cont_debounce();
   printf("\n%s: %d checks, %d failures\n",
          (failures == 0) ? "PASS" : "FAIL", checks, failures);
   return (failures == 0) ? 0 : 1;

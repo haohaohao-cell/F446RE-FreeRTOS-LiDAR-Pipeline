@@ -116,4 +116,43 @@ typedef struct
 void  lpf_init(lpf_t *f, float alpha);
 float lpf_step(lpf_t *f, float x);
 
+/* ========================================================================== */
+/* Gyro Z: spike rejection + zero-velocity bias tracking (2026-12-06)         */
+/* ========================================================================== */
+/* Brief 5a asks for "appropriate filtering of inertial data".  Two stages,
+ * both cheap enough for the 100 Hz IMU task:
+ *
+ *  1. Median of the last three raw samples.  A single corrupted I2C read
+ *     (a spike of hundreds of deg/s for 10 ms) would otherwise be integrated
+ *     straight into the heading; a median-3 removes it at the cost of one
+ *     sample (10 ms) of delay and no steady-state error.
+ *  2. ZUPT.  The boot calibration measures the bias once; it drifts with
+ *     temperature.  Whenever the WHEELS say the car is not moving and the rate
+ *     stays below GYRO_STILL_DPS for GYRO_STILL_MS, the car is known to be
+ *     still: the bias follows the measured rate (GYRO_BIAS_GAIN per sample,
+ *     each step capped) and the returned rate is exactly 0, so the heading
+ *     does not creep while parked.  The wheel condition is what keeps a real
+ *     slow turn while DRIVING from being absorbed into the bias.
+ *
+ * Returns the bias-corrected rate in deg/s that the caller integrates. */
+#define GYRO_STILL_DPS        2.0f
+#define GYRO_STILL_MS         500U
+#define GYRO_BIAS_GAIN        0.02f
+#define GYRO_BIAS_STEP_MAX    0.01f   /* deg/s per sample */
+
+typedef struct
+{
+  int16_t  hist[3];
+  uint8_t  n;           /* samples in hist (0..3)                         */
+  float    bias_dps;
+  float    still_s;     /* how long the still condition has held          */
+  uint8_t  still;       /* 1 = ZUPT active on the last sample             */
+  uint32_t spikes;      /* samples the median replaced                    */
+  uint32_t zupt_samples;
+} gyro_filter_t;
+
+void  gyro_filter_init(gyro_filter_t *f, float bias_dps);
+float gyro_filter_step(gyro_filter_t *f, int16_t raw, float lsb_per_dps,
+                       uint8_t wheels_still, float dt_s);
+
 #endif /* SENSOR_FILTER_H */

@@ -25,6 +25,9 @@
  *   M [<col> <row>]\n   maze run: let flood_nav plan to a CELL (maze.h);
  *                       bare "M" uses the compiled default goal
  *   S\n                 stop: clear Q_Path, PWM -> 0, keep the current pose
+ *   Z\n                 stop + zero the pose and drop the maze map
+ *   U [0|1]\n           collision-gate bypass: toggle, or set explicitly
+ *   N <0|1|2>\n         planner: 0 flood_nav legs, 1 A* legs, 2 continuous
  *   P\n                 query pose (debug)
  *   ?\n                 help
  *
@@ -55,7 +58,9 @@ typedef enum
   CMD_TYPE_QUERY = 2,   /* report pose; carries no target             */
   CMD_TYPE_ZERO  = 3,   /* clear path AND zero the pose ("Z")         */
   CMD_TYPE_MAZE  = 4,   /* maze run to cell (x_mm, y_mm) = (col, row) */
-  CMD_TYPE_BYPASS = 5   /* toggle the collision-gate bypass ("U")     */
+  CMD_TYPE_BYPASS = 5,  /* collision-gate bypass ("U" toggle, "U 0/1" set:
+                         * y_mm = 1 means explicit, x_mm = the value)  */
+  CMD_TYPE_PLANNER = 6  /* planner mode ("N 0|1|2"), x_mm = mode       */
 } cmd_type_t;
 
 /* Why CMD_TYPE_ZERO exists: the pose is relative to boot and the console key

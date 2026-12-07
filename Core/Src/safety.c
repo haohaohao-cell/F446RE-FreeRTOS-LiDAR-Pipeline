@@ -19,6 +19,12 @@ static safety_stats_t s_safety;
  * safety_health() touches it, as documented. */
 static uint32_t s_last_health;
 
+/* Supervisor state, see safety_supervise() (defined further down). */
+static uint8_t  s_sup_was_active;
+static uint8_t  s_sup_tripped;
+static uint32_t s_sup_base;
+static uint32_t s_sup_trips;
+
 static void safety_latch_bit(safety_fault_t fault)
 {
   uint32_t bit = SAFETY_FAULT_BIT(fault);
@@ -40,6 +46,10 @@ void safety_init(void)
   s_safety.battery_mv_min = 0xFFFFU;
   s_safety.require_imu = 1U;
   s_last_health = 0U;
+  s_sup_was_active = 0U;
+  s_sup_tripped = 0U;
+  s_sup_base = 0U;
+  s_sup_trips = 0U;
 }
 
 void safety_arm(uint8_t on)
@@ -229,6 +239,77 @@ uint8_t safety_watchdog_ok(uint32_t now_ms)
     return 0U;
   }
   return (safety_health(now_ms) == 0U) ? 1U : 0U;
+}
+
+/* Same mask as safety_health(), without touching the edge counters: for the
+ * supervisor, which runs at 20 Hz while safety_health() is the 1 Hz logger's. */
+uint32_t safety_peek(uint32_t now_ms)
+{
+  uint32_t h = s_safety.latched;
+
+  if (s_safety.armed != 0U)
+  {
+    if ((uint32_t)(now_ms - s_safety.last_control_ms) > SAFETY_CONTROL_STALE_MS)
+    {
+      h |= SAFETY_FAULT_BIT(SAFETY_FAULT_CONTROL);
+    }
+    if ((uint32_t)(now_ms - s_safety.last_pose_ms) > SAFETY_POSE_STALE_MS)
+    {
+      h |= SAFETY_FAULT_BIT(SAFETY_FAULT_POSE);
+    }
+    if ((uint32_t)(now_ms - s_safety.last_lidar_ms) > SAFETY_LIDAR_STALE_MS)
+    {
+      h |= SAFETY_FAULT_BIT(SAFETY_FAULT_LIDAR);
+    }
+    if ((s_safety.require_imu != 0U) &&
+        ((uint32_t)(now_ms - s_safety.last_imu_ms) > SAFETY_IMU_STALE_MS))
+    {
+      h |= SAFETY_FAULT_BIT(SAFETY_FAULT_IMU);
+    }
+  }
+  return h;
+}
+
+/* ---- supervisor (2026-12-06): state is declared at the top of the file --- */
+uint32_t safety_supervise(uint8_t run_active, uint32_t now_ms)
+{
+  uint32_t mask;
+  uint32_t fresh;
+
+  if ((run_active != 0U) && (s_sup_was_active == 0U))
+  {
+    /* Starting a run is the operator's explicit reset of the event latches
+     * (a stall from the previous run must not end this one), and whatever is
+     * ALREADY wrong now is the baseline: the run was started knowingly, and a
+     * fault that was present before the start cannot be what this run did. */
+    safety_clear_latches();
+    s_sup_base = safety_peek(now_ms) & SAFETY_ACT_MASK;
+    s_sup_tripped = 0U;
+  }
+  s_sup_was_active = (run_active != 0U) ? 1U : 0U;
+  if (run_active == 0U)
+  {
+    return 0U;
+  }
+  mask = safety_peek(now_ms) & SAFETY_ACT_MASK;
+  fresh = mask & ~s_sup_base;
+  if ((fresh != 0U) && (s_sup_tripped == 0U))
+  {
+    s_sup_tripped = 1U;   /* one stop per run, not one per call */
+    s_sup_trips++;
+    return fresh;
+  }
+  return 0U;
+}
+
+uint32_t safety_supervise_base(void)
+{
+  return s_sup_base;
+}
+
+uint32_t safety_supervise_trips(void)
+{
+  return s_sup_trips;
 }
 
 void safety_get_stats(safety_stats_t *out)

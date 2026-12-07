@@ -235,6 +235,117 @@ static void test_text(void)
 }
 
 /* -------------------------------------------------------------------------- */
+/* supervisor: only faults that appear during a run are acted on              */
+/* -------------------------------------------------------------------------- */
+static void test_supervisor(void)
+{
+  uint32_t t = 10000U;
+  uint32_t r;
+  int k;
+
+  safety_init();
+  safety_arm(1U);
+  tick_all(t);
+
+  /* Idle: never acts, whatever is wrong. */
+  check(safety_supervise(0U, t + 5000U) == 0U, "sup: idle never acts");
+
+  /* Healthy run: nothing to do. */
+  tick_all(t);
+  check(safety_supervise(1U, t) == 0U, "sup: healthy run start");
+  for (k = 1; k <= 20; k++)
+  {
+    tick_all(t + (uint32_t)k * 50U);
+    check(safety_supervise(1U, t + (uint32_t)k * 50U) == 0U, "sup: healthy run continues");
+  }
+  t += 1000U;
+
+  /* LiDAR stops mid-run -> one trip with exactly that fault, then silence. */
+  safety_tick_control(t); safety_tick_pose(t); safety_tick_imu(t, 1U);
+  for (k = 1; k <= 30; k++)
+  {
+    uint32_t now = t + (uint32_t)k * 50U;
+
+    safety_tick_control(now); safety_tick_pose(now); safety_tick_imu(now, 1U);
+    r = safety_supervise(1U, now);
+    if (r != 0U)
+    {
+      break;
+    }
+  }
+  check(r == BIT(SAFETY_FAULT_LIDAR), "sup: LiDAR lost mid-run -> trip on lidar-stale");
+  check(k * 50 > (int)SAFETY_LIDAR_STALE_MS - 50 && k * 50 <= (int)SAFETY_LIDAR_STALE_MS + 100,
+        "sup: trips right after the LiDAR window");
+  check(safety_supervise(1U, t + 2000U) == 0U, "sup: one trip per run, not one per call");
+  check(safety_supervise_trips() == 1U, "sup: trip counted");
+
+  /* Run ends; a new run starts with the LiDAR STILL dead: baseline, no trip
+   * (the 12-06 clock artefact case), but a NEW fault still trips. */
+  t += 3000U;
+  check(safety_supervise(0U, t) == 0U, "sup: run ended");
+  safety_tick_control(t); safety_tick_pose(t); safety_tick_imu(t, 1U);
+  check(safety_supervise(1U, t) == 0U, "sup: fault present at start is the baseline");
+  check(safety_supervise_base() == BIT(SAFETY_FAULT_LIDAR), "sup: baseline = lidar-stale");
+  for (k = 1; k <= 10; k++)
+  {
+    uint32_t now = t + (uint32_t)k * 50U;
+
+    safety_tick_control(now); safety_tick_pose(now); safety_tick_imu(now, 1U);
+    check(safety_supervise(1U, now) == 0U, "sup: baseline fault alone never trips");
+  }
+  /* The wheel jams: stall latches after 500 ms -> trip on stall only. */
+  r = 0U;
+  for (k = 1; k <= 20 && r == 0U; k++)
+  {
+    uint32_t now = t + 500U + (uint32_t)k * 50U;
+
+    safety_tick_control(now); safety_tick_pose(now); safety_tick_imu(now, 1U);
+    safety_update_motion(0, 60, 60, 60, now);
+    r = safety_supervise(1U, now);
+  }
+  check(r == BIT(SAFETY_FAULT_STALL), "sup: a stall during the run trips (baseline not reported)");
+
+  /* Next run: the stall latch is cleared by starting the run. */
+  t += 5000U;
+  (void)safety_supervise(0U, t);
+  tick_all(t);
+  safety_update_motion(0, 0, 0, 0, t);
+  check(safety_supervise(1U, t) == 0U, "sup: starting a run clears the stall latch");
+  check((safety_peek(t) & BIT(SAFETY_FAULT_STALL)) == 0U, "sup: stall no longer latched");
+
+  /* IMU loss is a degraded mode, never a trip. */
+  for (k = 1; k <= 30; k++)
+  {
+    uint32_t now = t + (uint32_t)k * 50U;
+
+    safety_tick_control(now); safety_tick_pose(now); safety_tick_lidar(now, 1U);
+    check(safety_supervise(1U, now) == 0U, "sup: IMU loss alone does not stop the run");
+  }
+  check((safety_peek(t + 1500U) & BIT(SAFETY_FAULT_IMU)) != 0U, "sup: ... but it is detected");
+
+  /* Control task dead mid-run (the case the caller handles with a direct
+   * PWM cut). */
+  (void)safety_supervise(0U, t + 2000U);
+  tick_all(t + 2000U);
+  (void)safety_supervise(1U, t + 2000U);
+  safety_tick_pose(t + 2200U); safety_tick_lidar(t + 2200U, 1U); safety_tick_imu(t + 2200U, 1U);
+  r = safety_supervise(1U, t + 2200U);
+  check((r & BIT(SAFETY_FAULT_CONTROL)) != 0U, "sup: dead control task trips");
+
+  /* peek does not move the 1 Hz logger's edge counters. */
+  {
+    safety_stats_t a;
+    safety_stats_t b;
+
+    safety_get_stats(&a);
+    (void)safety_peek(t + 9000U);
+    (void)safety_peek(t + 9000U);
+    safety_get_stats(&b);
+    check(memcmp(a.events, b.events, sizeof(a.events)) == 0, "sup: peek leaves the event counters alone");
+  }
+}
+
+/* -------------------------------------------------------------------------- */
 int main(void)
 {
   test_boot_and_liveness();
@@ -242,6 +353,7 @@ int main(void)
   test_stall();
   test_battery_and_estop();
   test_text();
+  test_supervisor();
 
   printf("\nPASS: %d checks, %d failures\n", checks, failures);
   return (failures == 0) ? 0 : 1;

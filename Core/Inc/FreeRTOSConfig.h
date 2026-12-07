@@ -157,7 +157,13 @@
 /*-----------------------------------------------------------
  * Assertion
  *----------------------------------------------------------*/
+/* A failed kernel assertion halts the system: the motors are switched off
+   FIRST (register writes only, motor.c), otherwise the last PWM duty keeps
+   driving the car while the CPU spins here. */
+#if !defined(__ASSEMBLER__) && !defined(__IAR_SYSTEMS_ASM__)
+extern void motor_emergency_off(void);
+#endif
 #define configASSERT(x) \
-  if ((x) == 0) { taskDISABLE_INTERRUPTS(); for (;;) { } }
+  if ((x) == 0) { taskDISABLE_INTERRUPTS(); motor_emergency_off(); for (;;) { } }
 
 #endif /* FREERTOS_CONFIG_H */

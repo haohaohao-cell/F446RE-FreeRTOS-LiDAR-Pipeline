@@ -1,5 +1,6 @@
 #include "telemetry.h"
 #include "main.h"
+#include <stddef.h>
 #include <string.h>
 
 extern UART_HandleTypeDef huart5;
@@ -290,9 +291,69 @@ void telemetry_on_error(void)
   stats.errors++;
 }
 
+int telemetry_send_nav(const telemetry_nav_t *n, const char *log, uint8_t log_len)
+{
+  uint16_t pos;
+  uint16_t i;
+
+  if ((n == NULL) || (tx_busy != 0U))
+  {
+    return -1;
+  }
+  if (log == NULL)
+  {
+    log_len = 0U;
+  }
+  if (log_len > TELEMETRY_NAV_LOG_MAX)
+  {
+    log_len = (uint8_t)TELEMETRY_NAV_LOG_MAX;
+  }
+
+  pos = frame_start(TELEMETRY_NAV, (uint16_t)(TELEMETRY_NAV_FIXED + 1U + log_len));
+  put32(&tx_buf[pos], n->t_ms);            pos += 4U;
+  put16(&tx_buf[pos], (uint16_t)n->x_mm);  pos += 2U;
+  put16(&tx_buf[pos], (uint16_t)n->y_mm);  pos += 2U;
+  put16(&tx_buf[pos], (uint16_t)n->heading_cdeg); pos += 2U;
+  put16(&tx_buf[pos], (uint16_t)n->gz_ddps);      pos += 2U;
+  put16(&tx_buf[pos], (uint16_t)n->v_mm_s);       pos += 2U;
+  put16(&tx_buf[pos], (uint16_t)n->w_ddps);       pos += 2U;
+  put16(&tx_buf[pos], (uint16_t)n->tgt_l);        pos += 2U;
+  put16(&tx_buf[pos], (uint16_t)n->tgt_r);        pos += 2U;
+  put16(&tx_buf[pos], (uint16_t)n->fb_l);         pos += 2U;
+  put16(&tx_buf[pos], (uint16_t)n->fb_r);         pos += 2U;
+  put16(&tx_buf[pos], (uint16_t)n->pwm_l);        pos += 2U;
+  put16(&tx_buf[pos], (uint16_t)n->pwm_r);        pos += 2U;
+  tx_buf[pos++] = n->maze_state;
+  tx_buf[pos++] = n->planner;
+  tx_buf[pos++] = n->flags;
+  tx_buf[pos++] = (uint8_t)n->guard;
+  put16(&tx_buf[pos], n->plan_us);      pos += 2U;
+  put16(&tx_buf[pos], n->plan_us_max);  pos += 2U;
+  put16(&tx_buf[pos], n->gyro_sat);     pos += 2U;
+  put16(&tx_buf[pos], n->windup);       pos += 2U;
+  put16(&tx_buf[pos], n->pivot_holds);  pos += 2U;
+  tx_buf[pos++] = n->q_path;
+  tx_buf[pos++] = n->goal_col;
+  tx_buf[pos++] = n->goal_row;
+  tx_buf[pos++] = n->scale_pct;
+  tx_buf[pos++] = log_len;
+  for (i = 0U; i < (uint16_t)log_len; i++)
+  {
+    tx_buf[pos++] = (uint8_t)log[i];
+  }
+
+  pos = frame_finish(pos);
+  return frame_send(pos);
+}
+
 void telemetry_on_tx_complete(void)
 {
   tx_busy = 0U;
+}
+
+uint8_t telemetry_tx_idle(void)
+{
+  return (tx_busy == 0U) ? 1U : 0U;
 }
 
 void telemetry_get_stats(telemetry_stats_t *out)

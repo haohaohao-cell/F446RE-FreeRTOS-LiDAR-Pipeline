@@ -135,6 +135,34 @@ uint32_t safety_health(uint32_t now_ms);
 /* 1 when the IWDG may be fed: armed, no latched fault, no live fault. */
 uint8_t safety_watchdog_ok(uint32_t now_ms);
 
+/* Current fault mask WITHOUT updating the edge counters (any task). */
+uint32_t safety_peek(uint32_t now_ms);
+
+/* ---- supervisor: turns detection into a safe stop (2026-12-06) -----------
+ * Call at a fixed rate (the firmware: 20 Hz, BT TX task) with run_active = 1
+ * while the car is executing a run.  Returns the mask of faults the caller
+ * must act on NOW (stop the run, motors off), at most once per run, else 0.
+ *
+ * Only faults that appear DURING the run count.  At the start of a run the
+ * event latches are cleared (starting a run is the operator's reset) and the
+ * faults already present become the baseline.  Reason: the 12-06 boards logged
+ * lidar-stale / imu-stale continuously because of a clock mix-up (fixed the
+ * same day, not yet re-verified on the board); acting on a fault that was
+ * already there when the operator pressed Start would stop every run, while a
+ * fault that APPEARS mid-run is exactly what this layer exists for.
+ *
+ * IMU loss is NOT acted on: the pose falls back to the wheels by design
+ * (pose.c), which is a documented degraded mode, not a reason to stop. */
+#define SAFETY_ACT_MASK  (SAFETY_FAULT_BIT(SAFETY_FAULT_CONTROL) | \
+                          SAFETY_FAULT_BIT(SAFETY_FAULT_POSE)    | \
+                          SAFETY_FAULT_BIT(SAFETY_FAULT_LIDAR)   | \
+                          SAFETY_FAULT_BIT(SAFETY_FAULT_STALL)   | \
+                          SAFETY_FAULT_BIT(SAFETY_FAULT_BATTERY) | \
+                          SAFETY_FAULT_BIT(SAFETY_FAULT_ESTOP))
+uint32_t safety_supervise(uint8_t run_active, uint32_t now_ms);
+uint32_t safety_supervise_base(void);    /* faults ignored for this run   */
+uint32_t safety_supervise_trips(void);   /* safe stops performed so far   */
+
 /* Make the IMU optional (bring-up, or a documented degraded mode). */
 void safety_require_imu(uint8_t on);
 

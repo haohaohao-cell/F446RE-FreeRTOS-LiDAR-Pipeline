@@ -389,6 +389,159 @@ static void test_scan_roundtrip(void)
 }
 
 /* -------------------------------------------------------------------------- */
+/* Tracker: icp_track_step() on a ray-cast room (firmware integration)        */
+/* -------------------------------------------------------------------------- */
+/* A 3.5 m room with an interior L wall, so the geometry is not symmetric.
+ * Scans are cast from the TRUE pose; the tracker gets an odometry pose that
+ * under-counts distance (x0.9) and turning (1.0 of 1.5 deg per step). */
+typedef struct { float x0, y0, x1, y1; } seg_t;
+static const seg_t s_room[] = {
+  {-1750, -1750, 1750, -1750}, {1750, -1750, 1750, 1750},
+  {1750, 1750, -1750, 1750},   {-1750, 1750, -1750, -1750},
+  {-600, 400, 700, 400},       {700, 400, 700, 1300},       /* the L */
+  {-1200, -900, -1200, -300}                                   /* a stub */
+};
+
+static float room_cast(float x, float y, float ang_deg)
+{
+  float a = ang_deg * 3.14159265f / 180.0f;
+  float dx = cosf(a);
+  float dy = sinf(a);
+  float best = 1.0e9f;
+  unsigned i;
+
+  for (i = 0U; i < sizeof(s_room) / sizeof(s_room[0]); i++)
+  {
+    float ex = s_room[i].x1 - s_room[i].x0;
+    float ey = s_room[i].y1 - s_room[i].y0;
+    float den = dx * ey - dy * ex;
+    float t;
+    float u;
+
+    if (fabsf(den) < 1e-9f) continue;
+    t = ((s_room[i].x0 - x) * ey - (s_room[i].y0 - y) * ex) / den;
+    u = ((s_room[i].x0 - x) * dy - (s_room[i].y0 - y) * dx) / den;
+    if (t > 0.0f && u >= 0.0f && u <= 1.0f && t < best) best = t;
+  }
+  return best;
+}
+
+/* Pose frame: heading from +x, 90 = forward at boot.  Bin b is b deg CW of
+ * the car's forward axis, i.e. world angle h - b. */
+static void room_scan(float x, float y, float h, uint16_t *dist, uint32_t *age, uint8_t *has)
+{
+  uint16_t b;
+
+  for (b = 0U; b < BINS; b++)
+  {
+    float d = room_cast(x, y, h - (float)b);
+
+    age[b] = 0U;
+    has[b] = (d < 3900.0f) ? 1U : 0U;
+    dist[b] = has[b] ? (uint16_t)(d + 0.5f) : 0U;
+  }
+}
+
+static float wrap180(float a)
+{
+  while (a > 180.0f) a -= 360.0f;
+  while (a <= -180.0f) a += 360.0f;
+  return a;
+}
+
+/* Drive STEPS steps; returns the final position / heading error of the
+ * estimate.  apply = 0: pure odometry (shadow), 1: corrections applied. */
+static void track_run(uint8_t apply, float *err_mm, float *err_deg, icp_track_stats_t *st)
+{
+  uint16_t dist[BINS];
+  uint32_t age[BINS];
+  uint8_t  has[BINS];
+  float tx = -800.0f, ty = -1000.0f, th = 90.0f;      /* truth    */
+  icp_pose_t est = { -800.0f, -1000.0f, 90.0f };      /* estimate */
+  int k;
+
+  icp_track_reset();
+  for (k = 0; k <= 30; k++)
+  {
+    icp_pose_t corr;
+
+    if (k > 0)
+    {
+      /* True motion: 40 mm forward, +1.5 deg.  Odometry: 36 mm, +1.0 deg. */
+      float hr = th * 3.14159265f / 180.0f;
+      float er = est.theta_deg * 3.14159265f / 180.0f;
+
+      tx += 40.0f * cosf(hr);
+      ty += 40.0f * sinf(hr);
+      th = wrap180(th + 1.5f);
+      est.x_mm += 36.0f * cosf(er);
+      est.y_mm += 36.0f * sinf(er);
+      est.theta_deg = wrap180(est.theta_deg + 1.0f);
+    }
+    room_scan(tx, ty, th, dist, age, has);
+    if (icp_track_step(dist, age, has, 1U, &est, apply, &corr) != ICP_FUSE_REJECT && apply)
+    {
+      est.x_mm += corr.x_mm;
+      est.y_mm += corr.y_mm;
+      est.theta_deg = wrap180(est.theta_deg + corr.theta_deg);
+    }
+  }
+  *err_mm = hypotf(est.x_mm - tx, est.y_mm - ty);
+  *err_deg = fabsf(wrap180(est.theta_deg - th));
+  icp_track_get_stats(st);
+}
+
+static void test_tracker(void)
+{
+  icp_track_stats_t s0;
+  icp_track_stats_t s1;
+  icp_pose_t odom = { 0.0f, 0.0f, 90.0f };
+  icp_pose_t corr;
+  uint16_t dist[BINS];
+  uint32_t age[BINS];
+  uint8_t has[BINS];
+  float e0_mm, e0_deg, e1_mm, e1_deg;
+
+  /* Arguments and the first call (no reference yet). */
+  check(icp_track_step(NULL, NULL, NULL, 1U, NULL, 0U, &corr) == ICP_FUSE_REJECT,
+        "tracker: NULL pose -> REJECT");
+  icp_track_reset();
+  room_scan(0.0f, 0.0f, 90.0f, dist, age, has);
+  check(icp_track_step(dist, age, has, 1U, &odom, 0U, &corr) == ICP_FUSE_REJECT,
+        "tracker: the first scan only becomes the reference");
+  icp_track_get_stats(&s0);
+  check(s0.runs == 0U, "tracker: no match without a reference");
+
+  /* Standing still: the second scan matches with ~zero correction. */
+  (void)icp_track_step(dist, age, has, 1U, &odom, 0U, &corr);
+  icp_track_get_stats(&s0);
+  check(s0.matched == 1U && s0.accepted == 1U, "tracker: identical scans match and are accepted");
+  check(fabsf(corr.x_mm) < 2.0f && fabsf(corr.y_mm) < 2.0f && fabsf(corr.theta_deg) < 0.2f,
+        "tracker: standing still -> correction ~0");
+
+  /* Too few points (all bins stale) breaks the chain instead of matching. */
+  memset(age, 0xFF, sizeof(age));
+  check(icp_track_step(dist, age, has, 1U, &odom, 0U, &corr) == ICP_FUSE_REJECT,
+        "tracker: a stale scan is rejected");
+  icp_track_get_stats(&s1);
+  check(s1.too_few == s0.too_few + 1U, "tracker: counted as too few points");
+
+  /* Drift: shadow vs apply over 30 steps (1.2 m, 45 deg true turn). */
+  track_run(0U, &e0_mm, &e0_deg, &s0);
+  track_run(1U, &e1_mm, &e1_deg, &s1);
+  printf("tracker: odometry only %.0f mm / %.1f deg | ICP applied %.0f mm / %.1f deg | "
+         "accepted %lu/%lu, applied %lu\n", e0_mm, e0_deg, e1_mm, e1_deg,
+         (unsigned long)s1.accepted, (unsigned long)s1.runs, (unsigned long)s1.applied);
+  check(s0.applied == 0U, "tracker: shadow mode applies nothing");
+  check(s0.accepted >= 25U, "tracker: shadow mode still matches (it measures the drift)");
+  check(e0_deg > 10.0f && e0_mm > 100.0f, "tracker: the odometry model really drifts");
+  check(s1.accepted >= 25U && s1.applied == s1.accepted, "tracker: apply mode accepts and applies");
+  check(e1_mm < 0.3f * e0_mm, "tracker: ICP cuts the position drift by > 70%");
+  check(e1_deg < 0.3f * e0_deg, "tracker: ICP cuts the heading drift by > 70%");
+  check(e1_mm < 60.0f && e1_deg < 3.0f, "tracker: ICP-corrected pose within 60 mm / 3 deg after 1.2 m");
+}
+
+/* -------------------------------------------------------------------------- */
 int main(void)
 {
   uint16_t dist[BINS];
@@ -406,6 +559,7 @@ int main(void)
   test_rejections();
   test_fusion();
   test_scan_roundtrip();
+  test_tracker();
 
   printf("\nPASS: %d checks, %d failures\n", checks, failures);
   return (failures == 0) ? 0 : 1;

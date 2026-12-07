@@ -126,6 +126,7 @@ body{
   width:38px; border:1px solid #dbe2ee; border-radius:8px; padding:5px 6px;
   text-align:center; font:inherit; font-weight:650; color:var(--ink); background:#f8fafc;
 }
+.fields input.wide{width:62px}
 .kv{
   display:flex; justify-content:space-between; gap:10px; padding:7px 0;
   border-bottom:1px dashed #eef2f8; font-size:12px; color:var(--muted);
@@ -150,6 +151,34 @@ pre{
 #events{list-style:none; margin:0; padding:0; font-size:11px; color:#475569; max-height:110px; overflow:hidden}
 #events li{padding:4px 0; border-bottom:1px dashed #eef2f8; white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
 #events li:last-child{border:none}
+
+/* ---- control segments (planner / guard) ---- */
+.seg{display:flex; align-items:center; gap:6px; margin-top:10px; flex-wrap:wrap}
+.seg-label{font-size:12px; color:var(--muted); min-width:48px}
+.seg-btn{
+  border:1px solid #dbe2ee; background:#fff; color:var(--ink); border-radius:999px;
+  padding:5px 11px; font:inherit; font-size:12px; font-weight:650; cursor:pointer;
+}
+.seg-btn:hover{background:#f8fafc}
+.seg-btn.on{background:var(--blue); border-color:var(--blue); color:#fff}
+.seg-btn.warn.on{background:var(--red); border-color:var(--red); color:#fff}
+.seg-btn:disabled{opacity:.42; cursor:not-allowed}
+.pend{font-style:normal; font-size:11px; font-weight:650; color:#b45309; margin-left:4px}
+
+/* ---- diagnosis grid ---- */
+.diag{display:grid; grid-template-columns:1fr 1fr; gap:6px 12px}
+.diag div{display:flex; flex-direction:column; padding:6px 8px; background:#f8fafc;
+  border:1px solid #eef2f8; border-radius:9px}
+.diag span{font-size:11px; color:var(--muted)}
+.diag b{font-size:13px; font-variant-numeric:tabular-nums; font-weight:650; margin-top:1px}
+.diag b.alarm{color:var(--red)}
+
+/* ---- on-board log ---- */
+.logcard{grid-column:1/-1}
+#btlog{max-height:260px; overflow:auto; background:#0f172a; color:#e2e8f0;
+  border-radius:10px; padding:10px 12px; font-size:11px}
+#btlog .w{color:#fca5a5} #btlog .g{color:#86efac} #btlog .c{color:#93c5fd}
+.cmdlog{margin-top:8px; max-height:70px; overflow:auto; color:#64748b}
 
 @media (max-width:1100px){
   .grid{grid-template-columns:1fr}

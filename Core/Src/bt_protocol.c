@@ -299,17 +299,64 @@ int bt_parse_line(const char *line, cmd_msg_t *out)
       /* Collision-gate bypass over the Bluetooth link.  Until 2026-12-06 this
        * existed only as the USB console key 'u', which meant every field run
        * needed the ST-Link cable; the whole point of the Bluetooth command set
-       * is an untethered run.  Toggles, exactly like the console key. */
+       * is an untethered run.
+       *   "U"   toggles, exactly like the console key  (y_mm = 0)
+       *   "U 0" / "U 1" set it explicitly                 (y_mm = 1, x_mm = value)
+       * The explicit form exists for the web UI: a toggle sent twice by a
+       * retrying client would silently cancel itself. */
+    {
+      int16_t val = 0;
+      int16_t explicit_set = 0;
+
+      bt_skip_spaces(&p);
       if (bt_at_end(p) == 0)
       {
-        return BT_ERR_SYNTAX;
+        int32_t v = 0;
+        int st = bt_parse_int(&p, &v);
+
+        if ((st != BT_OK) || (bt_at_end(p) == 0))
+        {
+          return BT_ERR_SYNTAX;
+        }
+        if ((v != 0) && (v != 1))
+        {
+          return BT_ERR_RANGE;
+        }
+        val = (int16_t)v;
+        explicit_set = 1;
       }
       out->type = (uint8_t)CMD_TYPE_BYPASS;
       out->reserved = 0U;
-      out->x_mm = 0;
+      out->x_mm = val;
+      out->y_mm = explicit_set;
+      out->reserved2 = 0U;
+      return BT_OK;
+    }
+
+    case 'N':
+    {
+      /* "N <mode>": planner mode, 0 = flood_nav legs, 1 = A* legs,
+       * 2 = continuous (maze.h MAZE_PLANNER_*).  Applies to the next run. */
+      int32_t v = 0;
+      int st;
+
+      bt_skip_spaces(&p);
+      st = bt_parse_int(&p, &v);
+      if ((st != BT_OK) || (bt_at_end(p) == 0))
+      {
+        return BT_ERR_SYNTAX;
+      }
+      if ((v < 0) || (v > 2))
+      {
+        return BT_ERR_RANGE;
+      }
+      out->type = (uint8_t)CMD_TYPE_PLANNER;
+      out->reserved = 0U;
+      out->x_mm = (int16_t)v;
       out->y_mm = 0;
       out->reserved2 = 0U;
       return BT_OK;
+    }
 
     default:
       return BT_ERR_SYNTAX;

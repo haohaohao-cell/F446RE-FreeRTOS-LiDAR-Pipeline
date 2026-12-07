@@ -42,9 +42,11 @@ typedef struct
 {
   uint32_t updates;
   uint32_t imu_missing;   /* updates where the gyro was stale                */
+  uint32_t gyro_saturated;/* updates bridged by the wheels (gyro clipped)    */
   float    odo_mm;        /* cumulative path length (sign lost)              */
   float    left_mm;
   float    right_mm;
+  uint32_t corrections;   /* pose_correct() requests applied                */
 } pose_stats_t;
 
 /* Zero the pose.  Call once before the scheduler starts. */
@@ -59,6 +61,12 @@ void pose_get(pose_t *out);
 
 /* Define the current position as the origin (same orientation). */
 void pose_reset(void);
+
+/* Add a correction (pose frame, mm / deg) to the pose.  Safe from any task:
+ * it is only queued here and applied by the Pose task at the start of its next
+ * update, so the owner stays the only writer of the pose.  Used by the ICP
+ * tracker (LiDAR task) when the correction is switched on. */
+void pose_correct(float dx_mm, float dy_mm, float dtheta_deg);
 
 void pose_get_stats(pose_stats_t *out);
 

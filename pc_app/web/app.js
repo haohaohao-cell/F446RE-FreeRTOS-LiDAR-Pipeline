@@ -78,6 +78,17 @@ function draw() {
 
     ctx.beginPath(); ctx.arc(X(0), Y(0), 5, 0, Math.PI * 2);
     ctx.strokeStyle = "#16a34a"; ctx.lineWidth = 2.5; ctx.stroke();
+
+    // Pending goal from the settings card (not sent yet): dashed orange ring.
+    const t = readTask();
+    if (!t.err && t.mode === "maze" && (t.goal[0] !== S.goal.col || t.goal[1] !== S.goal.row)) {
+      const px = (t.goal[0] - 1) * CELL, py = (5 - t.goal[1]) * CELL;
+      ctx.save();
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath(); ctx.arc(X(px), Y(py), 10, 0, Math.PI * 2);
+      ctx.strokeStyle = "#f59e0b"; ctx.lineWidth = 2; ctx.stroke();
+      ctx.restore();
+    }
   }
 
   if (!S) { return; }
@@ -176,8 +187,14 @@ function updateDom() {
   const p = S.pose;
   $("mode").innerHTML = `<span class="dot"></span>${S.sim ? "仿真" : "实车"}`;
   $("mode").className = "pill " + (S.sim ? "warn" : "blue");
-  $("conn").innerHTML = `<span class="dot"></span>${S.sim ? "无车 · 仿真帧" : "COM10 · " + S.link.frames + " 帧"}`;
-  $("conn").className = "pill " + (S.link.frames > 0 ? "ok" : "bad");
+  const ls = S.link_status;
+  if (!S.sim && ls && ls !== "connected") {
+    $("conn").innerHTML = `<span class="dot"></span>COM10 ${ls === "retrying" ? "蓝牙未连上，自动重连中…" : "连接中…"}`;
+    $("conn").className = "pill bad";
+  } else {
+    $("conn").innerHTML = `<span class="dot"></span>${S.sim ? "无车 · 仿真帧" : "COM10 · " + S.link.frames + " 帧"}`;
+    $("conn").className = "pill " + (S.link.frames > 0 ? "ok" : "bad");
+  }
   $("rate").textContent = rate ? `${rate.toFixed(0)} 帧/秒` : "— 帧/秒";
 
   $("px").textContent = p.x.toFixed(0) + " mm";
@@ -202,9 +219,22 @@ function updateDom() {
       (k === "drive" && run === "running") || (k === "plan" && run === "idle" && hasAlign && !hasPlan));
   });
   $("goalcell").textContent = `${S.goal.col},${S.goal.row}`;
+  {
+    // The settings card is local until Start: show the pending goal next to
+    // the one the car is actually working on, so an edit is visibly "not sent".
+    const t = readTask();
+    const pend = (!t.err && t.mode === "maze" &&
+                  (t.goal[0] !== S.goal.col || t.goal[1] !== S.goal.row)) ? t.goal : null;
+    $("goalpend").textContent = pend ? `待开始 ${pend[0]},${pend[1]}` : "";
+  }
   $("legs").textContent = S.maze.legs;
   $("edges").textContent = S.maze.edges;
-  $("planner").textContent = (S.maze.state || "").includes("*") ? "A* (探测)" : "flood_nav";
+  const nav = S.nav || {};
+  const pl = nav.planner || ((S.maze.state || "").slice(-1));
+  const plName = { C: "C · 连续 A* + 平滑", F: "F · flood_nav 逐段", A: "A · A* 逐段" }[pl] || "—";
+  $("planner").textContent = plName;
+  updateNav(nav);
+  updateLog();
 
   $("loc-pose").textContent = `${p.x.toFixed(0)}, ${p.y.toFixed(0)} mm`;
   $("loc-h").textContent = `${p.h.toFixed(1)}° / ${p.imu.toFixed(1)}°`;
@@ -222,15 +252,65 @@ function updateDom() {
     : "<li>—</li>";
 
   $("bench").checked = !!S.bench;
-  document.querySelectorAll(".ctrl-grid .btn").forEach((b) => { b.disabled = !S.bench; });
+  document.querySelectorAll(".ctrl-grid .btn, .seg-btn").forEach((b) => { b.disabled = !S.bench; });
+  $("btn-stop").disabled = false;           // stop always works
+  // Choosing a task is local only (nothing is sent), so it is never disabled.
+  document.querySelectorAll(".mode-btn").forEach((b) => { b.disabled = false; });
   $("bypass").hidden = !S.bypass;
-  $("btn-bypass").textContent = S.bypass ? "关闭碰撞旁路 (U)" : "碰撞旁路 U（UNSAFE）";
-  $("btn-goal").disabled = !S.bench;
+  $("btn-guard-on").classList.toggle("on", !S.bypass);
+  $("btn-guard-off").classList.toggle("on", !!S.bypass);
+  document.querySelectorAll("#planner-seg .seg-btn").forEach((b) => {
+    const letter = { 2: "C", 0: "F", 1: "A" }[b.dataset.p];
+    b.classList.toggle("on", letter === pl);
+  });
   const hint = $("benchhint");
   hint.textContent = S.bench
-    ? "台架控制开启 · PC 会发 Z/M/S（正式跑请关闭）"
-    : "台架控制关闭 · 只读遥测";
+    ? "台架控制开启 · PC 会发 Z/M/S/U/N（正式计时跑请关闭）"
+    : "台架控制关闭 · 只读遥测（停车按钮始终可用）";
   hint.className = "hint" + (S.bench ? " on" : "");
+}
+
+const STATE_NAME = { I: "待命", R: "运行", D: "到达", B: "被拦", N: "无路", T: "超时", E: "错误", "-": "—" };
+
+function updateNav(n) {
+  const pill = $("navpill");
+  if (!n || n.t_ms === undefined) {
+    pill.textContent = "无 NAV"; pill.className = "pill bad";
+    return;
+  }
+  pill.textContent = `${S.nav_frames} 帧`; pill.className = "pill ok";
+  const set = (id, txt, alarm) => { const e = $(id); e.textContent = txt; e.classList.toggle("alarm", !!alarm); };
+  set("d-state", `${STATE_NAME[n.state] || n.state} / ${n.planner}${n.run ? " · 运行中" : ""}`);
+  set("d-gz", `${n.gz.toFixed(1)} °/s`, Math.abs(n.gz) > 900 || n.gyro_clip);
+  set("d-hsrc", n.heading_wheels ? "轮差（陀螺不可用/削顶）" : "陀螺", n.heading_wheels);
+  set("d-gsat", String(n.gyro_sat), n.gyro_sat > 0);
+  set("d-tgt", `${n.tgt_l} / ${n.tgt_r}`);
+  set("d-fb", `${n.fb_l} / ${n.fb_r}`);
+  set("d-pwm", `${n.pwm_l} / ${n.pwm_r}`, Math.abs(n.pwm_l) >= 830 || Math.abs(n.pwm_r) >= 830);
+  set("d-wu", `${n.windup} / ${n.pivot_holds}`);
+  set("d-plan", `${n.plan_us} / ${n.plan_us_max} µs`, n.plan_us_max > 50000);
+  set("d-q", `${n.q_path} / ${n.scale_pct}%`, n.scale_pct < 100);
+  set("d-guard", `${n.bypass ? "旁路" : (n.guard_armed ? "已布防" : "未布防")} · 结果 ${n.guard}`, n.bypass);
+  set("d-vw", `${n.v} mm/s · ${n.w.toFixed(1)} °/s`);
+}
+
+let lastLogLen = -1, lastLogTail = "";
+function updateLog() {
+  const lines = S.btlog || [];
+  const tail = lines.length ? lines[lines.length - 1] : "";
+  $("recname").textContent = S.rec ? `记录到 ${S.rec}.txt / .csv` : (S.sim ? "仿真不记录" : "—");
+  if (lines.length !== lastLogLen || tail !== lastLogTail) {
+    lastLogLen = lines.length; lastLogTail = tail;
+    const esc = (t) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;");
+    const cls = (t) => /veto|refused|no route|fail|giving up|never|timeout|BYPASS ON|error/i.test(t) ? "w"
+      : /goal .*reached|DONE|finished/i.test(t) ? "g" : /\[cont\]|\[plan\]/.test(t) ? "c" : "";
+    const el = $("btlog");
+    el.innerHTML = lines.length
+      ? lines.map((t) => `<span class="${cls(t)}">${esc(t)}</span>`).join("\n")
+      : (S.nav_frames ? "（NAV 帧在收，暂无日志行）" : "等待 NAV 帧…");
+    if ($("log-follow").checked) el.scrollTop = el.scrollHeight;
+  }
+  $("cmdlog").textContent = (S.cmdlog || []).slice().reverse().join("\n") || "—";
 }
 
 function onSnapshot(data) {
@@ -272,27 +352,71 @@ $("bench").addEventListener("change", async (e) => {
   await post("/api/bench", { on: e.target.checked });
 });
 
-async function cmd(action) {
+// ONE place starts motion: the Start button, which runs the task selected in
+// "设置".  Choosing a task or editing a cell / coordinate sends nothing.
+let mode = "maze";
+
+function readTask(m) {
+  m = m || mode;
   const goal = [Number($("gc").value), Number($("gr").value)];
   const start = [Number($("sc").value), Number($("sr").value)];
-  if (action !== "bypass" &&
-      (goal.some((v) => !(v >= 1 && v <= 5)) || start.some((v) => !(v >= 1 && v <= 5)))) {
-    alert("格号必须是 1..5");
-    return;
+  const x = Number($("tx").value), y = Number($("ty").value);
+  const cellOk = (c) => c.every((v) => Number.isInteger(v) && v >= 1 && v <= 5);
+  if (m === "go") {
+    if (!Number.isInteger(x) || !Number.isInteger(y) || Math.abs(x) > 5000 || Math.abs(y) > 5000) {
+      return { err: "坐标必须是整数毫米，范围 ±5000" };
+    }
+    return { mode: m, goal, start, x, y, text: `前往坐标 G ${x} ${y}（不避障）` };
   }
-  const ok = await post("/api/cmd", { action, goal, start });
-  if (!ok) $("benchhint").textContent = "命令被拒绝：先打开台架控制";
+  if (!cellOk(goal) || !cellOk(start)) return { err: "格号必须是 1..5 的整数" };
+  if (m === "return") {
+    return { mode: m, goal, start, text: `返程 → 起点 (${start[0]},${start[1]})，保留地图` };
+  }
+  return { mode: m, goal, start, text: `清零位姿 + 迷宫 → 终点 (${goal[0]},${goal[1]})` };
 }
 
-$("btn-start").addEventListener("click", () => cmd("start"));
-$("btn-stop").addEventListener("click", () => cmd("stop"));
-$("btn-return").addEventListener("click", () => cmd("return"));
-$("btn-setstart").addEventListener("click", () => cmd("setstart"));
-$("btn-goal").addEventListener("click", () => cmd("goal"));
-$("btn-bypass").addEventListener("click", () => {
-  if (!confirm("切换碰撞旁路？旁路时车不会为障碍停车，仅限台架/调试。")) return;
-  cmd("bypass");
+function refreshTask() {
+  const t = readTask();
+  const r = readTask("return");
+  $("taskhint").textContent = t.err ? `将执行：参数有误 · ${t.err}` : `将执行：${t.text}`;
+  $("btn-start").textContent = { maze: "开始：迷宫", go: "开始：坐标 G" }[mode];
+  $("btn-return").textContent = r.err ? "返程（保留地图）" : `返程 → (${r.start[0]},${r.start[1]})`;
+  document.querySelectorAll(".mode-btn").forEach((b) => b.classList.toggle("on", b.dataset.m === mode));
+  if (S) { updateDom(); draw(); }   // pending goal: task card + map, at once
+}
+
+async function cmd(action, extra) {
+  const ok = await post("/api/cmd", Object.assign({ action }, extra || {}));
+  if (!ok) $("benchhint").textContent = "命令被拒绝：先打开台架控制（或蓝牙未连接）";
+}
+
+$("btn-start").addEventListener("click", () => {
+  const t = readTask();
+  if (t.err) { alert(t.err); return; }
+  if (mode === "go" && !confirm(`${t.text}？\nG 不避障，确认路线上没有障碍。`)) return;
+  cmd("start", { mode: t.mode, goal: t.goal, start: t.start, x: t.x, y: t.y });
 });
+$("btn-stop").addEventListener("click", () => cmd("stop"));
+$("btn-return").addEventListener("click", () => {
+  const t = readTask("return");
+  if (t.err) { alert(t.err); return; }
+  cmd("start", { mode: "return", goal: t.goal, start: t.start });
+});
+$("btn-zero").addEventListener("click", () => {
+  if (!confirm("清零位姿会同时清掉地图（返程需要的地图也没了）。继续？")) return;
+  cmd("zero");
+});
+document.querySelectorAll(".mode-btn").forEach((b) =>
+  b.addEventListener("click", () => { mode = b.dataset.m; refreshTask(); }));
+["sc", "sr", "gc", "gr", "tx", "ty"].forEach((id) => $(id).addEventListener("input", refreshTask));
+refreshTask();
+$("btn-guard-on").addEventListener("click", () => cmd("bypass_off"));
+$("btn-guard-off").addEventListener("click", () => {
+  if (!confirm("旁路防撞门？旁路时车不会为障碍停车。")) return;
+  cmd("bypass_on");
+});
+document.querySelectorAll("#planner-seg .seg-btn").forEach((b) =>
+  b.addEventListener("click", () => cmd("planner", { planner: Number(b.dataset.p) })));
 
 ["ly-ogm", "ly-scan", "ly-trail", "ly-plan", "ly-robot"].forEach((id) =>
   $(id).addEventListener("change", draw));

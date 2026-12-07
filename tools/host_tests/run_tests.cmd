@@ -9,6 +9,7 @@ rem
 rem What is covered, and what is NOT:
 rem   covered : bt_parse_line / bt_error_text   (protocol grammar + bounds, incl. 'M')
 rem             path_generate_line / path_track_step / path_arrived (geometry)
+rem             path_smooth: line of sight, corner arcs, horizon, pursuit law
 rem             pose_update sign conventions               (odometry)
 rem             maze_plan_leg / maze_observe_scan / the guard mapping (adapter)
 rem             ogm_update / log-odds thresholds / scan policies (occupancy grid)
@@ -41,12 +42,17 @@ echo === test_pose ===
 %CC% %FLAGS% %INC% test_pose.c ..\..\Core\Src\pose.c -o test_pose.exe -lm || goto :fail
 test_pose.exe || set FAILED=1
 
-echo === test_maze (adapter: pose<->map, flood_nav planning, edge observation, guard) ===
+echo === test_maze (adapter: pose<->map, flood_nav planning, edge observation, guard, continuous mode) ===
 %CC% %FLAGS% %INC% test_maze.c ..\..\Core\Src\maze.c ..\..\Core\Src\path.c ^
-  ..\..\Core\Src\ogm.c ..\..\Core\Src\astar.c ^
+  ..\..\Core\Src\path_smooth.c ..\..\Core\Src\ogm.c ..\..\Core\Src\astar.c ^
   ..\..\navigation\flood_nav\flood_nav.c ..\..\navigation\lidar_guard\lidar_guard.c ^
   -o test_maze.exe -lm || goto :fail
 test_maze.exe || set FAILED=1
+
+echo === test_path_smooth (A* path smoothing, pursuit law, speed limits, closed loop) ===
+%CC% %FLAGS% %INC% test_path_smooth.c ..\..\Core\Src\path_smooth.c ..\..\Core\Src\path.c ^
+  ..\..\Core\Src\astar.c ..\..\Core\Src\ogm.c -o test_path_smooth.exe -lm || goto :fail
+test_path_smooth.exe || set FAILED=1
 
 echo === test_ui (map parameters: ui_config + menu editor) ===
 %CC% %FLAGS% %INC% test_ui.c ..\..\Core\Src\ui_config.c ..\..\Core\Src\menu.c -o test_ui.exe -lm || goto :fail

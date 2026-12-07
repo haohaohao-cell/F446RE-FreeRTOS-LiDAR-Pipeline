@@ -1,3 +1,27 @@
+/* =============================================================================
+ * 【中文导读】flood_nav.c —— 格图上的"洪水填充"寻路（BFS 距离场）
+ *
+ * 这是导航的决策核心，做的事非常经典：
+ *   1. 从"终点"开始做一次广度优先搜索(BFS)，把每个格子到终点的最少步数
+ *      算出来，存进 distance[]。这就是"距离场/洪水填充"。
+ *   2. 规划时从"当前格"出发，每一步都走向 distance 更小的邻居（贪心下降），
+ *      自然就走上了最短路。不需要 A* 的启发式，因为格图很小（≤32x32=1024 格），
+ *      BFS 一次全图也只要几百微秒。
+ *   3. 一次只下发"前视距离(lookahead)以内"的一个目标点，到了再重新规划。
+ *      这样地图在半路更新（新发现一堵墙）时，下一步立刻就用上新信息。
+ *
+ * 地图表示（很省内存）：
+ *   edges[cell][方向] 每格 4 条边，值只有 3 种：UNKNOWN / OPEN / WALL。
+ *   存边而不是存"格子可走"：因为相邻两格对同一条边的认知必须一致，
+ *   flood_nav_observe() 会同时写两边（方向 +2 就是对面），这是本模块的
+ *   核心不变量。UNKNOWN 的边按"可走"处理，但会在返回结果里报
+ *   unknown_edges，让上层知道这条路是"没验证过的乐观路线"。
+ *
+ * segment_clear()：不是只检查起点/终点格，而是用类似 DDA 的步进，把线段
+ * 真正穿过的每一条格边都检查一遍（拐角处两条边都要通），防止"斜着从墙尖
+ * 穿过去"这种几何漏洞。
+ * ========================================================================== */
+
 #include "flood_nav.h"
 
 #include <math.h>
@@ -135,6 +159,10 @@ flood_nav_result_t flood_nav_set_location(const flood_nav_location_t *location)
     return FLOOD_NAV_READY;
 }
 
+/* BFS 建距离场：从终点倒推，把"到终点最少走几步"填到每一格。
+ * 用队列而不是递归（嵌入式栈很小），每个格子最多入队一次，复杂度 O(格数*4)。
+ * 只走"不是 WALL"的边：UNKNOWN 也走，因为未知不等于有墙——这是探索阶段
+ * 必须有的大胆假设，风险由 lidar_guard 的物理防撞兜底。 */
 static void flood_nav_build_distance_field(uint16_t cells, uint16_t goal)
 {
     uint16_t head = 0U;
@@ -162,6 +190,15 @@ static void flood_nav_build_distance_field(uint16_t cells, uint16_t goal)
     }
 }
 
+/* 检查"从当前位置到目标格中心"这条线段是否穿墙。
+ *
+ * 思路是 2D 的 DDA（数字微分分析）：以"格"为单位建坐标，沿线段一步步
+ * 跨过格边界；每跨一条边就查一次这条边是不是 WALL。
+ *   tx/ty 是"走到下一条竖/横格线还需要多少比例的参数 t"，两者谁小就先跨谁；
+ *   同时跨（拐角）时两条边都要通，这是故意保守——真实车体有宽度，
+ *   从墙尖挤过去本来就不该允许。
+ * 返回 0 表示撞墙，返回 1 表示这条线段可走；unknown_edges 统计中途穿过了
+ * 多少条未知边，上层据此把结果标成 READY 还是 READY_UNVERIFIED。 */
 /* Check the segment against every crossed grid edge. At a corner both edges
  * must be clear, which conservatively rejects squeezing through a wall tip. */
 static uint8_t flood_nav_segment_clear(flood_nav_cell_t start_cell,
@@ -220,6 +257,14 @@ static uint8_t flood_nav_segment_clear(flood_nav_cell_t start_cell,
     return 1U;
 }
 
+/* 规划一步。返回的不是"整条路线"，而是"下一个要去的点"：
+ *   - 如果已经在终点格中心并且停稳 -> FINISHED；
+ *   - 否则建距离场，从当前格贪心往 distance 更小的邻格走，
+ *     沿着这条下降路径最多走到 lookahead_mm（前视距离）；
+ *   - 每一步都要用 segment_clear() 验证"当前位置到该格中心"这条直线不穿墙，
+ *     穿墙就停在穿墙前的那一格（保证下发的目标点一定可达）；
+ *   - 平局时优先选与当前朝向一致的邻居，避免在等距的两条路之间抖动。
+ * 返回 READY / READY_UNVERIFIED（路上有未知边）/ NO_PATH / FINISHED。 */
 flood_nav_result_t flood_nav_next(flood_nav_step_t *out)
 {
     uint16_t cells;

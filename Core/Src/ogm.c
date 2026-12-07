@@ -29,6 +29,11 @@
 #include <math.h>
 #include <string.h>
 
+/* Planner hot path (every scan + every re-plan): optimised even in the -O0
+ * Debug build.  Breakpoints in this file may skip lines. */
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC optimize ("O2")
+#endif
 /* ========================================================================== */
 /* State                                                                      */
 /* ========================================================================== */
@@ -521,6 +526,15 @@ int8_t ogm_logodds(uint16_t col, uint16_t row)
     return 0;
   }
   return s_grid[row][col];
+}
+
+const int8_t *ogm_row(uint16_t row)
+{
+  if ((s_stats.valid == 0U) || (row >= s_win.rows))
+  {
+    return NULL;
+  }
+  return &s_grid[row][0];
 }
 
 uint8_t ogm_world_to_cell(float x_mm, float y_mm, uint16_t *col, uint16_t *row)

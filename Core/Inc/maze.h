@@ -51,6 +51,7 @@
 
 #include "pose.h"
 #include "path.h"
+#include "path_smooth.h"
 #include "ogm.h"
 #include "flood_nav.h"
 #include "lidar_guard.h"
@@ -128,8 +129,59 @@
  *     over from two turns ago" observable.
  */
 #define MAZE_NORETURN_FREE_MM   2000.0f  /* ASSUMPTION, see (a) above          */
+/* LiDAR handedness: 1 = the RPLidar's bin angle grows CLOCKWISE (measured
+ * 2026-11-28).  One value for every consumer: guard, observer, OGM, ICP. */
+#define MAZE_LIDAR_CW_FLAG      1U
 #define MAZE_SCAN_MAX_AGE_MS     200U    /* one revolution at 10 Hz is 100 ms  */
 #define MAZE_GUARD_MAX_AGE_MS    150U    /* verdict older than this = no trust */
+
+/* Envelope tuning of lidar_guard (2026-12-06, host closed-loop sweep).
+ *
+ * WHY THE GUARD COULD NOT DRIVE THE MAZE
+ * --------------------------------------
+ * Self-occlusion was fixed on 11-28 (MAZE_SELF_RANGE_MM).  What stopped the
+ * guarded 12-06 run ("giving up after 12 refused legs", body still ~290 mm
+ * from every wall) was the envelope itself: reaction 200 ms + scan age
+ * 200 ms with a 200 mm/s^2 / 180 deg/s^2 brake turns a 70 deg/s rolling turn
+ * into ~160 mm of yaw padding, and with the 40 + 40 mm margin of that morning
+ * the envelope reached both walls of a 700 mm corridor.  Host sweep
+ * (test_maze.c, guard ENFORCED, MAZE5 Start->Exit, 240 mm/s):
+ *   margin 40+40, react 200, brake 200/180 : never finishes (382 vetoes)
+ *   margin 20+30, react 200, brake 200/180 : 40.6 s, 5 vetoes
+ *   margin 30+30, react 160, brake 300/180 : 34.2 s, 3 vetoes
+ *   margin 30+30, react 160, brake 400/270 : 32.8 s, 2 vetoes   <- chosen
+ *   margin 30+30, react 160, brake 600/360 : 32.6 s, 2 vetoes
+ *   margin 40+40, react 160, brake 400/270 : never finishes
+ *
+ * WHERE THE NUMBERS COME FROM
+ *   reaction 160 ms  = MAZE_GUARD_MAX_AGE_MS (the PID task accepts a verdict
+ *                      that old) + one 10 ms PID period.  Not a guess: it is
+ *                      the worst case the firmware allows.
+ *   scan age 200 ms  = MAZE_SCAN_MAX_AGE_MS, unchanged.
+ *   margin 30 + 30   = above the module's reference 20 + 30 (150 mm envelope
+ *                      -> 160 mm), below the 40 + 40 that cannot turn.
+ *   brake 400 mm/s^2, 270 deg/s^2: STILL PLACEHOLDERS - 2x the module default,
+ *                      i.e. 240 mm/s stops in 0.6 s / 72 mm.  Measure them with
+ *                      the console brake test ('w' straight, 'q' pivot) and put
+ *                      the measured value x 0.7 here. */
+#ifndef MAZE_GUARD_CLEARANCE_MM
+#define MAZE_GUARD_CLEARANCE_MM  30.0f
+#endif
+#ifndef MAZE_GUARD_RANGE_ERR_MM
+#define MAZE_GUARD_RANGE_ERR_MM  30.0f
+#endif
+#ifndef MAZE_GUARD_REACTION_MS
+#define MAZE_GUARD_REACTION_MS   ((float)MAZE_GUARD_MAX_AGE_MS + 10.0f)
+#endif
+#ifndef MAZE_GUARD_BRAKE_MM_S2
+#define MAZE_GUARD_BRAKE_MM_S2   400.0f   /* PLACEHOLDER until 'w' is measured */
+#endif
+#ifndef MAZE_GUARD_BRAKE_DEG_S2
+#define MAZE_GUARD_BRAKE_DEG_S2  270.0f   /* PLACEHOLDER until 'q' is measured */
+#endif
+#ifndef MAZE_GUARD_SCAN_AGE_MS
+#define MAZE_GUARD_SCAN_AGE_MS   MAZE_SCAN_MAX_AGE_MS
+#endif
 /* How long a run waits for the guard's first fresh verdict before it starts
  * moving.  One LiDAR revolution is ~100 ms; this is the "sensor is alive" test,
  * and if it expires the first leg is refused (no data = no permission). */
@@ -250,16 +302,16 @@ int maze_ogm_window(ogm_config_t *out, uint8_t *clipped);
  * field is configured. */
 int maze_goal_point(float *x_mm, float *y_mm);
 
-/* ---- planner switch (decision D3) ---------------------------------------- *
- * Default 0: flood_nav.  1: A* on the live OGM.  The switch exists so the two
- * planners can be compared on the same field without rebuilding, and so the
- * proven 2/2 single trip keeps its default.  When A* is on but the OGM is not
- * configured (or the start/goal is outside it), maze_plan_leg falls back to
- * flood_nav for that leg rather than refusing to move.
+/* ---- planner switch (decision D3, revised 2026-12-06) -------------------- *
+ * 0 = flood_nav legs, 1 = A* legs, 2 = continuous (MAZE_PLANNER_*, section 7).
+ * Default since 2026-12-06: 2, at the operator's request.  Every mode keeps a
+ * fallback: A* legs fall back to flood_nav per leg when the OGM is not usable,
+ * and the continuous run falls back to the flood_nav leg loop when the OGM is
+ * not configured or A* has found no route for MAZE_CONT_NO_PATH_LIMIT plans.
  *
- * Toggled by console 'p'.  It is a single byte written from the console task
- * and read by PathGen: the store is atomic, and the worst case is one leg
- * planned with the previous choice. */
+ * Toggled by console 'p' (cycles 2 -> 0 -> 1 -> 2).  It is a single byte
+ * written from the console task and read by PathGen: the store is atomic, and
+ * the worst case is one step planned with the previous choice. */
 void maze_set_planner(uint8_t astar_on);
 uint8_t maze_planner(void);
 
@@ -399,5 +451,171 @@ uint8_t maze_abandon_leg(void);
 void maze_note_traversed(void);
 
 void maze_get_stats(maze_stats_t *out);
+
+/* ========================================================================== */
+/* 7. Continuous mode: A* on the OGM + smoothed path + receding horizon        */
+/* ========================================================================== */
+/* 【中文】连续模式：每 MAZE_CONT_PERIOD_MS 一次，从当前位姿到终点格用 A* 在
+ * OGM 上规划整条路 -> 视线简化 + 拐角圆弧 + 60 mm 重采样 -> 只把前方 16 个点
+ * （约 0.96 m）发进 Q_Path。车不在格心停，边走边转。
+ * 只有三种情况停：A* 无路、防撞门否决、到终点。
+ *
+ * HYSTERESIS - why the car does not flip between two equal routes
+ * ----------------------------------------------------------------
+ * A 4-neighbour grid has many equal-cost paths, and a fresh plan every 200 ms
+ * would pick a different one whenever a single OGM cell changes.  The path the
+ * car is on is therefore KEPT unless
+ *   - it is blocked on the current grid (psm_cost == PSM_COST_BLOCKED), or
+ *   - the car is more than MAZE_CONT_OFFPATH_MM away from it, or
+ *   - the new plan is cheaper by MAZE_CONT_SWITCH_PCT percent AND by
+ *     MAZE_CONT_SWITCH_MM (both, so neither a long nor a short path flips on
+ *     noise).
+ * Costs are A*-consistent (psm_cost: unknown samples weighted x3).
+ *
+ * PROGRESS - why the projection is windowed
+ * -----------------------------------------
+ * The car's position on the path is the nearest point within the next
+ * MAZE_CONT_PROJ_WINDOW points after the last one.  A path that runs into a
+ * dead end and back passes the same floor twice; an unwindowed nearest-point
+ * search would jump the car onto its own return leg. */
+#define MAZE_PLANNER_FLOOD      0U   /* flood_nav, one leg at a time (11-28)   */
+#define MAZE_PLANNER_ASTAR      1U   /* A* legs, stop-and-go                    */
+#define MAZE_PLANNER_CONT       2U   /* A* + smoothing + horizon (default)      */
+
+#define MAZE_CONT_PERIOD_MS     200U   /* re-plan period, 待实测 (A* cost)      */
+#define MAZE_CONT_HORIZON       Q_PATH_CAPACITY
+#define MAZE_CONT_REFILL_AT     8U     /* re-send when Q_Path holds fewer       */
+#define MAZE_CONT_PROJ_WINDOW   20U    /* 1.2 m of path ahead                   */
+#define MAZE_CONT_OFFPATH_MM    200.0f
+#define MAZE_CONT_SWITCH_PCT    15U
+#define MAZE_CONT_SWITCH_MM     150U
+#define MAZE_CONT_ASTAR_POINTS  64U    /* turn points per plan                  */
+#define MAZE_CONT_NO_PATH_LIMIT 10U    /* consecutive NO_PATH (2 s) -> fall back */
+#define MAZE_CONT_STUCK_MS      8000U  /* no 50 mm of progress -> refused       */
+#define MAZE_CONT_REFUSE_WAIT_MS 300U  /* after a veto: let the OGM absorb it   */
+/* Refusals (guard vetoes / stuck) after which a continuous run hands over to
+ * the stop-and-go leg planner, which pivots at cell centres - the geometry
+ * the guard has room for.  Host closed loop with the PLACEHOLDER guard model:
+ * continuous mode stalls at the first tight turn (test_maze.c, measurement). */
+#define MAZE_CONT_REFUSE_HANDOVER 4U
+
+/* CONFIRMED WALLS ARE PERMANENT IN THE PLANNING GRID (2026-12-06, field log)
+ * --------------------------------------------------------------------------
+ * The OGM forgets: pose drift repaints a wall 50-100 mm away, a few free rays
+ * decay its cells, and A* - which only sees the OGM - re-discovers the same
+ * "short cut" through a wall the edge map has known for minutes.  Field run:
+ * (1,3)-east and (2,4)-north were WALL in the edge map, yet the car kept
+ * turning back towards them instead of exploring (1,2).
+ *
+ * So every edge that has ever been recorded WALL (maze_map_observe) is kept in
+ * a sticky bitmap and painted into the A* grid after every
+ * astar_grid_from_ogm(): the whole edge, both corners included (a capsule
+ * around the segment).  Only driving through the edge (maze_note_traversed)
+ * or a new map (maze_forget_map) removes it - an OGM-based "OPEN" vote does
+ * not, because that vote is exactly the evidence that keeps flipping.
+ *
+ *   MAZE_WALL_CORE_MM     always blocked: > half a 100 mm planning cell, so the
+ *                         painted line has no 4-neighbour gap
+ *   MAZE_WALL_PAINT_MM    full inflation: OGM inflation (150 mm) + half an OGM
+ *                         cell, i.e. what a real occupied wall cell produces
+ *   MAZE_WALL_NEAR_CAR_MM inside this radius of the car only the core is
+ *                         painted, so a drifted pose next to a wall can still
+ *                         back away from it (A* releases only the start cell) */
+#define MAZE_WALL_CORE_MM        60.0f
+#define MAZE_WALL_PAINT_MM       175.0f
+#define MAZE_WALL_NEAR_CAR_MM    150.0f
+
+/* DEBOUNCE WHEN THE KEPT PATH IS BLOCKED
+ * --------------------------------------
+ * A blocked kept path used to be replaced on the very same plan, whatever the
+ * replacement looked like.  When the replacement points the other way (a
+ * U-turn), one noisy OGM frame is enough to make the car pivot 180 deg, and
+ * the next frame - block gone - pivots it back; every pivot adds heading
+ * error.  Two rules:
+ *   - a fresh plan whose first MAZE_CONT_DIR_PROBE_MM leave the car more than
+ *     ~120 deg (cos < MAZE_CONT_REVERSE_COS) from the kept path's direction
+ *     replaces a BLOCKED kept path only after MAZE_CONT_FLIP_CONFIRM
+ *     consecutive plans agree; until then the call returns MAZE_CONT_HOLD and
+ *     the car waits;
+ *   - after such a switch the point where the old path was blocked is tabu for
+ *     MAZE_CONT_TABU_PLANS plans: a fresh plan that passes within
+ *     MAZE_CONT_TABU_RADIUS_MM of it is charged MAZE_CONT_TABU_PENALTY_MM extra
+ *     in the hysteresis, so the car does not turn straight back. */
+#define MAZE_CONT_FLIP_CONFIRM    3U      /* 3 plans = 600 ms                  */
+#define MAZE_CONT_REVERSE_COS     (-0.5f)
+#define MAZE_CONT_DIR_PROBE_MM    150.0f
+#define MAZE_CONT_TABU_PLANS      25U     /* 5 s at MAZE_CONT_PERIOD_MS        */
+#define MAZE_CONT_TABU_RADIUS_MM  250.0f
+#define MAZE_CONT_TABU_PENALTY_MM 5000U
+
+typedef enum
+{
+  MAZE_CONT_DRIVE = 0,     /* pts[] holds the horizon to send               */
+  MAZE_CONT_FINISHED,      /* body at the goal centre and stopped           */
+  MAZE_CONT_WAIT,          /* at the goal centre, still braking             */
+  MAZE_CONT_NO_PATH,       /* A* found nothing and no kept path is usable   */
+  MAZE_CONT_FALLBACK,      /* no OGM / goal outside it: use the leg mode    */
+  MAZE_CONT_HOLD,          /* kept path blocked, a reversal is being
+                            * confirmed: stop and call again next period    */
+  MAZE_CONT_ERROR = -1
+} maze_cont_result_t;
+
+typedef struct
+{
+  uint8_t        changed;       /* a new path was adopted this call        */
+  uint8_t        ends_at_goal;  /* the path reaches the goal (not truncated)*/
+  uint16_t       path_points;
+  uint16_t       progress;      /* index of the car's projection           */
+  uint32_t       remaining_mm;  /* path length from the projection         */
+  uint32_t       cost_kept;     /* cost of the kept path (or BLOCKED)      */
+  uint32_t       cost_new;      /* cost of the fresh plan (or BLOCKED)     */
+  int32_t        astar;         /* astar_result_t of the fresh plan        */
+  uint16_t       expanded;
+  uint16_t       arcs;
+  float          offpath_mm;
+  uint16_t       walls_painted; /* sticky WALL edges painted into the grid */
+  uint8_t        hold;          /* reversal confirmations so far (HOLD)     */
+  uint8_t        tabu;          /* fresh plan charged the tabu penalty      */
+} maze_cont_info_t;
+
+typedef struct
+{
+  uint32_t plans;      /* maze_plan_continuous() calls that ran A*      */
+  uint32_t switches;   /* new path adopted                              */
+  uint32_t kept;       /* fresh plan rejected by the hysteresis         */
+  uint32_t no_path;
+  uint32_t refused;    /* guard vetoes / stuck in continuous mode       */
+  uint32_t holds;      /* plans answered MAZE_CONT_HOLD                 */
+  uint32_t tabu_kept;  /* switches prevented only by the tabu penalty   */
+} maze_cont_stats_t;
+
+/* Sticky WALL edges currently known (painted into every continuous plan). */
+uint32_t maze_sticky_walls(void);
+
+/* Planner mode, see MAZE_PLANNER_*.  maze_set_planner(1) keeps its old meaning
+ * (A* legs); values above 2 are clamped to MAZE_PLANNER_CONT. */
+uint8_t maze_planner_letter(void);   /* 'F' / 'A' / 'C' for the 1 Hz line */
+
+/* One continuous step.  Writes up to `cap` Q_Path messages into pts and their
+ * count into *n (only for MAZE_CONT_DRIVE).  PathGen task only. */
+maze_cont_result_t maze_plan_continuous(const pose_t *pose, path_point_t *pts,
+                                        uint16_t cap, uint16_t *n,
+                                        maze_cont_info_t *info);
+
+/* Drop the kept path: the next call adopts whatever A* returns (after a guard
+ * veto, a stuck timeout, or at the start of a run). */
+void maze_cont_reset(void);
+
+/* The kept path, for the dashboard / tests.  Returns its point count. */
+uint16_t maze_cont_path(const psm_point_t **pts);
+
+void maze_cont_get_stats(maze_cont_stats_t *out);
+void maze_cont_note_refused(void);
+
+/* Speed governor (0.1..1): scales the cruise cap of every horizon.  The run
+ * lowers it after a guard veto and raises it back while no veto follows, so a
+ * guard envelope that is too wide for 240 mm/s slows the car instead of
+ * stopping it over and over. */
+void maze_cont_set_speed_scale(float scale);
 
 #endif /* MAZE_H */

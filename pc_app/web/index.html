@@ -65,7 +65,7 @@
         <span class="step" data-s="stop">停稳</span>
       </div>
       <div class="task-meta">
-        <span>目标 <b id="goalcell">5,1</b></span>
+        <span>目标 <b id="goalcell">5,1</b> <i id="goalpend" class="pend"></i></span>
         <span>腿 <b id="legs">0</b></span>
         <span>已知边 <b id="edges">0</b></span>
       </div>
@@ -80,27 +80,65 @@
       </div>
       <div class="ctrl-grid">
         <button class="btn primary" id="btn-start" disabled>开始</button>
-        <button class="btn danger" id="btn-stop" disabled>停车</button>
-        <button class="btn" id="btn-return" disabled>返程</button>
-        <button class="btn" id="btn-setstart" disabled>设为起点</button>
-        <button class="btn warn full" id="btn-bypass" disabled>碰撞旁路 U（UNSAFE）</button>
+        <button class="btn danger" id="btn-stop">停车 S</button>
+        <button class="btn" id="btn-return" disabled>返程（保留地图）</button>
+        <button class="btn" id="btn-zero" disabled>清零位姿 Z</button>
       </div>
-      <div class="hint" id="benchhint">台架控制关闭 · 只读遥测</div>
+      <div class="hint" id="taskhint">将执行：—</div>
+      <div class="seg" id="planner-seg">
+        <span class="seg-label">规划器</span>
+        <button class="seg-btn" data-p="2" disabled>C 连续</button>
+        <button class="seg-btn" data-p="0" disabled>F flood_nav</button>
+        <button class="seg-btn" data-p="1" disabled>A A* 逐段</button>
+      </div>
+      <div class="seg" id="bypass-seg">
+        <span class="seg-label">防撞门</span>
+        <button class="seg-btn" id="btn-guard-on" disabled>启用</button>
+        <button class="seg-btn warn" id="btn-guard-off" disabled>旁路（UNSAFE）</button>
+      </div>
+      <div class="hint" id="benchhint">台架控制关闭 · 只读遥测（停车按钮始终可用）</div>
     </section>
 
     <section class="card">
-      <div class="card-head"><h2>设置</h2><button class="btn sm" id="btn-goal" disabled>发送终点</button></div>
+      <div class="card-head"><h2>诊断（蓝牙 NAV 帧）</h2><span class="pill" id="navpill">无 NAV</span></div>
+      <div class="diag">
+        <div><span>状态 / 规划器</span><b id="d-state">—</b></div>
+        <div><span>陀螺 gz</span><b id="d-gz">—</b></div>
+        <div><span>航向来源</span><b id="d-hsrc">—</b></div>
+        <div><span>陀螺削顶次数</span><b id="d-gsat">—</b></div>
+        <div><span>目标 rpm L/R</span><b id="d-tgt">—</b></div>
+        <div><span>实测 rpm L/R</span><b id="d-fb">—</b></div>
+        <div><span>PWM L/R</span><b id="d-pwm">—</b></div>
+        <div><span>积分冻结 / 停车再转</span><b id="d-wu">—</b></div>
+        <div><span>规划耗时 上次/最大</span><b id="d-plan">—</b></div>
+        <div><span>Q_Path / 速度系数</span><b id="d-q">—</b></div>
+        <div><span>防撞门</span><b id="d-guard">—</b></div>
+        <div><span>v / ω</span><b id="d-vw">—</b></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head"><h2>设置（只选任务，不会让车动）</h2></div>
+      <div class="seg" id="mode-seg">
+        <span class="seg-label">任务</span>
+        <button class="seg-btn mode-btn on" data-m="maze">迷宫 → 终点（先清零）</button>
+        <button class="seg-btn mode-btn" data-m="go">前往坐标 G</button>
+      </div>
       <div class="fields">
         <label>起点 <input id="sc" value="1"><input id="sr" value="5"></label>
         <label>终点 <input id="gc" value="5"><input id="gr" value="1"></label>
       </div>
-      <div class="kv"><span>速度</span><b>120 mm/s</b></div>
-      <div class="kv"><span>规划器</span><b id="planner">flood_nav</b></div>
+      <div class="fields">
+        <label>坐标 mm x <input id="tx" value="0" class="wide"> y <input id="ty" value="700" class="wide"></label>
+      </div>
+      <div class="hint">选好任务和参数后，到"控制"里点<b>开始</b>才会发命令（"返程"按钮直接回到上面的起点格，保留地图）。坐标以最近一次清零 Z 的位置为原点：x 向右，y 向前（车头方向）。G 走"先直后横"的 L 形，不避障。</div>
+      <div class="kv"><span>速度</span><b>240 mm/s</b></div>
+      <div class="kv"><span>规划器</span><b id="planner">—</b></div>
       <div class="kv"><span>场地图</span><b>5 × 5 · 700 mm</b></div>
     </section>
 
     <section class="card">
-      <div class="card-head"><h2>定位</h2><span class="pill">ICP 未接入</span></div>
+      <div class="card-head"><h2>定位</h2><span class="pill" title="ICP 在车上每 200 ms 匹配一次；默认影子模式只测量不改位姿，USB 控制台按 j 切换为修正模式；结果见 COM8 每秒的 [1s] ICP 行">ICP 已接入 · 默认影子模式</span></div>
       <div class="kv"><span>位姿</span><b id="loc-pose">—</b></div>
       <div class="kv"><span>航向 / IMU</span><b id="loc-h">—</b></div>
       <div class="kv"><span>速度</span><b id="loc-v">—</b></div>
@@ -113,6 +151,15 @@
     <div class="mini"><h3>MCU 时序</h3><pre id="mcu">—</pre></div>
     <div class="mini"><h3>链路</h3><pre id="link">—</pre></div>
     <div class="mini"><h3>事件</h3><ul id="events"><li>—</li></ul></div>
+  </section>
+
+  <section class="card logcard">
+    <div class="card-head">
+      <div><h2>车载日志（蓝牙回传）</h2><span class="muted" id="recname">—</span></div>
+      <label class="layers"><input type="checkbox" id="log-follow" checked>自动滚动</label>
+    </div>
+    <pre id="btlog">等待 NAV 帧…</pre>
+    <pre id="cmdlog" class="cmdlog">—</pre>
   </section>
 </main>
 

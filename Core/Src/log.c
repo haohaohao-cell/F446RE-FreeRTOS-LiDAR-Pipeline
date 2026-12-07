@@ -231,3 +231,85 @@ void log_get_stats(log_stats_t *out)
   }
   memcpy(out, &stats, sizeof(*out));
 }
+
+/* ========================================================================== */
+/* Bluetooth mirror (2026-12-06)                                              */
+/* ========================================================================== */
+/* A second, smaller ring that carries selected log lines to the Bluetooth
+ * downlink (telemetry NAV frames).  Reason: a field run is untethered, the
+ * USB cable is unplugged, and the 12-06 loss of control left no log at all.
+ * Both ends run in task context (dbg_printf callers / the BT TX task), so a
+ * short critical section is all the locking needed.  A full ring drops the
+ * NEWEST line whole (never half a line) and counts it. */
+#define LOG_BT_RING_SIZE  1024U
+#define LOG_BT_RING_MASK  (LOG_BT_RING_SIZE - 1U)
+
+static uint8_t           bt_ring[LOG_BT_RING_SIZE];
+static volatile uint16_t bt_head;
+static volatile uint16_t bt_tail;
+static volatile uint32_t bt_drops;
+
+void log_bt_mirror(const char *buf, uint16_t len)
+{
+  uint16_t i;
+  uint16_t free_bytes;
+
+  if ((buf == NULL) || (len == 0U))
+  {
+    return;
+  }
+  taskENTER_CRITICAL();
+  free_bytes = (uint16_t)((bt_tail - bt_head - 1U) & LOG_BT_RING_MASK);
+  if (len > free_bytes)
+  {
+    bt_drops++;
+  }
+  else
+  {
+    for (i = 0U; i < len; i++)
+    {
+      bt_ring[bt_head] = (uint8_t)buf[i];
+      bt_head = (uint16_t)((bt_head + 1U) & LOG_BT_RING_MASK);
+    }
+  }
+  taskEXIT_CRITICAL();
+}
+
+uint16_t log_bt_take(char *dst, uint16_t max)
+{
+  uint16_t avail;
+  uint16_t n = 0U;
+  uint16_t last_nl = 0U;
+  uint16_t i;
+
+  if ((dst == NULL) || (max == 0U))
+  {
+    return 0U;
+  }
+  taskENTER_CRITICAL();
+  avail = (uint16_t)((bt_head - bt_tail) & LOG_BT_RING_MASK);
+  /* Whole lines only: find the last '\n' that fits. */
+  for (i = 0U; (i < avail) && (i < max); i++)
+  {
+    char c = (char)bt_ring[(uint16_t)((bt_tail + i) & LOG_BT_RING_MASK)];
+
+    dst[i] = c;
+    if (c == '\n')
+    {
+      last_nl = (uint16_t)(i + 1U);
+    }
+  }
+  n = last_nl;
+  if ((n == 0U) && (avail >= max))
+  {
+    n = max;   /* a single line longer than a frame: send it in pieces */
+  }
+  bt_tail = (uint16_t)((bt_tail + n) & LOG_BT_RING_MASK);
+  taskEXIT_CRITICAL();
+  return n;
+}
+
+uint32_t log_bt_drops(void)
+{
+  return bt_drops;
+}

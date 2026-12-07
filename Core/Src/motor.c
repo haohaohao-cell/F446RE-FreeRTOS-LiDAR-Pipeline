@@ -1,3 +1,30 @@
+/* =============================================================================
+ * 【中文导读】motor.c —— 执行层：目标转速 -> PID -> H 桥 PWM
+ *
+ * 这个文件在整条流水线的最末端：path.c 算出"左右轮各要多少 rpm"，
+ * 这里每个控制周期（10 ms）把它变成两路 H 桥的 PWM 占空比。
+ *
+ * 三层结构，从外到内：
+ *   1. motor_set_target_rpm()  收目标（带左右轮标定系数、限幅）
+ *   2. motor_update()          目标先过斜坡，再逐个轮子跑 PID
+ *   3. apply_outputs()         把 PID 输出写成 TIM4/TIM2 的 CCR（占空比）
+ *
+ * PID 用的是最普通的位置式：
+ *     输出 = kp*误差 + ki*误差累积 + kd*误差变化
+ * 误差 = 目标 rpm - 编码器实测 rpm。
+ *
+ * 为什么 ki 必须这么大（这是本文件最值得讲的一个"为什么"）：
+ *   实测这台底盘的被控对象增益约为 0.1 rpm/占空比计数，即
+ *     稳态时  rpm = 0.1 * kp * (目标 - 实测)
+ *   若只有 P（kp=3），稳态只能到目标的 23% 左右——实测 200 mm/s 的指令
+ *   只跑出 57 mm/s。剩下的占空比必须由积分项提供，所以 ki 从 0.15 提到 0.5、
+ *   积分上限从 120 提到 4000（0.5*4000=2000 counts，足以盖住 840 counts 的
+ *   整个输出范围）。这不是"调参调出来的"，是先算清楚再试出来的。
+ *
+ * 抗积分饱和（anti-windup）：积分项单独限幅 ±4000，输出再限幅到
+ * ±pwm_limit。目标为 0 时直接清空积分器——"停车"不能被历史积分拖住。
+ * ========================================================================== */
+
 #include "motor.h"
 #include "board_pins.h"
 #include "main.h"
@@ -107,6 +134,7 @@ static void pid_reset(motor_pid_t *pid)
   pid->integral   = 0.0f;
   pid->last_error = 0.0f;
   pid->output     = 0.0f;
+  pid->last_target = 0;
 }
 
 static void pid_init(motor_pid_t *pid, float kp, float ki, float kd)
@@ -117,6 +145,11 @@ static void pid_init(motor_pid_t *pid, float kp, float ki, float kd)
   pid_reset(pid);
 }
 
+/* 单个轮子的 PID 一步。调用频率 = 控制周期 10 ms，所以这里的"积分"和"微分"
+ * 都是按周期离散化的：integral 是误差的累加（不是乘 dt 的严格积分），
+ * derivative 是"本周期误差 - 上周期误差"（不是除以 dt 的严格微分）。
+ * 两者都把 dt 吸收进了 kp/ki/kd 的整定值里——这是嵌入式里常见的做法，
+ * 好处是每周期只要几次浮点乘加；代价是改了控制周期就必须重新整定。 */
 static int16_t pid_step(motor_pid_t *pid, int16_t target, int16_t feedback,
                         int16_t pwm_limit)
 {
@@ -124,8 +157,8 @@ static int16_t pid_step(motor_pid_t *pid, int16_t target, int16_t feedback,
   float derivative;
   float output;
 
-  /* A zero target is a stop request: drop the integrator so the next command
-   * does not start from stale windup. */
+  /* 目标为 0 就是"停车"：清空积分器，避免下次启动从一个巨大的历史积分开始
+   * （否则车会先冲一下再回落，这叫积分饱和 windup）。 */
   if (target == 0)
   {
     pid_reset(pid);
@@ -133,10 +166,43 @@ static int16_t pid_step(motor_pid_t *pid, int16_t target, int16_t feedback,
   }
 
   error = (float)target - (float)feedback;
-  pid->integral = clamp_f(pid->integral + error,
-                          -MOTOR_INTEGRAL_LIMIT, MOTOR_INTEGRAL_LIMIT);
+
+  /* ANTI-WINDUP (2026-12-06).  The clamp below (4000 x ki 0.5 = 2000 counts)
+   * lets the integrator hold 2.4x the full 840-count output, so after a stretch
+   * where the wheel could not reach its target the integrator stayed far past
+   * saturation.  A pivot commanded while rolling then asked this wheel to
+   * reverse, and it kept driving FORWARD at full PWM until ~2300 counts of
+   * error had been worked off - the start of the 12-06 loss of control.
+   *   (1) the target changed sign: the stored integral describes the opposite
+   *       direction and is worse than nothing -> drop it;
+   *   (2) conditional integration: when the output is already clipped and the
+   *       new error would push it further the same way, do not accumulate. */
+  if (((target > 0) && (pid->last_target < 0)) ||
+      ((target < 0) && (pid->last_target > 0)))
+  {
+    pid->integral = 0.0f;
+    pid->last_error = 0.0f;
+  }
+  pid->last_target = target;
+
+  {
+    float trial = clamp_f(pid->integral + error, -MOTOR_INTEGRAL_LIMIT, MOTOR_INTEGRAL_LIMIT);
+    float raw = (pid->kp * error) + (pid->ki * trial);
+
+    if (((raw > (float)pwm_limit) && (error > 0.0f)) ||
+        ((raw < (float)(-pwm_limit)) && (error < 0.0f)))
+    {
+      pid->windup_holds++;   /* saturated and pushing further: freeze */
+    }
+    else
+    {
+      pid->integral = trial;
+    }
+  }
   derivative = error - pid->last_error;
   output = (pid->kp * error) + (pid->ki * pid->integral) + (pid->kd * derivative);
+  /* 输出限幅：PWM 最多打到 pwm_limit（840 * 标定系数），这是第二道闸；
+   * 输出被削顶时积分器仍在累加，所以第一道闸（积分限幅）不能省。 */
   output = clamp_f(output, (float)(-pwm_limit), (float)pwm_limit);
 
   pid->last_error = error;
@@ -164,6 +230,9 @@ static void apply_wheel(TIM_TypeDef *tim, uint8_t fwd_ch, uint8_t rev_ch,
     return;
   }
 
+  /* 把 [-pwm_limit, +pwm_limit] 的 PID 输出线性映射到 [0, PWM_PERIOD] 的 CCR。
+   * 加 pwm_limit/2 是四舍五入；用 uint32_t 先乘后除，避免 16 位溢出。
+   * 例：pwm=420、limit=840、PERIOD=840 -> duty=420，正好 50%。 */
   duty = (uint16_t)(((uint32_t)abs_s16(clamped) * BOARD_MOTOR_PWM_PERIOD +
                      (uint16_t)pwm_limit / 2U) / (uint16_t)pwm_limit);
 
@@ -182,6 +251,11 @@ static void apply_wheel(TIM_TypeDef *tim, uint8_t fwd_ch, uint8_t rev_ch,
 static void apply_outputs(int16_t left, int16_t right)
 {
 #if BOARD_DRIVE_FRAME_REVERSED
+  /* 【中文】这辆车是"倒着开"的：车头其实是被动万向轮那端，电机在车尾，
+   * 所以正的"前进"指令必须让两个轮子反着转，而且接线叫"左"的轮子其实在
+   * 行进方向的右边。于是这里做"交换 + 取反"，与 encoder.c 里的交换取反
+   * 严格对应。符号错了是对称的、不会报错，车会朝反方向跑——所以下面把
+   * 推导写全。 */
   /* DRIVE FRAME REVERSED: the car travels towards the driven-wheel end (the
    * caster trails), so a positive "forward" command has to turn both wheels the
    * OTHER way - and the wheel wired as "left" is on the travel-right.
@@ -349,6 +423,19 @@ void motor_stop(void)
   apply_outputs(0, 0);
 }
 
+void motor_emergency_off(void)
+{
+  /* Both motor channels of both timers (CH1/CH2, see board_pins.h).  CCR = 0 in
+   * PWM mode 1 drives the pin low; UG makes it take effect now instead of at
+   * the next period even if CCR preload is enabled. */
+  BOARD_MOTOR_TIMER->CCR1 = 0U;
+  BOARD_MOTOR_TIMER->CCR2 = 0U;
+  BOARD_MOTOR2_TIMER->CCR1 = 0U;
+  BOARD_MOTOR2_TIMER->CCR2 = 0U;
+  BOARD_MOTOR_TIMER->EGR = TIM_EGR_UG;
+  BOARD_MOTOR2_TIMER->EGR = TIM_EGR_UG;
+}
+
 void motor_set_duty_percent(int16_t left_percent, int16_t right_percent)
 {
   left_percent  = clamp_s16(left_percent, -100, 100);
@@ -360,6 +447,9 @@ void motor_set_duty_percent(int16_t left_percent, int16_t right_percent)
 
 void motor_set_target_rpm(int16_t left_rpm, int16_t right_rpm)
 {
+  /* 左右轮各自的限幅 = 目标上限 * 该轮标定系数，再受 PWM 上限约束。
+   * MOTOR_LEFT_SCALE=1.08 是左轮的经验标定：同样的逻辑转速，左轮多给 8%，
+   * 用来补偿左右电机/减速箱的个体差异。它只影响"下发"，不影响编码器读数。 */
   int16_t l_lim = clamp_s16(
       round_f_to_s16((float)s_motor.target_limit * s_motor.left_scale),
       0, s_motor.left_pwm_limit);
@@ -377,6 +467,10 @@ void motor_set_target_rpm(int16_t left_rpm, int16_t right_rpm)
 
 void motor_update(int16_t left_rpm_feedback, int16_t right_rpm_feedback)
 {
+  /* 目标先过斜坡：每个控制周期最多朝目标走 MOTOR_TARGET_RAMP_STEP(4) rpm。
+   * 为什么只给加速加斜坡、减速不给：突然加速会让轮子打滑、电流冲击大；
+   * 而"停车"必须立刻执行，所以目标为 0 时直接清零（下面的 if）。
+   * 注意斜坡作用在"目标"上，PID 仍在跟踪斜坡后的目标，因此不会引入额外滞后。 */
   /* A zero request snaps to zero instead of ramping down: "stop" must be
    * immediate, only accelerations are ramped. */
   if (s_motor.requested_l == 0)
@@ -415,6 +509,23 @@ void motor_get_output(int16_t *left, int16_t *right)
   {
     *right = s_motor.output_r;
   }
+}
+
+void motor_get_targets(int16_t *left, int16_t *right)
+{
+  if (left != NULL)
+  {
+    *left = s_motor.ramped_l;
+  }
+  if (right != NULL)
+  {
+    *right = s_motor.ramped_r;
+  }
+}
+
+uint32_t motor_windup_holds(void)
+{
+  return s_motor.pid_l.windup_holds + s_motor.pid_r.windup_holds;
 }
 
 void motor_set_pid_gains(float kp, float ki, float kd)

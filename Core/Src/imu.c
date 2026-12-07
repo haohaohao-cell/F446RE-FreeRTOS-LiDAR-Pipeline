@@ -1,3 +1,22 @@
+/* =============================================================================
+ * 【中文导读】imu.c —— MPU-6500（I2C1）采样与航向积分
+ *
+ * 这里每次采样做三件事：
+ *   1. 一次 I2C 突发读 14 字节（加速度 6 + 温度 2 + 陀螺 6），只发一次事务；
+ *   2. 陀螺原始值 / 131 = °/s（量程 ±250 dps 时的灵敏度）；
+ *   3. 航向角 += (角速度 - 零偏) * dt。
+ *
+ * 三个值得讲的工程点：
+ *   - 零偏标定：上电静止采 200 次（2 s）求平均，作为 bias_gz。不标定的话，
+ *     零偏（实测约 0.05 °/s 量级，差一点的芯片更大）会被积分成持续漂移。
+ *   - dt 用 DWT 周期计数器算，不用标称的 10 ms：任务被抢占/延迟时，
+ *     真实间隔才是积分该用的值；同时把 dt 钳到 200 ms，防止调试器暂停后
+ *     一次积出一个巨大的角度。
+ *   - 为什么采样放在任务里而不是定时器中断里：I2C 事务要拿总线互斥量，
+ *     而中断里不能持有互斥量（CMSIS-RTOS2 也不允许）。TIM6 中断只做
+ *     "释放一个信号量"，真正的读和积分在 imu_task 里做。
+ * ========================================================================== */
+
 /* -----------------------------------------------------------------------------
  * imu.c - MPU-6500 on I2C1, sampled from TASK context.
  *
@@ -30,8 +49,14 @@
 #include "app_rtos.h"
 #include "board_pins.h"
 #include "i2c_bus.h"
+#include "sensor_filter.h"
 
 #include <string.h>
+
+/* Gyro Z filter: median-3 spike rejection + ZUPT bias tracking
+ * (sensor_filter.h).  IMU task only; s_wheels_still is the Pose task's hint. */
+static gyro_filter_t     s_gf;
+static volatile uint8_t  s_wheels_still;
 
 extern TIM_HandleTypeDef htim6;
 
@@ -42,7 +67,17 @@ extern TIM_HandleTypeDef htim6;
 #define IMU_GYRO_CFG   0x1BU
 #define IMU_ACCEL_CFG  0x1CU
 #define IMU_ACCEL_XOUT 0x3BU
-#define IMU_GYRO_SENS  131.0f
+/* Gyro range ±1000 dps (FS_SEL = 2, 32.8 LSB/dps).  Was ±250 dps until
+ * 2026-12-06.  WHY: a wheel pair at full PWM spins this chassis at roughly
+ * 2 x 880 mm/s / 130 mm = 13.5 rad/s = ~775 deg/s.  At ±250 the reading
+ * clipped, the integrated heading fell to about a third of the real turn, the
+ * controller kept turning, and the car lost control in the field (12-06,
+ * continuous run, (5,3)->(4,3)).  ±1000 covers a full-PWM spin; the 4x lower
+ * resolution (0.03 deg/s per LSB) is far below the bias noise. */
+#define IMU_GYRO_FS_BITS 0x10U   /* GYRO_CONFIG[4:3] = 2 -> ±1000 dps */
+#define IMU_GYRO_SENS  32.8f
+/* |raw| at or above this is treated as clipped (full scale is 32767). */
+#define IMU_GYRO_SAT_RAW 32000
 #define IMU_ACCEL_SENS 16384.0f
 
 /* Bounded per CODING_STANDARDS 5.1: one sample must never wait on the bus for
@@ -61,6 +96,12 @@ static float    ax_g;
 static float    ay_g;
 static imu_stats_t stats;
 static uint8_t  imu_present;
+/* Saturation: the last sample was clipped.  While set, heading_deg was NOT
+ * advanced by that sample (the true rate is unknown), and pose.c integrates the
+ * wheels instead, then hands the corrected heading back via imu_set_heading(). */
+static volatile uint8_t  gz_saturated;
+static volatile uint8_t  heading_set_req;
+static volatile float    heading_set_val;
 
 uint32_t imu_diag_status;
 uint32_t imu_diag_err;
@@ -145,10 +186,13 @@ int imu_init(void)
   HAL_Delay(100U);
   if (imu_wr(IMU_PWR_MGMT_1, 0x01U) != 0) { return -4; }   /* clock = PLL      */
   if (imu_wr(IMU_CONFIG, 0x03U) != 0)     { return -5; }   /* DLPF             */
-  if (imu_wr(IMU_GYRO_CFG, 0x00U) != 0)   { return -6; }   /* +-250 dps        */
+  if (imu_wr(IMU_GYRO_CFG, IMU_GYRO_FS_BITS) != 0) { return -6; }   /* +-1000 dps */
   if (imu_wr(IMU_ACCEL_CFG, 0x00U) != 0)  { return -7; }   /* +-2 g            */
   HAL_Delay(50U);
 
+  /* 零偏标定：车必须在上电这 2 秒内保持静止。
+   * 取 raw[12]（Z 轴陀螺）200 次的平均，除以灵敏度换成 °/s。
+   * 如果一次都读失败(n=0)，bias 置 0 而不是除零。 */
   /* Gyro zero bias: the car must stand still during boot.  200 samples at
    * 10 ms = 2 s.  This is a boot-time calibration, not a measurement result. */
   {
@@ -165,6 +209,7 @@ int imu_init(void)
       HAL_Delay(10U);
     }
     bias_gz = (n > 0U) ? ((accum / (float)n) / IMU_GYRO_SENS) : 0.0f;
+    gyro_filter_init(&s_gf, bias_gz);
   }
 
   heading_deg = 0.0f;
@@ -204,7 +249,17 @@ void imu_start(void)
 
 void imu_reset_heading(void)
 {
+  heading_set_val = 0.0f;
+  heading_set_req = 1U;
   heading_deg = 0.0f;
+}
+
+void imu_set_heading(float deg)
+{
+  /* Applied by the IMU task on its next sample, so the integration never
+   * races a write from the Pose task. */
+  heading_set_val = deg;
+  heading_set_req = 1U;
 }
 
 /* Interrupt context: count the tick and hand one credit to the IMU task.
@@ -263,10 +318,16 @@ int imu_sample_once(void)
   ayr = be16(&raw[2]);
   gzr = be16(&raw[12]);
 
+  /* 用 DWT 硬件周期计数器算真实 dt（秒）。
+   * SystemCoreClock 是每秒周期数，所以 (now-last)/SystemCoreClock 就是秒。
+   * 这里不做"绝对值"保护：CYCCNT 是 32 位、70 MHz 下约 61 s 回绕一次，
+   * 无符号相减在回绕时结果仍然正确——这是它比 HAL_GetTick 更精确的原因。 */
   now = DWT->CYCCNT;
   dt = (float)(uint32_t)(now - last_cycles) / (float)SystemCoreClock;
   last_cycles = now;
 
+  /* 单次积分步长上限 200 ms：调试器暂停、总线恢复等长停顿后，
+   * 不能把"停了 10 秒"当成"以当前角速度转了 10 秒"。 */
   if (dt > IMU_DT_MAX_S)
   {
     dt = IMU_DT_MAX_S;
@@ -276,7 +337,27 @@ int imu_sample_once(void)
   ay_g = (float)ayr / IMU_ACCEL_SENS;
   gz_dps = (float)gzr / IMU_GYRO_SENS;
 
-  heading_deg += (gz_dps - bias_gz) * dt;
+  if (heading_set_req != 0U)
+  {
+    heading_set_req = 0U;
+    heading_deg = heading_set_val;
+  }
+
+  /* A clipped sample says only "at least full scale": integrating it would
+   * under-count the turn.  Skip it and let pose.c bridge with the wheels. */
+  if ((gzr >= IMU_GYRO_SAT_RAW) || (gzr <= -IMU_GYRO_SAT_RAW))
+  {
+    gz_saturated = 1U;
+    stats.saturated++;
+  }
+  else
+  {
+    gz_saturated = 0U;
+    /* 航向积分：中值去尖峰 + 静止时零偏跟踪（gyro_filter_step），再乘真实 dt。
+     * 结果归一到 (-180, 180]，否则长时间单向转会把角度越积越大。 */
+    heading_deg += gyro_filter_step(&s_gf, gzr, IMU_GYRO_SENS, s_wheels_still, dt) * dt;
+    bias_gz = s_gf.bias_dps;
+  }
   while (heading_deg > 180.0f)
   {
     heading_deg -= 360.0f;
@@ -305,6 +386,7 @@ void imu_get(imu_sample_t *out)
   out->gz_dps = gz_dps;
   out->ax_g = ax_g;
   out->ay_g = ay_g;
+  out->saturated = gz_saturated;
   out->valid = ((stats.samples > 0U) && ((HAL_GetTick() - last_ms) < 100U)) ? 1U : 0U;
 }
 
@@ -315,4 +397,16 @@ void imu_get_stats(imu_stats_t *out)
     return;
   }
   memcpy(out, &stats, sizeof(*out));
+}
+
+void imu_set_wheels_still(uint8_t still)
+{
+  s_wheels_still = (still != 0U) ? 1U : 0U;
+}
+
+void imu_get_filter(float *bias_dps, uint32_t *spikes, uint32_t *zupt_samples)
+{
+  if (bias_dps != NULL)     { *bias_dps = s_gf.bias_dps; }
+  if (spikes != NULL)       { *spikes = s_gf.spikes; }
+  if (zupt_samples != NULL) { *zupt_samples = s_gf.zupt_samples; }
 }

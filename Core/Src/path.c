@@ -156,7 +156,7 @@ int path_generate_line(int16_t x0, int16_t y0, int16_t x1, int16_t y1,
     out[i].x_mm = (int16_t)lroundf((float)x0 + (dx * t));
     out[i].y_mm = (int16_t)lroundf((float)y0 + (dy * t));
     out[i].flags = (i == (uint16_t)(steps - 1U)) ? (uint8_t)PATH_FLAG_FINAL : 0U;
-    out[i].reserved = 0U;
+    out[i].v_cap = 0U;
     out[i].index = i;
   }
 
@@ -190,7 +190,7 @@ static uint16_t manhattan_leg(int16_t xa, int16_t ya, int16_t xb, int16_t yb,
     out[k].x_mm = (int16_t)lroundf((float)xa + (fx * t));
     out[k].y_mm = (int16_t)lroundf((float)ya + (fy * t));
     out[k].flags = 0U;
-    out[k].reserved = 0U;
+    out[k].v_cap = 0U;
     out[k].index = k;
   }
 
@@ -254,10 +254,41 @@ int path_generate_manhattan(int16_t x0, int16_t y0, int16_t x1, int16_t y1,
   return (int)total;
 }
 
+uint8_t path_vcap_encode(float v_mm_s)
+{
+  float c = v_mm_s / PATH_VCAP_UNIT_MM_S;
+
+  if (!(c > 1.0f))
+  {
+    return 1U;            /* "stop here": the controller floors it to V_MIN */
+  }
+  if (c > 255.0f)
+  {
+    return 255U;
+  }
+  return (uint8_t)lroundf(c);
+}
+
+float path_vcap_decode(uint8_t v_cap)
+{
+  if (v_cap == 0U)
+  {
+    return PATH_V_MAX_MM_S;
+  }
+  return (float)v_cap * PATH_VCAP_UNIT_MM_S;
+}
+
+static uint8_t path_is_pursuit(const path_point_t *wp)
+{
+  return (((wp->flags & (uint8_t)PATH_FLAG_PURSUIT) != 0U) &&
+          ((wp->flags & (uint8_t)PATH_FLAG_FINAL) == 0U)) ? 1U : 0U;
+}
+
 uint8_t path_arrived(const pose_t *pose, const path_point_t *wp)
 {
   float dx;
   float dy;
+  float d;
 
   if ((pose == NULL) || (wp == NULL))
   {
@@ -266,8 +297,30 @@ uint8_t path_arrived(const pose_t *pose, const path_point_t *wp)
 
   dx = (float)wp->x_mm - pose->x_mm;
   dy = (float)wp->y_mm - pose->y_mm;
+  d = path_sqrt((dx * dx) + (dy * dy));
 
-  return (path_sqrt((dx * dx) + (dy * dy)) <= PATH_ARRIVE_MM) ? 1U : 0U;
+  if (path_is_pursuit(wp) != 0U)
+  {
+    float h = pose->heading_deg * PATH_RAD_PER_DEG;
+
+    if (d <= PATH_LOOKAHEAD_MM)
+    {
+      return 1U;
+    }
+    /* Passed it: behind the axle and still close.  Without this a carrot the
+     * car went by at more than one lookahead (a corner cut, a nudge from the
+     * guard's stop) would make it turn round to collect a point it no longer
+     * needs.  The 2x window keeps a genuinely-behind path (a U-turn, the start
+     * facing the wrong way) from being swallowed whole. */
+    if ((d <= (2.0f * PATH_LOOKAHEAD_MM)) &&
+        (((dx * cosf(h)) + (dy * sinf(h))) < 0.0f))
+    {
+      return 1U;
+    }
+    return 0U;
+  }
+
+  return (d <= PATH_ARRIVE_MM) ? 1U : 0U;
 }
 
 uint8_t path_is_final(const path_point_t *wp)
@@ -279,28 +332,45 @@ uint8_t path_is_final(const path_point_t *wp)
   return ((wp->flags & (uint8_t)PATH_FLAG_FINAL) != 0U) ? 1U : 0U;
 }
 
-void path_track_step(const pose_t *pose, const path_point_t *wp,
-                     int16_t *rpm_left, int16_t *rpm_right)
+/* ---------------------------------------------------------------------------
+ * The law, as (v mm/s, w deg/s).  Two steering modes, one set of speed limits.
+ *
+ * PLAIN waypoints (G paths, flood_nav legs, every FINAL point): heading P with
+ * a cos(err) speed schedule and a pivot above PATH_TURN_ONLY_DEG - exactly the
+ * law that drove the 11-28 runs.
+ *
+ * PURSUIT waypoints (the continuous planner): the arc through the carrot.  With
+ * alpha the bearing error and d the distance, the circle tangent to the heading
+ * that passes through the carrot has curvature kappa = 2 sin(alpha) / d, and
+ * w = v * kappa follows it.  v is the cap, lowered until both the yaw clamp and
+ * the lateral-acceleration limit hold, so a tight arc is driven slowly instead
+ * of being clipped (clipping w would leave the arc and miss the corridor).
+ *
+ * Common limits, in order: the waypoint's v_cap (0 = PATH_V_MAX_MM_S), braking
+ * into a FINAL point, the PATH_V_MIN_MM_S floor (below it the motors stall in
+ * the dead band), and the per-wheel ceiling, which scales v and w together.
+ * ------------------------------------------------------------------------ */
+static float clampf(float v, float lo, float hi)
+{
+  return (v < lo) ? lo : ((v > hi) ? hi : v);
+}
+
+static void path_law(const pose_t *pose, const path_point_t *wp,
+                     float *v_out, float *w_out)
 {
   float dx;
   float dy;
+  float d;
   float bearing_deg;
   float err_deg;
   float err_rad;
+  float cap;
   float v_mm_s;
   float w_dps;
-  float w_rad_s;
-  float half_track;
-  float v_left;
-  float v_right;
-
-  if ((pose == NULL) || (wp == NULL) || (rpm_left == NULL) || (rpm_right == NULL))
-  {
-    return;
-  }
 
   dx = (float)wp->x_mm - pose->x_mm;
   dy = (float)wp->y_mm - pose->y_mm;
+  d = path_sqrt((dx * dx) + (dy * dy));
 
   /* 第一步：算"我要往哪个方向走"。atan2(dy,dx) 返回 (-180°,180°] 的方位角，
    * 与 pose 的朝向同在一个坐标系里，才能直接相减。 */
@@ -321,53 +391,205 @@ void path_track_step(const pose_t *pose, const path_point_t *wp,
   err_deg = wrap180(bearing_deg - pose->heading_deg);
   err_rad = err_deg * PATH_RAD_PER_DEG;
 
-  /* 第三步：P 控制算角速度，限幅防止轮子差速过大打滑。 */
-  w_dps = PATH_KP_HEADING * err_deg;
-  if (w_dps > PATH_W_MAX_DPS)
+  /* Speed cap: the waypoint's own cap, then braking into a FINAL point so the
+   * car stops on it rather than 100 mm past it at 240 mm/s. */
+  cap = path_vcap_decode(wp->v_cap);
+  if (cap > PATH_V_MAX_MM_S)
   {
-    w_dps = PATH_W_MAX_DPS;
+    cap = PATH_V_MAX_MM_S;
   }
-  else if (w_dps < -PATH_W_MAX_DPS)
+  if (path_is_final(wp) != 0U)
   {
-    w_dps = -PATH_W_MAX_DPS;
+    float room = d - PATH_ARRIVE_MM;
+    float brake = path_sqrt(2.0f * PATH_DECEL_MM_S2 * ((room > 0.0f) ? room : 0.0f));
+
+    if (brake < cap)
+    {
+      cap = brake;
+    }
+  }
+  if (cap < PATH_V_MIN_MM_S)
+  {
+    cap = PATH_V_MIN_MM_S;
   }
 
-  /* 第四步：速度调度。cos(err) 的意义是"把速度投影到目标方向上"：
-   * 正对目标时 cos=1 全速，斜 60° 时只剩一半；超过 45° 干脆停下来原地转。
-   * 下限 40 mm/s 是为了不让车在接近目标时慢到"爬"，摩擦会让它卡住。 */
-  if (path_abs(err_deg) > PATH_TURN_ONLY_DEG)
+  if (path_is_pursuit(wp) != 0U)
   {
-    /* Too far off to drive forward meaningfully: rotate on the spot. */
-    v_mm_s = 0.0f;
+    if (path_abs(err_deg) > PATH_PIVOT_DEG)
+    {
+      /* Carrot behind: pivot (start facing the wrong way, dead-end U-turn). */
+      v_mm_s = 0.0f;
+      w_dps = clampf(PATH_KP_HEADING * err_deg, -PATH_W_MAX_DPS, PATH_W_MAX_DPS);
+    }
+    else
+    {
+      float kappa = (2.0f * sinf(err_rad)) / ((d > 1.0f) ? d : 1.0f);   /* 1/mm */
+      float ak = path_abs(kappa);
+
+      v_mm_s = cap;
+      if (ak > 1.0e-6f)
+      {
+        float v_yaw = (PATH_W_MAX_DPS * PATH_RAD_PER_DEG) / ak;
+        float v_lat = path_sqrt(PATH_A_LAT_MM_S2 / ak);
+
+        if (v_yaw < v_mm_s) { v_mm_s = v_yaw; }
+        if (v_lat < v_mm_s) { v_mm_s = v_lat; }
+      }
+      if (v_mm_s < PATH_V_MIN_MM_S)
+      {
+        v_mm_s = PATH_V_MIN_MM_S;
+      }
+      w_dps = clampf(v_mm_s * kappa * PATH_DEG_PER_RAD, -PATH_W_MAX_DPS, PATH_W_MAX_DPS);
+    }
   }
   else
   {
-    v_mm_s = PATH_V_MAX_MM_S * cosf(err_rad);
-    if (v_mm_s < PATH_V_MIN_MM_S)
+    /* 第三步：P 控制算角速度，限幅防止轮子差速过大打滑。 */
+    w_dps = clampf(PATH_KP_HEADING * err_deg, -PATH_W_MAX_DPS, PATH_W_MAX_DPS);
+
+    /* 第四步：速度调度。cos(err) 的意义是"把速度投影到目标方向上"：
+     * 正对目标时 cos=1 全速，斜 60° 时只剩一半；超过 45° 干脆停下来原地转。
+     * 下限 40 mm/s 是为了不让车在接近目标时慢到"爬"，摩擦会让它卡住。 */
+    if (path_abs(err_deg) > PATH_TURN_ONLY_DEG)
     {
-      v_mm_s = PATH_V_MIN_MM_S;
+      /* Too far off to drive forward meaningfully: rotate on the spot. */
+      v_mm_s = 0.0f;
+    }
+    else
+    {
+      v_mm_s = cap * cosf(err_rad);
+      if (v_mm_s < PATH_V_MIN_MM_S)
+      {
+        v_mm_s = PATH_V_MIN_MM_S;
+      }
     }
   }
 
-  /* 第五步：差速逆运动学。把"前进速度 v + 自转角速度 w"拆成两个轮子的
-   * 线速度。w 用 rad/s，所以先换算。左转（w>0，逆时针）时左轮慢、右轮快，
-   * 这个符号约定必须和 encoder.c/motor.c 的"左/右"定义一致。 */
-  /* Differential drive inverse kinematics.
-   *   v_left  = v - w * track/2
-   *   v_right = v + w * track/2
-   * with w in rad/s.  Positive w (counter-clockwise) slows the left wheel. */
-  w_rad_s = w_dps * PATH_RAD_PER_DEG;
-  half_track = BOARD_TRACK_WIDTH_MM * 0.5f;
-  v_left = v_mm_s - (w_rad_s * half_track);
-  v_right = v_mm_s + (w_rad_s * half_track);
+  /* Per-wheel ceiling: scale v and w together, which keeps the curvature. */
+  {
+    float half_track = BOARD_TRACK_WIDTH_MM * 0.5f;
+    float w_rad_s = w_dps * PATH_RAD_PER_DEG;
+    float vl = path_abs(v_mm_s - (w_rad_s * half_track));
+    float vr = path_abs(v_mm_s + (w_rad_s * half_track));
+    float m = (vl > vr) ? vl : vr;
 
-  /* 第六步：mm/s -> rpm。rpm = (mm/s) / 周长 * 60。
-   * 这一步放在这里而不是 motor.c，是为了让 motor.c 的接口永远是"rpm"，
-   * 换轮子只需要改 board_pins.h 的直径，不用动控制器。 */
-  /* mm/s -> RPM.  The PID in motor.c speaks RPM, so the conversion must happen
-   * here, in one place. */
+    if (m > PATH_WHEEL_MAX_MM_S)
+    {
+      float s = PATH_WHEEL_MAX_MM_S / m;
+
+      v_mm_s *= s;
+      w_dps *= s;
+    }
+  }
+
+  *v_out = v_mm_s;
+  *w_out = w_dps;
+}
+
+/* 第五步：差速逆运动学。把"前进速度 v + 自转角速度 w"拆成两个轮子的
+ * 线速度。w 用 rad/s，所以先换算。左转（w>0，逆时针）时左轮慢、右轮快，
+ * 这个符号约定必须和 encoder.c/motor.c 的"左/右"定义一致。
+ * 第六步：mm/s -> rpm。rpm = (mm/s) / 周长 * 60。 */
+/* Differential drive inverse kinematics.
+ *   v_left  = v - w * track/2
+ *   v_right = v + w * track/2
+ * with w in rad/s.  Positive w (counter-clockwise) slows the left wheel.
+ * mm/s -> RPM here, in one place: the PID in motor.c speaks RPM. */
+static void path_wheels(float v_mm_s, float w_dps, int16_t *rpm_left, int16_t *rpm_right)
+{
+  float w_rad_s = w_dps * PATH_RAD_PER_DEG;
+  float half_track = BOARD_TRACK_WIDTH_MM * 0.5f;
+  float v_left = v_mm_s - (w_rad_s * half_track);
+  float v_right = v_mm_s + (w_rad_s * half_track);
+
   *rpm_left = (int16_t)lroundf((v_left / PATH_WHEEL_CIRC_MM) * 60.0f);
   *rpm_right = (int16_t)lroundf((v_right / PATH_WHEEL_CIRC_MM) * 60.0f);
+}
+
+void path_track_cmd(const pose_t *pose, const path_point_t *wp,
+                    float *v_mm_s, float *w_dps)
+{
+  if ((pose == NULL) || (wp == NULL) || (v_mm_s == NULL) || (w_dps == NULL))
+  {
+    return;
+  }
+  path_law(pose, wp, v_mm_s, w_dps);
+}
+
+void path_track_step(const pose_t *pose, const path_point_t *wp,
+                     int16_t *rpm_left, int16_t *rpm_right)
+{
+  float v_mm_s;
+  float w_dps;
+
+  if ((pose == NULL) || (wp == NULL) || (rpm_left == NULL) || (rpm_right == NULL))
+  {
+    return;
+  }
+  path_law(pose, wp, &v_mm_s, &w_dps);
+  path_wheels(v_mm_s, w_dps, rpm_left, rpm_right);
+}
+
+void path_tracker_reset(path_tracker_t *t)
+{
+  if (t != NULL)
+  {
+    t->v_prev_mm_s = 0.0f;
+  }
+}
+
+void path_track_step_rate(path_tracker_t *t, const pose_t *pose,
+                          const path_point_t *wp,
+                          int16_t *rpm_left, int16_t *rpm_right)
+{
+  float v_mm_s;
+  float w_dps;
+  float v_lim;
+
+  if ((t == NULL) || (pose == NULL) || (wp == NULL) ||
+      (rpm_left == NULL) || (rpm_right == NULL))
+  {
+    return;
+  }
+  path_law(pose, wp, &v_mm_s, &w_dps);
+
+  /* Pivot entry while still rolling (2026-12-06): a re-plan that turns the
+   * carrot BEHIND the car asks for v = 0 and full yaw in one step while the
+   * wheels are still doing up to 240 mm/s.  Only for such a near-reversal
+   * (|error| > PATH_PIVOT_STOP_DEG) is a stop commanded first; an ordinary
+   * pivot (a 90 deg corner) starts at once, because stopping there costs time
+   * on every corner and the motor anti-windup already handles the wheel that
+   * has to reverse. */
+  if ((v_mm_s == 0.0f) && (w_dps != 0.0f) &&
+      ((pose->v_mm_s > PATH_PIVOT_ENTRY_MM_S) || (pose->v_mm_s < -PATH_PIVOT_ENTRY_MM_S)))
+  {
+    float dx = (float)wp->x_mm - pose->x_mm;
+    float dy = (float)wp->y_mm - pose->y_mm;
+    float err = wrap180((atan2f(dy, dx) * PATH_DEG_PER_RAD) - pose->heading_deg);
+
+    if (path_abs(err) > PATH_PIVOT_STOP_DEG)
+    {
+      w_dps = 0.0f;
+      t->pivot_holds++;
+    }
+  }
+
+  /* Ramp up only; braking passes straight through. */
+  v_lim = t->v_prev_mm_s + (PATH_ACCEL_MM_S2 * PATH_DT_S);
+  if ((v_mm_s > v_lim) && (v_mm_s > 0.0f))
+  {
+    float s = (v_lim > 0.0f) ? (v_lim / v_mm_s) : 0.0f;
+
+    /* A pursuit arc keeps its curvature; a plain-law turn keeps at least the
+     * yaw it would have had standing still, so a ramp never delays a turn. */
+    if ((wp->flags & (uint8_t)PATH_FLAG_PURSUIT) != 0U)
+    {
+      w_dps *= s;
+    }
+    v_mm_s = v_lim;
+  }
+  t->v_prev_mm_s = v_mm_s;
+  path_wheels(v_mm_s, w_dps, rpm_left, rpm_right);
 }
 
 /* ========================================================================== */

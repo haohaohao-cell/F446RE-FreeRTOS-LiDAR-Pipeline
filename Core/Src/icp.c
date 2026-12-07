@@ -22,6 +22,11 @@
 #include <math.h>
 #include <string.h>
 
+/* 120 x 120 nearest-neighbour search per iteration: optimised even in the -O0
+ * Debug build (same rule as the planner files). */
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC optimize ("O2")
+#endif
 #define ICP_STALE_MS 250U
 
 /* ========================================================================== */
@@ -433,4 +438,384 @@ const char *icp_fuse_text(icp_fuse_t f)
     case ICP_FUSE_SNAP:   return "SNAP";
     default:              return "?";
   }
+}
+
+/* ========================================================================== */
+/* Tracker: consecutive scans -> pose correction (2026-12-06)                 */
+/* ========================================================================== */
+/* WHY POINT-TO-LINE HERE (not icp_match)
+ * --------------------------------------
+ * The 3-degree point-to-point matcher above is biased towards "no motion" on
+ * real walls: consecutive samples on a wall 2 m away are 100 mm apart, so the
+ * nearest neighbour of a moved point is usually the SAME sample it was before,
+ * and the fit settles halfway (host probe: 40 mm true -> 19 mm matched, RMSE
+ * 30 mm).  The tracker therefore uses point-to-line: the reference keeps one
+ * point every ICP_REF_STRIDE degrees in a fixed angular grid, each with the
+ * local wall normal from its neighbours, and the error is the distance of a
+ * current point to the reference LINE, which does not care where along the
+ * wall the samples fall.  The angular grid also bounds the nearest-neighbour
+ * search to +-ICP_REF_WINDOW slots around the point's bearing.
+ *
+ * Frames.  The sensor frame is +x right, +y forward (icp_points_from_scan);
+ * the pose frame measures heading from +x, and heading 90 = "forward at boot".
+ * So a sensor point s seen from pose (px, py, h) is, in the pose frame,
+ *     w = R(h - 90) * s + (px, py)
+ * and the motion between two scans, expressed in the previous SENSOR frame,
+ * is what the matcher returns (p_ref = R p_cur + t). */
+#define ICP_REF_STRIDE    2U                       /* degrees per ref slot  */
+#define ICP_REF_SLOTS     (360U / ICP_REF_STRIDE)
+#define ICP_REF_WINDOW    8                        /* +-16 deg search       */
+#define ICP_P2L_GATE_MM   150.0f                   /* point-to-line gate    */
+#define ICP_NORMAL_GAP_MM 120.0f                   /* neighbours on one wall*/
+
+typedef struct
+{
+  float   x;
+  float   y;
+  float   nx;
+  float   ny;
+  uint8_t ok;      /* point present and a normal could be formed */
+} icp_ref_slot_t;
+
+static icp_ref_slot_t     s_trk_ref[ICP_REF_SLOTS];
+static icp_point_t        s_trk_cur[ICP_MAX_POINTS];
+static uint16_t           s_trk_ref_n;
+static icp_pose_t         s_trk_ref_pose;
+static uint8_t            s_trk_have_ref;
+static icp_track_stats_t  s_trk;
+
+static void icp_rot(float deg, float x, float y, float *ox, float *oy)
+{
+  float r = deg * 0.01745329252f;
+  float c = cosf(r);
+  float s = sinf(r);
+
+  *ox = (c * x) - (s * y);
+  *oy = (s * x) + (c * y);
+}
+
+/* Same bin -> point rule as icp_points_from_scan, into the angular grid. */
+static uint16_t icp_ref_build(const uint16_t *dist_mm, const uint32_t *age_ms,
+                              const uint8_t *has_return, uint8_t lidar_cw)
+{
+  uint16_t k;
+  uint16_t n = 0U;
+
+  for (k = 0U; k < ICP_REF_SLOTS; k++)
+  {
+    uint16_t b = (uint16_t)(k * ICP_REF_STRIDE);
+    uint16_t d = dist_mm[b];
+    float rad;
+
+    s_trk_ref[k].ok = 0U;
+    if ((age_ms[b] > ICP_STALE_MS) || (has_return[b] == 0U) ||
+        (d < ICP_SELF_RANGE_MM) || (d >= 4000U))
+    {
+      continue;
+    }
+    rad = (90.0f - ((lidar_cw != 0U) ? (float)b : -(float)b)) * 0.01745329252f;
+    s_trk_ref[k].x = (float)d * cosf(rad);
+    s_trk_ref[k].y = (float)d * sinf(rad);
+    s_trk_ref[k].ok = 2U;   /* point only, normal pending */
+  }
+  /* Normals from the two angular neighbours, only when both lie on the same
+   * surface (close together); a point at a corner or an edge gets none. */
+  for (k = 0U; k < ICP_REF_SLOTS; k++)
+  {
+    uint16_t a = (uint16_t)((k + ICP_REF_SLOTS - 1U) % ICP_REF_SLOTS);
+    uint16_t c = (uint16_t)((k + 1U) % ICP_REF_SLOTS);
+    float tx;
+    float ty;
+    float len;
+
+    if (s_trk_ref[k].ok == 0U)
+    {
+      continue;
+    }
+    if ((s_trk_ref[a].ok == 0U) || (s_trk_ref[c].ok == 0U))
+    {
+      s_trk_ref[k].ok = 3U;   /* point without normal: not used */
+      continue;
+    }
+    tx = s_trk_ref[c].x - s_trk_ref[a].x;
+    ty = s_trk_ref[c].y - s_trk_ref[a].y;
+    len = sqrtf((tx * tx) + (ty * ty));
+    if ((len < 1.0f) || (len > (2.0f * ICP_NORMAL_GAP_MM)) ||
+        (hypotf(s_trk_ref[k].x - s_trk_ref[a].x, s_trk_ref[k].y - s_trk_ref[a].y) > ICP_NORMAL_GAP_MM) ||
+        (hypotf(s_trk_ref[c].x - s_trk_ref[k].x, s_trk_ref[c].y - s_trk_ref[k].y) > ICP_NORMAL_GAP_MM))
+    {
+      s_trk_ref[k].ok = 3U;
+      continue;
+    }
+    s_trk_ref[k].nx = -ty / len;
+    s_trk_ref[k].ny = tx / len;
+  }
+  for (k = 0U; k < ICP_REF_SLOTS; k++)
+  {
+    if (s_trk_ref[k].ok == 2U)
+    {
+      s_trk_ref[k].ok = 1U;
+      n++;
+    }
+    else
+    {
+      s_trk_ref[k].ok = 0U;
+    }
+  }
+  return n;
+}
+
+/* Point-to-line Gauss-Newton on (tx, ty, theta).  Seed in, result in *out with
+ * the same convention as icp_match (p_ref = R p_cur + t). */
+static icp_status_t icp_match_p2l(const icp_point_t *cur, uint16_t cur_n,
+                                  float sx, float sy, float sth, icp_result_t *out)
+{
+  float tx = sx;
+  float ty = sy;
+  float th = sth;
+  uint8_t it;
+  uint16_t used = 0U;
+  float sse = 0.0f;
+
+  (void)memset(out, 0, sizeof(*out));
+  out->points = s_trk_ref_n;
+  for (it = 0U; it < ICP_MAX_ITER; it++)
+  {
+    float a11 = 0.0f, a12 = 0.0f, a13 = 0.0f, a22 = 0.0f, a23 = 0.0f, a33 = 0.0f;
+    float b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+    float c = cosf(th * 0.01745329252f);
+    float s = sinf(th * 0.01745329252f);
+    float det;
+    float dx;
+    float dy;
+    float dth;
+    uint16_t i;
+
+    used = 0U;
+    sse = 0.0f;
+    for (i = 0U; i < cur_n; i++)
+    {
+      float px = (c * cur[i].x_mm) - (s * cur[i].y_mm) + tx;
+      float py = (s * cur[i].x_mm) + (c * cur[i].y_mm) + ty;
+      /* bearing of p in the ref sensor frame -> bin -> slot (inverse of the
+       * build rule: bearing = 90 - b for a CW sensor) */
+      float bearing = atan2f(py, px) * 57.2957795f;
+      int32_t b = (int32_t)lroundf(90.0f - bearing);
+      int32_t k0;
+      int32_t w;
+      int32_t best = -1;
+      float bd = 1.0e12f;
+      float r;
+      float jx;
+      float jy;
+      float jt;
+
+      b = ((b % 360) + 360) % 360;
+      k0 = (b + (int32_t)(ICP_REF_STRIDE / 2U)) / (int32_t)ICP_REF_STRIDE;
+      for (w = -ICP_REF_WINDOW; w <= ICP_REF_WINDOW; w++)
+      {
+        int32_t k = (k0 + w + (int32_t)ICP_REF_SLOTS) % (int32_t)ICP_REF_SLOTS;
+        float ex;
+        float ey;
+        float d2;
+
+        if (s_trk_ref[k].ok == 0U)
+        {
+          continue;
+        }
+        ex = px - s_trk_ref[k].x;
+        ey = py - s_trk_ref[k].y;
+        d2 = (ex * ex) + (ey * ey);
+        if (d2 < bd)
+        {
+          bd = d2;
+          best = k;
+        }
+      }
+      if ((best < 0) || (bd > (ICP_ASSOC_MAX_MM * ICP_ASSOC_MAX_MM)))
+      {
+        continue;
+      }
+      r = (s_trk_ref[best].nx * (px - s_trk_ref[best].x)) +
+          (s_trk_ref[best].ny * (py - s_trk_ref[best].y));
+      if (fabsf(r) > ICP_P2L_GATE_MM)
+      {
+        continue;
+      }
+      /* d r / d(dtx, dty, dth[rad]) for p'' = R(dth) p' + dt */
+      jx = s_trk_ref[best].nx;
+      jy = s_trk_ref[best].ny;
+      /* rotation about the ref origin, so p is taken relative to the origin */
+      jt = (jx * (-py)) + (jy * px);
+      a11 += jx * jx; a12 += jx * jy; a13 += jx * jt;
+      a22 += jy * jy; a23 += jy * jt; a33 += jt * jt;
+      b1 -= jx * r;   b2 -= jy * r;   b3 -= jt * r;
+      sse += r * r;
+      used++;
+    }
+    if (used < 3U)
+    {
+      out->used = used;
+      out->status = (uint8_t)ICP_REJECT_POINTS;
+      return ICP_REJECT_POINTS;
+    }
+    /* 3x3 symmetric solve (Cramer).  A near-singular system means the walls
+     * constrain only one direction (a straight corridor): refuse. */
+    det = (a11 * ((a22 * a33) - (a23 * a23))) - (a12 * ((a12 * a33) - (a23 * a13))) +
+          (a13 * ((a12 * a23) - (a22 * a13)));
+    if (fabsf(det) < (1.0e-6f * (a11 + a22) * (a11 + a22) * a33 + 1.0e-9f))
+    {
+      out->used = used;
+      out->status = (uint8_t)ICP_REJECT_DEGENERATE;
+      return ICP_REJECT_DEGENERATE;
+    }
+    dx = ((b1 * ((a22 * a33) - (a23 * a23))) - (a12 * ((b2 * a33) - (a23 * b3))) +
+          (a13 * ((b2 * a23) - (a22 * b3)))) / det;
+    dy = ((a11 * ((b2 * a33) - (a23 * b3))) - (b1 * ((a12 * a33) - (a23 * a13))) +
+          (a13 * ((a12 * b3) - (b2 * a13)))) / det;
+    dth = ((a11 * ((a22 * b3) - (b2 * a23))) - (a12 * ((a12 * b3) - (b2 * a13))) +
+           (b1 * ((a12 * a23) - (a22 * a13)))) / det;
+    /* compose: p -> R(dth) (R p + t) + d */
+    {
+      float cd = cosf(dth);
+      float sd = sinf(dth);
+      float ntx = (cd * tx) - (sd * ty) + dx;
+      float nty = (sd * tx) + (cd * ty) + dy;
+
+      tx = ntx;
+      ty = nty;
+      th += dth * 57.2957795f;
+    }
+    out->iters = (uint8_t)(it + 1U);
+    if ((fabsf(dx) < ICP_CONVERGE_MM) && (fabsf(dy) < ICP_CONVERGE_MM) &&
+        (fabsf(dth * 57.2957795f) < 0.01f))
+    {
+      out->converged = 1U;
+      break;
+    }
+  }
+  out->dx_mm = tx;
+  out->dy_mm = ty;
+  out->dtheta_deg = th;
+  out->used = used;
+  out->rmse_mm = sqrtf(sse / (float)used);
+  out->status = (uint8_t)ICP_OK;
+  return ICP_OK;
+}
+
+void icp_track_reset(void)
+{
+  s_trk_have_ref = 0U;
+  s_trk_ref_n = 0U;
+  (void)memset(&s_trk, 0, sizeof(s_trk));
+}
+
+void icp_track_get_stats(icp_track_stats_t *out)
+{
+  if (out != NULL)
+  {
+    *out = s_trk;
+  }
+}
+
+icp_fuse_t icp_track_step(const uint16_t *dist_mm, const uint32_t *age_ms,
+                          const uint8_t *has_return, uint8_t lidar_cw,
+                          const icp_pose_t *odom, uint8_t apply,
+                          icp_pose_t *corr)
+{
+  uint16_t     n;
+  icp_result_t r;
+  icp_pose_t   icp_pose;
+  icp_pose_t   fused;
+  icp_fuse_t   f = ICP_FUSE_REJECT;
+  float        sx;
+  float        sy;
+
+  if ((odom == NULL) || (corr == NULL))
+  {
+    return ICP_FUSE_REJECT;
+  }
+  corr->x_mm = 0.0f;
+  corr->y_mm = 0.0f;
+  corr->theta_deg = 0.0f;
+
+  n = icp_points_from_scan(dist_mm, age_ms, has_return, lidar_cw,
+                           s_trk_cur, (uint16_t)ICP_MAX_POINTS);
+  if (n < ICP_MIN_POINTS)
+  {
+    s_trk.too_few++;
+    s_trk_have_ref = 0U;          /* nothing to chain from */
+    return ICP_FUSE_REJECT;
+  }
+
+  if (s_trk_have_ref != 0U)
+  {
+    float dth = icp_angle_diff_deg(odom->theta_deg, s_trk_ref_pose.theta_deg);
+    icp_status_t st;
+
+    /* Seed = odometry motion in the previous sensor frame. */
+    icp_rot(-(s_trk_ref_pose.theta_deg - 90.0f),
+            odom->x_mm - s_trk_ref_pose.x_mm, odom->y_mm - s_trk_ref_pose.y_mm,
+            &sx, &sy);
+    s_trk.runs++;
+    st = icp_match_p2l(s_trk_cur, n, sx, sy, dth, &r);
+    s_trk.last = r;
+    if (st == ICP_OK)
+    {
+      float wx;
+      float wy;
+
+      s_trk.matched++;
+      icp_rot(s_trk_ref_pose.theta_deg - 90.0f, r.dx_mm, r.dy_mm, &wx, &wy);
+      icp_pose.x_mm = s_trk_ref_pose.x_mm + wx;
+      icp_pose.y_mm = s_trk_ref_pose.y_mm + wy;
+      icp_pose.theta_deg = s_trk_ref_pose.theta_deg + r.dtheta_deg;
+      while (icp_pose.theta_deg > 180.0f)   { icp_pose.theta_deg -= 360.0f; }
+      while (icp_pose.theta_deg <= -180.0f) { icp_pose.theta_deg += 360.0f; }
+
+      /* What ICP says the odometry got wrong over this one interval. */
+      s_trk.last_dx_mm = icp_pose.x_mm - odom->x_mm;
+      s_trk.last_dy_mm = icp_pose.y_mm - odom->y_mm;
+      s_trk.last_dth_deg = icp_angle_diff_deg(icp_pose.theta_deg, odom->theta_deg);
+
+      f = icp_fuse_pose(odom, &icp_pose, &r, &fused);
+      if (f != ICP_FUSE_REJECT)
+      {
+        corr->x_mm = fused.x_mm - odom->x_mm;
+        corr->y_mm = fused.y_mm - odom->y_mm;
+        corr->theta_deg = icp_angle_diff_deg(fused.theta_deg, odom->theta_deg);
+        s_trk.accepted++;
+        s_trk.sum_abs_mm += sqrtf((corr->x_mm * corr->x_mm) + (corr->y_mm * corr->y_mm));
+        s_trk.sum_abs_deg += fabsf(corr->theta_deg);
+        if (apply != 0U)
+        {
+          s_trk.applied++;
+        }
+      }
+      else
+      {
+        s_trk.fuse_rejected++;
+      }
+    }
+    else
+    {
+      s_trk.match_rejected++;
+    }
+  }
+  s_trk.last_fuse = (uint8_t)f;
+
+  /* The new scan becomes the reference, at the pose the car will HAVE after
+   * this step: corrected when the caller applies the correction, plain
+   * odometry in shadow mode (otherwise the chain would drift away from the
+   * pose it is supposed to be measuring). */
+  s_trk_ref_n = icp_ref_build(dist_mm, age_ms, has_return, lidar_cw);
+  s_trk_ref_pose = *odom;
+  if ((apply != 0U) && (f != ICP_FUSE_REJECT))
+  {
+    s_trk_ref_pose.x_mm += corr->x_mm;
+    s_trk_ref_pose.y_mm += corr->y_mm;
+    s_trk_ref_pose.theta_deg += corr->theta_deg;
+  }
+  s_trk_have_ref = (s_trk_ref_n >= ICP_MIN_POINTS) ? 1U : 0U;
+  return f;
 }

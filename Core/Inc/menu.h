@@ -39,7 +39,9 @@ typedef enum
 typedef enum
 {
   MENU_ACTION_NONE = 0,
-  MENU_ACTION_SAVE_START,   /* the config validated: persist it and run */
+  MENU_ACTION_SAVE_START,   /* the config validated: persist it (since
+                             * 2026-12-06 the firmware no longer starts a run
+                             * here; OK on the status page does) */
   MENU_ACTION_CANCEL        /* leave without touching the stored config */
 } menu_action_t;
 

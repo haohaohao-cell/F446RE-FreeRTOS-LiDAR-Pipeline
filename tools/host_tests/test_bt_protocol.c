@@ -18,6 +18,7 @@ static const char *type_name(uint8_t t)
     case CMD_TYPE_ZERO:  return "ZERO";
     case CMD_TYPE_MAZE:  return "MAZE";
     case CMD_TYPE_BYPASS: return "BYPASS";
+    case CMD_TYPE_PLANNER: return "PLANNER";
     default:             return "?";
   }
 }
@@ -36,12 +37,15 @@ static void expect_ok(const char *line, cmd_type_t type, int x, int y)
     failures++;
     return;
   }
-  /* GO carries millimetres, MAZE carries a cell (col, row): both must match.
-   * STOP / QUERY / ZERO carry no payload and must leave x_mm / y_mm at 0. */
+  /* GO carries millimetres, MAZE carries a cell (col, row), BYPASS / PLANNER
+   * carry a value: all must match.  STOP / QUERY / ZERO carry no payload and
+   * must leave x_mm / y_mm at 0. */
   if ((m.type != (uint8_t)type) ||
-      (((type == CMD_TYPE_GO) || (type == CMD_TYPE_MAZE)) &&
+      (((type == CMD_TYPE_GO) || (type == CMD_TYPE_MAZE) ||
+        (type == CMD_TYPE_BYPASS) || (type == CMD_TYPE_PLANNER)) &&
        (m.x_mm != x || m.y_mm != y)) ||
       ((type != CMD_TYPE_GO) && (type != CMD_TYPE_MAZE) &&
+       (type != CMD_TYPE_BYPASS) && (type != CMD_TYPE_PLANNER) &&
        (m.x_mm != 0 || m.y_mm != 0)))
   {
     printf("FAIL  %-28s expected %s %d %d, got %s %d %d\n", line,
@@ -127,6 +131,13 @@ int main(void)
   expect_ok("U\n", CMD_TYPE_BYPASS, 0, 0);
   expect_ok("u", CMD_TYPE_BYPASS, 0, 0);
   expect_ok("U \r\n", CMD_TYPE_BYPASS, 0, 0);
+  /* Explicit set (2026-12-06, web UI): y_mm = 1 marks it, x_mm is the value. */
+  expect_ok("U 1", CMD_TYPE_BYPASS, 1, 1);
+  expect_ok("u 0\n", CMD_TYPE_BYPASS, 0, 1);
+  /* Planner mode. */
+  expect_ok("N 0", CMD_TYPE_PLANNER, 0, 0);
+  expect_ok("n 2\r\n", CMD_TYPE_PLANNER, 2, 0);
+  expect_ok("N  1", CMD_TYPE_PLANNER, 1, 0);
 
   /* ---- rejected: syntax ------------------------------------------------ */
   expect_err("", BT_ERR_SYNTAX);
@@ -153,7 +164,13 @@ int main(void)
   expect_err("M 2 ", BT_ERR_SYNTAX);
   expect_err("M 2 1 3", BT_ERR_SYNTAX);            /* trailing junk */
   expect_err("M x", BT_ERR_SYNTAX);
-  expect_err("U 1", BT_ERR_SYNTAX);                /* 'U' takes no argument */
+  expect_err("U 2", BT_ERR_RANGE);                 /* explicit form is 0 or 1 */
+  expect_err("U x", BT_ERR_SYNTAX);
+  expect_err("U 1 1", BT_ERR_SYNTAX);
+  expect_err("N", BT_ERR_SYNTAX);                  /* planner needs a mode */
+  expect_err("N 3", BT_ERR_RANGE);
+  expect_err("N -1", BT_ERR_RANGE);
+  expect_err("N 1x", BT_ERR_SYNTAX);
 
   /* ---- rejected: range ------------------------------------------------- */
   expect_err("G 5001 0", BT_ERR_RANGE);

@@ -81,6 +81,16 @@ void dbg_printf(const char *fmt, ...)
      * The bytes go into a ring and leave through DMA; a full ring drops them
      * and counts log_drop. */
     (void)log_write(buf, (uint16_t)n);
+
+    /* Event lines also go to the Bluetooth downlink (untethered field runs).
+     * Excluded: the 1 Hz block ("[1s]", ~600 B/s - the NAV frame carries its
+     * numbers in binary) and the per-task boot banners. */
+    if ((buf[0] == '[') &&
+        (strncmp(buf, "[1s]", 4U) != 0) &&
+        (strncmp(buf, "[task]", 6U) != 0))
+    {
+      log_bt_mirror(buf, (uint16_t)n);
+    }
   }
   else
   {

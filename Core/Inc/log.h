@@ -43,4 +43,15 @@ typedef struct
 
 void log_get_stats(log_stats_t *out);
 
+/* ---- Bluetooth mirror (2026-12-06) ---------------------------------------
+ * Selected log lines (dbg_printf decides which) are copied into a 1 KB ring
+ * and leave over Bluetooth inside the telemetry NAV frame, because a field run
+ * has no USB cable.  Task context only.
+ *   log_bt_mirror : append one line; a line that does not fit is dropped whole
+ *   log_bt_take   : copy out at most `max` bytes, whole lines only
+ *   log_bt_drops  : lines dropped because the ring was full */
+void     log_bt_mirror(const char *buf, uint16_t len);
+uint16_t log_bt_take(char *dst, uint16_t max);
+uint32_t log_bt_drops(void);
+
 #endif /* LOG_H */
