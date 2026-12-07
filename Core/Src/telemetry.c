@@ -12,8 +12,13 @@ extern UART_HandleTypeDef huart5;
 
 static uint8_t tx_buf[TX_BUF_SIZE];
 static volatile uint8_t tx_busy;
+static volatile uint32_t tx_start_ms;   /* HAL tick when the in-flight frame started */
 static telemetry_stats_t stats;
 static DMA_HandleTypeDef hdma_uart5_tx;
+
+/* Longest a frame may legitimately be in flight: the 760 B DATA frame takes
+ * 33 ms at 230400 baud.  Anything older is a lost completion. */
+#define TX_STUCK_MS   200U
 
 static void telemetry_dma_init(void)
 {
@@ -110,6 +115,7 @@ static uint16_t frame_finish(uint16_t pos)
 static int frame_send(uint16_t len)
 {
   tx_busy = 1U;
+  tx_start_ms = HAL_GetTick();
   if (HAL_UART_Transmit_DMA(&huart5, tx_buf, len) != HAL_OK)
   {
     tx_busy = 0U;
@@ -119,6 +125,35 @@ static int frame_send(uint16_t len)
   stats.frames++;
   stats.bytes += len;
   return 0;
+}
+
+/* SELF-HEAL (2026-12-07, refactor A1).  Before this, one lost TX-complete
+ * interrupt left tx_busy at 1 for ever and every later frame was refused: the
+ * downlink went silent while the car kept running - which is what the 12-07
+ * 16:39 field log looks like.  Task context only (BT TX task).
+ *   - busy but the UART says it is idle: the completion was lost, clear it;
+ *   - busy for longer than any frame can take: abort the stuck DMA, clear it.
+ * Returns 1 when the channel is free for a new frame. */
+static uint8_t tx_ready(void)
+{
+  if (tx_busy == 0U)
+  {
+    return 1U;
+  }
+  if (huart5.gState == HAL_UART_STATE_READY)
+  {
+    tx_busy = 0U;
+    stats.heals++;
+    return 1U;
+  }
+  if ((uint32_t)(HAL_GetTick() - tx_start_ms) > TX_STUCK_MS)
+  {
+    (void)HAL_UART_AbortTransmit(&huart5);   /* TX only; RX keeps running */
+    tx_busy = 0U;
+    stats.heals++;
+    return 1U;
+  }
+  return 0U;
 }
 
 static uint32_t bt_found_baud;
@@ -202,8 +237,9 @@ int telemetry_send_data(const imu_sample_t *s, const uint16_t *dist,
   uint16_t payload_len = (uint16_t)(DATA_FIXED + (SCAN_POINTS * 2U) + 4U + 1U);
   uint16_t pos;
 
-  if (tx_busy != 0U)
+  if (tx_ready() == 0U)
   {
+    stats.drops++;
     return -1;
   }
 
@@ -251,8 +287,9 @@ int telemetry_send_stats(uint32_t frames_sent, uint32_t bytes_per_s,
 {
   uint16_t pos;
 
-  if (tx_busy != 0U)
+  if (tx_ready() == 0U)
   {
+    stats.drops++;
     return -1;
   }
 
@@ -286,8 +323,17 @@ int telemetry_send_stats(uint32_t frames_sent, uint32_t bytes_per_s,
 
 void telemetry_on_error(void)
 {
-  HAL_UART_AbortTransmit(&huart5);
-  tx_busy = 0U;
+  /* Interrupt context, called for ANY UART5 error - and nearly all of them
+   * are RECEIVE errors (noise/framing/overrun on the command line).  This
+   * used to call HAL_UART_AbortTransmit here, i.e. a receive glitch killed the
+   * telemetry frame being sent, from inside an ISR.  Now: only a TX DMA error
+   * ends the transmit, and HAL has already done that (gState is READY again),
+   * so clearing the flag is all that is left.  A stuck transmit is repaired in
+   * task context by tx_ready(). */
+  if (huart5.gState == HAL_UART_STATE_READY)
+  {
+    tx_busy = 0U;
+  }
   stats.errors++;
 }
 
@@ -296,8 +342,13 @@ int telemetry_send_nav(const telemetry_nav_t *n, const char *log, uint8_t log_le
   uint16_t pos;
   uint16_t i;
 
-  if ((n == NULL) || (tx_busy != 0U))
+  if (n == NULL)
   {
+    return -1;
+  }
+  if (tx_ready() == 0U)
+  {
+    stats.drops++;
     return -1;
   }
   if (log == NULL)
@@ -353,7 +404,9 @@ void telemetry_on_tx_complete(void)
 
 uint8_t telemetry_tx_idle(void)
 {
-  return (tx_busy == 0U) ? 1U : 0U;
+  /* Task context (BT TX): same self-heal as a send, so the NAV log text is
+   * not held back by a stale busy flag either. */
+  return tx_ready();
 }
 
 void telemetry_get_stats(telemetry_stats_t *out)

@@ -68,8 +68,9 @@ typedef struct
 {
   uint32_t frames;
   uint32_t bytes;
-  uint32_t drops;
-  uint32_t errors;
+  uint32_t drops;    /* frames refused because the channel was busy        */
+  uint32_t errors;   /* UART5 errors (mostly RX) + DMA start failures       */
+  uint32_t heals;    /* stuck/lost TX completions repaired by the self-heal */
 } telemetry_stats_t;
 
 void telemetry_init(void);
