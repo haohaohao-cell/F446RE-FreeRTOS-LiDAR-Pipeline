@@ -25,6 +25,7 @@
 #if UI_CONFIG_FLASH
 
 #include "main.h"
+#include "wdg.h"
 #include <string.h>
 
 /* Sector 7 of the STM32F446RE: 0x08060000, 128 KB.  Kept out of the linker
@@ -116,7 +117,11 @@ static int ui_config_erase(void)
   (void)HAL_FLASH_Unlock();
   __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_EOP | FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR |
                          FLASH_FLAG_PGAERR | FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
+  /* REFACTOR A4: a sector erase freezes the core for 1-2 s (code runs from
+   * the same flash bank); stretch the watchdog across it. */
+  wdg_long_stall_begin();
   st = HAL_FLASHEx_Erase(&erase, &bad_sector);
+  wdg_long_stall_end();
   (void)HAL_FLASH_Lock();
 
   if (st != HAL_OK)

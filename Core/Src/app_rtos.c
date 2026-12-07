@@ -62,6 +62,7 @@
 #include "lidar.h"
 #include "imu.h"
 #include "telemetry.h"
+#include "wdg.h"
 #include "oled.h"
 #include "bt_rx.h"
 #include "bt_protocol.h"
@@ -700,6 +701,11 @@ static void pid_motor_task(void *argument)
 
   dbg_task_started("pidMotor", APP_PERIOD_FAST_MS, APP_PRIO_PID_MOTOR, APP_STK_PID_MOTOR);
 
+  /* REFACTOR A4: the IWDG starts here, after the boot sequence (which has
+   * multi-second HAL_Delay()s), and is fed only from this loop - and only when
+   * every monitored task has checked in (wdg.h). */
+  wdg_start();
+
   /* 每个 10 ms 周期的固定顺序（顺序本身就是设计）：
    *   1. 收事件（STOP / NEW_PATH）
    *   2. 看当前航点到没到，到了就取下一个
@@ -1005,6 +1011,9 @@ static void pid_motor_task(void *argument)
      * samples, no automatic stop.  The module and its host test stay, so it can
      * be wired back in once it has been validated on its own. */
 
+    /* REFACTOR A4: feed the IWDG only if every monitored task checked in. */
+    (void)wdg_service(osKernelGetTickCount());
+
     timing_end(APP_TIMING_PID_MOTOR);
     osDelayUntil(tick);
     timing_check_late(APP_TIMING_PID_MOTOR, tick, APP_PERIOD_FAST_MS);
@@ -1033,6 +1042,7 @@ static void imu_task(void *argument)
       /* No tick for 100 ms: TIM6 has stopped.  Counted so it cannot hide. */
       rtos_stats.imu_wait_timeouts++;
     }
+    wdg_checkin(WDG_TASK_IMU);
   }
 }
 
@@ -1050,6 +1060,7 @@ static void pose_task(void *argument)
   {
     tick += APP_PERIOD_FAST_MS;
     timing_begin(APP_TIMING_POSE, APP_PERIOD_FAST_MS * 1000U);
+    wdg_checkin(WDG_TASK_POSE);
 
     /* Console 'c' asked for a zero.  Done HERE, not in the console handler,
      * because this task is the only owner of the encoder counters: zeroing them
@@ -1087,6 +1098,8 @@ static void lidar_task(void *argument)
      * SCAN command was lost at power-up).  In normal operation it never fires.
      */
     osStatus_t st = osMessageQueueGet(q_lidar, &desc, NULL, APP_Q_LIDAR_GUARD_MS);
+
+    wdg_checkin(WDG_TASK_LIDAR);
 
     if (st == osOK)
     {
@@ -2141,6 +2154,7 @@ static void bt_rx_task(void *argument)
     /* The guard timeout also drives the "re-arm request" repair path inside
      * bt_rx_process() when the UART reported an error (CODING_STANDARDS 5.2). */
     (void)osSemaphoreAcquire(sem_bt_rx, APP_BT_RX_GUARD_MS);
+    wdg_checkin(WDG_TASK_BT_RX);
     (void)bt_rx_process();
   }
 }
@@ -2393,6 +2407,9 @@ static void console_poll(void)
     dbg_printf("[i2c] scanning 0x08..0x77\r\n");
     for (addr = 0x08U; addr <= 0x77U; addr++)
     {
+      /* REFACTOR A4: the full scan can exceed the IWDG timeout; this task
+       * (BT TX, which runs the console) checks in per address. */
+      wdg_checkin(WDG_TASK_BT_TX);
       if (i2c_bus_write(addr, &probe, 1U, 5U) == I2C_BUS_OK)
       {
         dbg_printf("[i2c]   found 0x%02X\r\n", (unsigned)addr);
@@ -2559,6 +2576,7 @@ static void bt_tx_task(void *argument)
       (void)telemetry_send_stats(ts.frames, bps, &ls, &is);
     }
 
+    wdg_checkin(WDG_TASK_BT_TX);
     timing_end(APP_TIMING_BT_TX);
     osDelayUntil(tick);
     timing_check_late(APP_TIMING_BT_TX, tick, APP_PERIOD_SLOW_MS);
@@ -3128,6 +3146,7 @@ static void oled_task(void *argument)
       status_line_1hz();
     }
 
+    wdg_checkin(WDG_TASK_OLED);
     timing_end(APP_TIMING_OLED);
     osDelayUntil(tick);
     timing_check_late(APP_TIMING_OLED, tick, APP_PERIOD_SLOW_MS);
