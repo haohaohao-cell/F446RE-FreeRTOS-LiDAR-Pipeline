@@ -1038,6 +1038,8 @@ static void pid_motor_task(void *argument)
           guard_req_v_mm_s = 0.0f;
           guard_req_w_dps = 0.0f;
 
+          if (recovering && first_gate) nav_raise_stop();
+
         }
       }
       else if (stopped == 0U)
@@ -1389,7 +1391,9 @@ static uint8_t maze_emit_horizon(const path_point_t *pts, uint16_t n, uint8_t re
     dbg_printf("[resume] guard allow t%lu rpm %d,%d\r\n",(unsigned long)first_stamp,l,r);
   }
   taskENTER_CRITICAL();
-  if (nav_stopped_since(run_stop_snap) != 0U)
+  if (nav_stopped_since(run_stop_snap) != 0U ||
+      (recovering && !first_pwm && (!first_gate || !first_ready ||
+       first_result!=LIDAR_GUARD_ALLOW || HAL_GetTick()-first_stamp>MAZE_GUARD_MAX_AGE_MS)))
   {
     taskEXIT_CRITICAL();
     return 0U;
@@ -1521,6 +1525,7 @@ static void maze_run_continuous(void)
     switch (r)
     {
       case MAZE_CONT_FINISHED:
+        resume_cancel();
         maze_stop(MAZE_STATE_DONE);
         dbg_printf("[maze] goal reached and stopped (continuous)\r\n");
         return;

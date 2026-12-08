@@ -78,6 +78,14 @@ int main(void)
   check(p.x_mm == 0.0f && p.y_mm == 0.0f, "boot position is the origin");
 
   /* Forward: equal counts on both wheels. */
+  pose_t anchor={.x_mm=139,.y_mm=2258,.heading_deg=87};
+  stub_imu.heading_deg=13;
+  check(pose_reanchor(&anchor),"relocalized pose accepted");
+  step(1,0,0);
+  pose_get(&p);
+  check(p.x_mm==139 && p.y_mm==2258 && fabsf(p.heading_deg-87)<0.01f,
+        "next absolute gyro update preserves the recovered map frame");
+  pose_reset();
   step(10, 100, 100);
   pose_get(&p);
   printf("forward 10x100 counts: x=%.3f y=%.3f h=%.3f\n", p.x_mm, p.y_mm, p.heading_deg);

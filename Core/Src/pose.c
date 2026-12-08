@@ -118,6 +118,7 @@ void pose_reset(void)
 int pose_reanchor(const pose_t *fix)
 {
   imu_sample_t sample;
+  if (!fix || !isfinite(fix->x_mm) || !isfinite(fix->y_mm) || !isfinite(fix->heading_deg)) return 0;
   pose_lock();
   imu_get(&sample);
   if (!sample.valid || sample.saturated || !isfinite(sample.heading_deg)) {
