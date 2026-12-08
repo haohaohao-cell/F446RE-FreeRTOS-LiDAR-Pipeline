@@ -25,6 +25,8 @@ build/
 # ---- runtime logs produced by tools/*.cmd -------------------------------
 tools/logs/
 pc_app/web_dash_run.log*
+# per-test folders written by pc_app/web_dash.py (kept locally, not versioned)
+test_logs/
 
 # ---- host unit-test binaries (tools/host_tests, see its README) ---------
 tools/host_tests/*.exe

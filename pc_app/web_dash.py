@@ -13,12 +13,17 @@ Data sources
 The map is reconstructed on the PC (same OGM parameters as the firmware); the
 planned leg is the MCU's own PLAN: line, not a PC plan.
 
-Every Bluetooth session is recorded under tools/logs/:
-    bt_log_<time>.txt   the mirrored firmware log lines, PC-timestamped
-    bt_nav_<time>.csv   every NAV frame (10 Hz) - the post-mortem record
+Every test session (one dashboard launch with the car) gets its own folder
+test_logs/<date>_<time>_<git commit>/ in the project root (not versioned):
+    info.txt      when, which commit (and whether it had local edits), ports
+    bt_log.txt    the mirrored firmware log lines + every PC command, ms stamps
+    bt_nav.csv    every NAV frame (10 Hz) - the post-mortem record
+    usb_log.txt   the COM8 USB console, when that cable is plugged in
+    runs.csv      one row per maze run: start, end, duration, goal, result
 
-Commands (Z/M/S/U/N) are OFF by default and must be enabled in the page.
-The scored run must not use them: the brief keeps Sense/Think/Act on the board.
+Commands (S Z M U P ?, the firmware's Bluetooth grammar) need the page's bench
+switch, except STOP, which always goes out.  The scored run must not use them:
+the brief keeps Sense/Think/Act on the board.
 
   py -3 web_dash.py --port COM10 --no-debug --http 8471
   py -3 web_dash.py --sim
@@ -30,6 +35,7 @@ import base64
 import io
 import json
 import re
+import subprocess
 import threading
 import time
 import webbrowser
@@ -43,7 +49,8 @@ from PIL import Image
 from dashboard import LocalOGM, SimSource, Telemetry
 
 WEB = Path(__file__).resolve().parent / "web"
-LOG_DIR = Path(__file__).resolve().parent.parent / "tools" / "logs"
+ROOT = Path(__file__).resolve().parent.parent
+LOG_ROOT = ROOT / "test_logs"
 NAV_CSV_KEYS = ("t_ms", "x", "y", "h", "gz", "v", "w", "tgt_l", "tgt_r", "fb_l", "fb_r",
                 "pwm_l", "pwm_r", "state", "planner", "flags", "guard", "plan_us",
                 "plan_us_max", "gyro_sat", "windup", "pivot_holds", "q_path",
@@ -55,6 +62,64 @@ OGM_COLS = 100
 OGM_ROWS = 100
 CELL_MM = 700
 ROWS = 5
+
+# ---- Bluetooth command grammar (mirrors Core/Src/bt_protocol.c) -------------
+BT_LINE_MAX = 31          # BT_LINE_MAX 32 incl. NUL; longer lines are dropped
+BT_MAZE_MAX_CELL = 32
+ACK_WAIT_S = 3.0
+
+
+def parse_cmd(text: str) -> tuple[str | None, str | None]:
+    """Normalise one command line the way the car parses it.
+    Returns (line, None) or (None, reason in Chinese)."""
+    t = " ".join(str(text).strip().split())
+    if not t:
+        return None, "空命令"
+    if len(t) > BT_LINE_MAX:
+        return None, f"超过 {BT_LINE_MAX} 个字符，小车会整行丢掉"
+    u = t.upper()
+    parts = u.split(" ")
+    k = parts[0]
+    if k in ("S", "Z", "P", "?"):
+        return (k, None) if len(parts) == 1 else (None, f"{k} 后面不能带参数")
+    if k == "M":
+        if len(parts) == 1:
+            return "M", None
+        if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+            c, r = int(parts[1]), int(parts[2])
+            if 1 <= c <= BT_MAZE_MAX_CELL and 1 <= r <= BT_MAZE_MAX_CELL:
+                return f"M {c} {r}", None
+            return None, "M 的格号从 1 开始（5×5 场地是 1..5）"
+        return None, "M 的写法：M（去出口）或 M 列 行，例如 M 5 1"
+    if k == "U":
+        if len(parts) == 1:
+            return "U", None
+        if len(parts) == 2 and parts[1] in ("0", "1"):
+            return f"U {parts[1]}", None
+        return None, "U 的写法：U（切换）、U 0（启用防撞）、U 1（旁路）"
+    if k == "G":
+        return None, "G 已随逐段导航删除，请用 M 列 行"
+    return None, f"小车不认识 {k}，可用：S Z M U P ?"
+
+
+def ack_prefix(line: str) -> str | None:
+    """The firmware log line that proves the car acted on a command."""
+    k = line.split(" ")[0]
+    return {"S": "[nav] STOP", "Z": "[nav] ZERO", "M": "[maze] run",
+            "U": "[guard]"}.get(k)
+
+
+def git_desc() -> tuple[str, str]:
+    """(short commit, 'clean'/'dirty') of the project, or ('nogit', '')."""
+    try:
+        sha = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT,
+                             capture_output=True, text=True, timeout=5).stdout.strip()
+        dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"],
+                               cwd=ROOT, capture_output=True, text=True,
+                               timeout=5).stdout.strip()
+        return (sha or "nogit"), ("dirty" if dirty else "clean")
+    except (OSError, subprocess.SubprocessError):
+        return "nogit", ""
 
 
 def ogm_data_uri(ogm: LocalOGM) -> str:
@@ -71,7 +136,7 @@ def ogm_data_uri(ogm: LocalOGM) -> str:
 
 
 class State:
-    def __init__(self, sim: bool) -> None:
+    def __init__(self, sim: bool, ports: str = "") -> None:
         self.sim = sim
         self.lock = threading.Lock()
         self.tel = Telemetry()
@@ -100,20 +165,171 @@ class State:
         self.nav: dict = {}
         self.btlog: deque[str] = deque(maxlen=400)
         self.log_seen = 0
-        self.cmd_log: deque[str] = deque(maxlen=20)
+        # Commands: dict entries {id, ts, t, text, st, note, ack}.  st is one of
+        # sent (waiting for the car's log line), ok, noack, fail, abort, info.
+        self.cmd_log: deque[dict] = deque(maxlen=30)
+        self.cmd_seq = 0
+        # STOP generation: bumped by every STOP; a command sequence (Z,Z,M)
+        # checks it under write_lock right before each write, so nothing it
+        # still had queued goes out after a STOP.
+        self.stop_gen = 0
+        self.seq_lock = threading.Lock()
+        # Per-session log folder (see the module docstring).
+        self.rec_lock = threading.Lock()
         self.rec_txt = None
         self.rec_csv = None
+        self.rec_usb = None
+        self.rec_runs = None
+        self.rec_dir: Path | None = None
         self.rec_name = ""
+        self.cur_run: dict | None = None
         if not sim:
             try:
-                LOG_DIR.mkdir(parents=True, exist_ok=True)
-                stamp = time.strftime("%Y%m%d_%H%M%S")
-                self.rec_txt = open(LOG_DIR / f"bt_log_{stamp}.txt", "a", encoding="utf-8")
-                self.rec_csv = open(LOG_DIR / f"bt_nav_{stamp}.csv", "a", encoding="utf-8")
+                sha, dirty = git_desc()
+                stamp = time.strftime("%Y-%m-%d_%H%M%S")
+                d = LOG_ROOT / f"{stamp}_{sha}"
+                d.mkdir(parents=True, exist_ok=True)
+                with open(d / "info.txt", "w", encoding="utf-8") as f:
+                    f.write(f"开始时间  {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
+                            f"代码提交  {sha} ({dirty})\n"
+                            f"端口      {ports}\n"
+                            f"备注      （测试目的 / 场地 / 现象，可手动补写）\n")
+                self.rec_txt = open(d / "bt_log.txt", "a", encoding="utf-8")
+                self.rec_csv = open(d / "bt_nav.csv", "a", encoding="utf-8")
                 self.rec_csv.write("pc_time," + ",".join(NAV_CSV_KEYS) + "\n")
-                self.rec_name = f"tools/logs/bt_*_{stamp}"
+                self.rec_runs = open(d / "runs.csv", "a", encoding="utf-8")
+                self.rec_runs.write("start,end,duration_s,goal,result\n")
+                self.rec_runs.flush()
+                self.rec_dir = d
+                self.rec_name = f"test_logs/{d.name}/"
+                print(f"[log] recording to {d}")
             except OSError as exc:
                 print(f"[warn] cannot record logs: {exc}")
+
+    # ------------------------------------------------------------- recording
+    @staticmethod
+    def _stamp(now: float) -> str:
+        return time.strftime("%H:%M:%S", time.localtime(now)) + f".{int(now * 1000) % 1000:03d}"
+
+    def rec_bt(self, text: str) -> None:
+        if self.rec_txt is None:
+            return
+        with self.rec_lock:
+            try:
+                self.rec_txt.write(f"{self._stamp(time.time())} {text}\n")
+                self.rec_txt.flush()
+            except OSError:
+                pass
+
+    def rec_usb_line(self, line: str) -> None:
+        if self.rec_dir is None:
+            return
+        with self.rec_lock:
+            try:
+                if self.rec_usb is None:
+                    self.rec_usb = open(self.rec_dir / "usb_log.txt", "a", encoding="utf-8")
+                self.rec_usb.write(f"{self._stamp(time.time())} {line}\n")
+                self.rec_usb.flush()
+            except OSError:
+                pass
+
+    def _run_row(self, end: float, result: str) -> None:
+        """Caller holds self.lock."""
+        run = self.cur_run
+        self.cur_run = None
+        if run is None or self.rec_runs is None:
+            return
+        res = result.replace('"', "'")
+        with self.rec_lock:
+            try:
+                self.rec_runs.write(
+                    f"{time.strftime('%H:%M:%S', time.localtime(run['start']))},"
+                    f"{time.strftime('%H:%M:%S', time.localtime(end))},"
+                    f"{end - run['start']:.1f},\"{run['goal']}\",\"{res}\"\n")
+                self.rec_runs.flush()
+            except OSError:
+                pass
+
+    # -------------------------------------------------------------- commands
+    def link_up(self) -> bool:
+        return self.sim or self.ser is not None
+
+    def _log_cmd(self, text: str, st: str, note: str = "") -> None:
+        now = time.time()
+        with self.lock:
+            self.cmd_seq += 1
+            self.cmd_log.append({"id": self.cmd_seq, "ts": now,
+                                 "t": time.strftime("%H:%M:%S", time.localtime(now)),
+                                 "text": text, "st": st, "note": note,
+                                 "ack": ack_prefix(text) if st == "sent" else None})
+        tag = {"sent": "PC>", "fail": "PC! (写串口失败)", "abort": "PC- (被 STOP 取消)",
+               "info": "PC#"}.get(st, "PC>")
+        self.rec_bt(f"{tag} {text}")
+
+    def write_cmd(self, text: str, gen: int | None = None) -> str:
+        """Write one line.  Returns 'ok', 'fail', or 'abort' (a STOP arrived
+        after the sequence started; checked under the same lock as the write,
+        so a STOP is never overtaken by an older command)."""
+        with self.write_lock:
+            if gen is not None and gen != self.stop_gen:
+                return "abort"
+            if self.sim:
+                threading.Timer(0.15, self._sim_echo, args=(text,)).start()
+                return "ok"
+            if self.ser is None:
+                return "fail"
+            try:
+                self.ser.write((text + "\r\n").encode("ascii"))
+                return "ok"
+            except Exception:  # noqa: BLE001
+                return "fail"
+
+    def send_stop(self) -> bool:
+        """STOP: never waits for a running sequence, cancels what it had left."""
+        with self.write_lock:
+            self.stop_gen += 1
+        r = self.write_cmd("S")
+        self._log_cmd("S", "sent" if r == "ok" else "fail")
+        return r == "ok"
+
+    def run_seq(self, seq: list[tuple[str, float]]) -> dict:
+        """Send (line, pause-after) pairs.  One sequence at a time."""
+        if not self.seq_lock.acquire(blocking=False):
+            return {"busy": True}
+        try:
+            gen = self.stop_gen
+            sent: list[str] = []
+            for i, (text, pause) in enumerate(seq):
+                r = self.write_cmd(text, gen)
+                if r == "abort":
+                    rest = " ".join(t for t, _ in seq[i:])
+                    self._log_cmd(rest, "abort", "STOP 打断了这组命令，剩下的没发")
+                    return {"ok": False, "sent": sent, "aborted": True}
+                self._log_cmd(text, "sent" if r == "ok" else "fail")
+                if r != "ok":
+                    return {"ok": False, "sent": sent, "error": "写串口失败（蓝牙断了？）"}
+                sent.append(text)
+                end = time.time() + pause
+                while time.time() < end:
+                    if gen != self.stop_gen:
+                        break
+                    time.sleep(0.02)
+            return {"ok": True, "sent": sent}
+        finally:
+            self.seq_lock.release()
+
+    def _sim_echo(self, text: str) -> None:
+        """--sim: answer like the firmware so the page can be tried without a car."""
+        k = text.split(" ")[0]
+        lines = {"S": ["[nav] STOP: Q_Path cleared, PWM to 0 (sim)", "[maze] run stopped (sim)"],
+                 "Z": ["[nav] ZERO: Q_Path cleared, pose + encoders will zero (sim)"],
+                 "M": [f"[maze] run 5x5 cell 700 mm (sim) -> goal {text[2:] or 'exit'}"],
+                 "U": ["[guard] (sim) bypass " + ("ON" if text != "U 0" else "off")]}.get(k, [])
+        now = time.time()
+        with self.lock:
+            for ln in lines:
+                self.btlog.append(time.strftime("%H:%M:%S ", time.localtime(now)) + ln)
+                self.on_event_line(ln)
 
     # ------------------------------------------------------------ BT NAV/log
     def on_nav(self, tel: Telemetry) -> None:
@@ -132,28 +348,41 @@ class State:
                 self.on_event_line(ln)
         if self.rec_csv is not None:
             try:
-                self.rec_csv.write(f"{now:.3f}," + ",".join(str(nav.get(k, "")) for k in NAV_CSV_KEYS) + "\n")
-                for ln in new_lines:
-                    self.rec_txt.write(time.strftime("%H:%M:%S", time.localtime(now)) +
-                                       f".{int(now * 1000) % 1000:03d} {ln}\n")
-                if new_lines or tel.nav_frames % 20 == 0:
+                with self.rec_lock:
+                    self.rec_csv.write(f"{now:.3f}," + ",".join(str(nav.get(k, "")) for k in NAV_CSV_KEYS) + "\n")
+                    for ln in new_lines:
+                        self.rec_txt.write(f"{self._stamp(now)} {ln}\n")
+                    # Flush every frame: a crash or a closed window must not
+                    # lose the last seconds before an incident.
                     self.rec_csv.flush()
                     self.rec_txt.flush()
             except OSError:
                 pass
 
     def on_event_line(self, line: str) -> None:
-        """Run timing + event list, from either the USB or the Bluetooth log.
-        Caller holds self.lock."""
+        """Run timing + event list + command replies, from either the USB or
+        the Bluetooth log.  Caller holds self.lock."""
+        now = time.time()
+        for e in self.cmd_log:          # oldest first: the first waiting match
+            if (e["st"] == "sent" and e["ack"] and line.startswith(e["ack"])
+                    and now - e["ts"] < ACK_WAIT_S + 2.0):
+                e["st"] = "ok"
+                e["note"] = line[:90]
+                break
         if line.startswith("[maze] run ") and not line.startswith(("[maze] run stopped", "[maze] run failed")):
-            self.run_start = time.time()
+            if self.cur_run is not None:
+                self._run_row(now, "被新的运行取代")
+            self.run_start = now
             self.run_done = None
+            self.cur_run = {"start": now, "goal": line[len("[maze] run "):][:60]}
         elif (line.startswith("[maze] goal") or line.startswith("[maze] summary") or
               line.startswith("[maze] run stopped") or line.startswith("[maze] run failed") or
               line.startswith("[maze] interrupted") or line.startswith("[maze] giving up") or
               line.startswith("[maze] no route")):
             if self.run_start is not None and self.run_done is None:
-                self.run_done = time.time()
+                self.run_done = now
+            if self.cur_run is not None:
+                self._run_row(now, line[:120])
         if line.startswith(("[maze]", "[guard]", "[cont]", "[plan]")):
             self.events.append(line)
 
@@ -175,17 +404,21 @@ class State:
             self.speed_hist.append(self.speed)
             self.frames += 1
 
-    def write_cmd(self, text: str) -> bool:
-        if self.ser is None:
-            return False
-        with self.write_lock:
-            try:
-                self.ser.write((text + "\r\n").encode("ascii"))
-                return True
-            except Exception:  # noqa: BLE001
-                return False
-
     # ------------------------------------------------------------ snapshot
+    def _cmd_view(self, now: float) -> list[dict]:
+        """Caller holds self.lock.  Ages out replies that never came."""
+        out = []
+        for e in self.cmd_log:
+            if e["st"] == "sent":
+                if e["ack"] is None:
+                    e["st"], e["note"] = "info", "这条命令小车不回执"
+                elif now - e["ts"] > ACK_WAIT_S:
+                    e["st"] = "noack"
+                    e["note"] = ("状态没变时小车不打印" if e["text"].startswith("U ")
+                                 else f"{ACK_WAIT_S:.0f} 秒内没看到小车回执")
+            out.append({k: e[k] for k in ("id", "t", "text", "st", "note")})
+        return out
+
     def snapshot(self) -> dict:
         with self.lock:
             self.ogm_tick += 1
@@ -227,7 +460,9 @@ class State:
                 "nav": self.nav,
                 "nav_frames": self.tel.nav_frames,
                 "btlog": list(self.btlog)[-80:],
-                "cmdlog": list(self.cmd_log),
+                "cmdlog": self._cmd_view(time.time()),
+                "seq_busy": self.seq_lock.locked(),
+                "link_up": self.link_up(),
                 "rec": self.rec_name,
                 "link_status": self.link_status,
             }
@@ -327,6 +562,7 @@ class McuReader(threading.Thread):
         if not line:
             return
         s = self.state
+        s.rec_usb_line(line)
         if line.startswith("[1s] PLAN:"):
             rest = line[len("[1s] PLAN:"):].strip()
             if rest == "--":
@@ -419,85 +655,102 @@ class Handler(BaseHTTPRequestHandler):
                  "js": "application/javascript; charset=utf-8"}[name.split(".")[-1]]
         self._send(200, p.read_bytes(), ctype)
 
+    def _json(self, code: int, obj: dict) -> None:
+        self._send(code, json.dumps(obj, ensure_ascii=False).encode("utf-8"),
+                   "application/json; charset=utf-8")
+
     def do_POST(self) -> None:  # noqa: N802
         length = int(self.headers.get("Content-Length", "0"))
         try:
             body = json.loads(self.rfile.read(length) or b"{}")
         except json.JSONDecodeError:
-            self._send(400, b'{"error":"bad json"}', "application/json")
+            self._json(400, {"error": "请求格式错误"})
             return
         s = self.state
         path = self.path.split("?")[0]
         if path == "/api/bench":
             with s.lock:
                 s.bench = bool(body.get("on"))
-            self._send(200, json.dumps({"bench": s.bench}).encode(), "application/json")
+            s._log_cmd("台架控制 " + ("开" if s.bench else "关"), "info")
+            self._json(200, {"bench": s.bench})
             return
         if path != "/api/cmd":
             self._send(404, b"not found", "text/plain")
             return
         action = str(body.get("action", ""))
-        # Stop is always allowed: an emergency stop must not depend on a switch.
-        if s.ser is None or (not s.bench and action != "stop"):
-            self._send(403, b'{"error":"bench disabled"}', "application/json")
+        raw_line = None
+        if action == "raw":
+            raw_line, err = parse_cmd(body.get("text", ""))
+            if err:
+                self._json(400, {"error": err})
+                return
+        # STOP first: no bench switch, no waiting for a sequence in progress.
+        if action == "stop" or raw_line == "S":
+            if not s.link_up():
+                self._json(503, {"error": "蓝牙未连接，STOP 发不出去——请直接按车上的键或断电"})
+                return
+            ok = s.send_stop()
+            self._json(200 if ok else 503, {"ok": ok, "sent": ["S"],
+                                            **({} if ok else {"error": "写串口失败"})})
             return
-        goal = body.get("goal", [5, 1])
-        start = body.get("start", [1, 5])
-        try:
-            g = f"{int(goal[0])} {int(goal[1])}"
-            st = f"{int(start[0])} {int(start[1])}"
-        except (TypeError, ValueError, IndexError):
-            self._send(400, b'{"error":"bad cell"}', "application/json")
+        if not s.link_up():
+            self._json(503, {"error": "蓝牙未连接（COM10 重连中）"})
             return
-        # Start and return share the M command.
-        mode = str(body.get("mode", "maze"))
-        start_cmds = None
-        if action == "start":
+        if not s.bench:
+            self._json(403, {"error": "先打开右上角的台架控制开关"})
+            return
+
+        def cell(v, dflt):
+            try:
+                c, r = int(v[0]), int(v[1])
+            except (TypeError, ValueError, IndexError):
+                c, r = dflt
+            return c, r
+
+        goal = cell(body.get("goal"), (5, 1))
+        start = cell(body.get("start"), (1, 5))
+        if action == "raw":
+            seq = [(raw_line, 0.0)]
+        elif action == "start":
+            mode = str(body.get("mode", "maze"))
             if mode == "maze":
                 # Z twice with a gap (the first write after the SPP port opens
                 # is sometimes swallowed, see tools/bt_run.ps1), then a settle
                 # before M so the pose reset has run.
-                start_cmds = [("Z", 0.25), ("Z", 0.7), (f"M {g}", 0.0)]
+                seq = [("Z", 0.25), ("Z", 0.7), (f"M {goal[0]} {goal[1]}", 0.0)]
             elif mode == "return":
-                start_cmds = [(f"M {st}", 0.0)]
+                seq = [(f"M {start[0]} {start[1]}", 0.0)]
             else:
-                self._send(400, b'{"error":"mode must be maze/return"}', "application/json")
+                self._json(400, {"error": "mode 只能是 maze / return"})
                 return
-        if action in ("goal", "return", "go"):
-            self._send(400, b'{"error":"motion only via action=start (mode maze/return)"}',
-                       "application/json")
+        else:
+            seq = {
+                "zero": [("Z", 0.25), ("Z", 0.0)],
+                "bypass_on": [("U 1", 0.0)],
+                "bypass_off": [("U 0", 0.0)],
+            }.get(action)
+            if seq is None:
+                self._json(400, {"error": f"未知操作 {action}"})
+                return
+        for text, _ in seq:
+            line, err = parse_cmd(text)
+            if err:
+                self._json(400, {"error": f"{text}: {err}"})
+                return
+        if action == "start" or (raw_line or "").startswith("M "):
+            with s.lock:   # only a started task changes what the map shows
+                if action == "start" and body.get("mode", "maze") == "maze":
+                    s.goal_cell, s.start_cell = goal, start
+                elif action == "start":
+                    s.goal_cell = start
+                else:
+                    p = raw_line.split(" ")
+                    s.goal_cell = (int(p[1]), int(p[2]))
+        res = s.run_seq(seq)
+        if res.get("busy"):
+            self._json(409, {"error": "上一组命令还在发送（开始序列约 1 秒），STOP 不受影响"})
             return
-        cmds = {
-            "start": start_cmds,
-            "stop": [("S", 0.0)],
-            "setstart": [("Z", 0.25), ("Z", 0.0)],
-            "zero": [("Z", 0.25), ("Z", 0.0)],
-            "bypass_on": [("U 1", 0.0)],
-            "bypass_off": [("U 0", 0.0)],
-            "bypass": [("U 0" if (s.nav.get("bypass") or s.tel.bypass) else "U 1", 0.0)],
-        }.get(action)
-        if cmds is None:
-            self._send(400, b'{"error":"unknown action"}', "application/json")
-            return
-        if action == "start":   # only a started task changes what the map shows
-            with s.lock:
-                s.goal_cell = (int(goal[0]), int(goal[1]))
-                s.start_cell = (int(start[0]), int(start[1]))
-        ok = True
-        for text, pause in cmds:
-            ok = s.write_cmd(text) and ok
-            with s.lock:
-                s.cmd_log.append(time.strftime("%H:%M:%S ") + ("> " if ok else "! ") + text)
-            if s.rec_txt is not None:
-                try:
-                    s.rec_txt.write(time.strftime("%H:%M:%S") + f" PC> {text}\n")
-                    s.rec_txt.flush()
-                except OSError:
-                    pass
-            if pause:
-                time.sleep(pause)
-        self._send(200, json.dumps({"sent": [c for c, _ in cmds], "ok": ok}).encode(),
-                   "application/json")
+        self._json(200 if res.get("ok") or res.get("aborted") else 503, res)
 
 
 def main() -> None:
@@ -511,7 +764,8 @@ def main() -> None:
     ap.add_argument("--no-browser", action="store_true")
     args = ap.parse_args()
 
-    state = State(sim=args.sim)
+    usb = "关" if (args.sim or args.no_debug) else args.debug_port
+    state = State(sim=args.sim, ports=f"蓝牙 {args.port} · USB {usb}")
     Handler.state = state
     TelemetryReader(state, args.port).start()
     if args.debug_port and not args.sim and not args.no_debug:
