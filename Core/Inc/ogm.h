@@ -170,6 +170,14 @@ int ogm_begin(const ogm_config_t *cfg);
  * maze_forget_map(): 'Z', console 'c', power-up, or a field reconfiguration.
  * The window stays configured, the cells go back to OGM_UNKNOWN. */
 void ogm_forget(void);
+/* Single-writer snapshot: export in the lidar task, restore with stream off. */
+typedef struct {
+  ogm_config_t cfg;
+  uint32_t version;
+  int8_t cells[OGM_MAX_ROWS][OGM_MAX_COLS];
+} ogm_image_t;
+int ogm_export(ogm_image_t *im);
+int ogm_restore(const ogm_image_t *im, const ogm_config_t *expected);
 
 uint8_t ogm_valid(void);
 

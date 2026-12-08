@@ -63,6 +63,7 @@
 #include "imu.h"
 #include "telemetry.h"
 #include "wdg.h"
+#include "resume.h"
 #include "oled.h"
 #include "bt_rx.h"
 #include "bt_protocol.h"
@@ -266,11 +267,23 @@ static char maze_state_letter(uint8_t state);
  * event flag is still set, but only as a WAKE-UP for PathGen's waits; nobody
  * draws a conclusion from the flag itself. */
 static volatile uint32_t nav_stop_gen;
+/* PathGen owns recovery. LiDAR publishes a verdict only after evaluating
+ * this exact first pair of wheel commands; PID consumes it once. */
+static volatile uint8_t recovering, first_gate, first_ready;
+static volatile int16_t first_l, first_r;
+static volatile uint32_t first_stamp;
+static volatile int32_t first_result;
+static uint32_t recovery_snap, recovery_begin;
+static uint16_t recovery_ranges[24];
+static volatile uint8_t first_pwm;
+static path_point_t first_wp;
+static volatile uint32_t recovery_scan_ms;
 
 static void nav_raise_stop(void)
 {
   taskENTER_CRITICAL();
   nav_stop_gen++;
+  resume_cancel();
   taskEXIT_CRITICAL();
   (void)osEventFlagsSet(evt_nav, APP_NAV_EVT_STOP);
 }
@@ -448,6 +461,7 @@ static void oled_row(uint8_t row, const char *fmt, ...)
  * " BP" on every 1 Hz line, so no log can be mistaken for a guarded run. */
 static void guard_toggle_bypass(void)
 {
+  if (recovering) return;
   guard_bypass = (guard_bypass != 0U) ? 0U : 1U;
 
   if (guard_bypass != 0U)
@@ -477,6 +491,8 @@ static int cmd_sink(const cmd_msg_t *msg)
 
   /* The bypass toggle is applied here, in the BT RX task, not queued: it must
    * work even while PathGen is parked inside a maze leg. */
+  if (recovering && !first_pwm && msg->type!=CMD_TYPE_STOP && msg->type!=CMD_TYPE_ZERO)
+    return BT_ERR_BUSY;
   if (msg->type == (uint8_t)CMD_TYPE_BYPASS)
   {
     if ((msg->y_mm == 0) || ((msg->x_mm != 0) != (guard_bypass != 0U)))
@@ -788,6 +804,7 @@ static void pid_motor_task(void *argument)
     }
 
     /* ---- bench burst: open-loop drive, wheels off the ground -------------- */
+    if (recovering) { bench_duty_l=0; bench_duty_r=0; brk_req=0; }
     if (((bench_duty_l != 0) || (bench_duty_r != 0)) &&
         ((int32_t)(bench_deadline_ms - HAL_GetTick()) > 0))
     {
@@ -919,6 +936,11 @@ static void pid_motor_task(void *argument)
         uint8_t allowed = 1U;
 
         path_track_step_rate(&tracker, &pose, &wp, &rpm_l, &rpm_r);
+        if (recovering && first_gate) {
+          if (wp.x_mm!=first_wp.x_mm || wp.y_mm!=first_wp.y_mm || wp.flags!=first_wp.flags)
+            allowed=0;
+          rpm_l=first_l; rpm_r=first_r;
+        }
 
         /* Publish the request BEFORE the gate: the guard checks the motion the
          * car is about to be commanded to make, not the motion it made last
@@ -972,6 +994,9 @@ static void pid_motor_task(void *argument)
           }
         }
 
+        if (recovering && (nav_stopped_since(recovery_snap) || !maze_guard_armed() ||
+            (first_gate && (!first_ready || first_result != LIDAR_GUARD_ALLOW ||
+             HAL_GetTick()-first_stamp > MAZE_GUARD_MAX_AGE_MS)))) allowed=0;
         if (allowed != 0U)
         {
           motor_set_target_rpm(rpm_l, rpm_r);
@@ -988,6 +1013,11 @@ static void pid_motor_task(void *argument)
            * at 0.  "PWM to 0 within one period" (CODING_STANDARDS 3.3) requires
            * the outputs to be written by motor_stop() and left alone. */
           motor_update(encoder_left_rpm(), encoder_right_rpm());
+          if (recovering && first_gate && !first_pwm) {
+            int16_t l,r;
+            motor_get_output(&l,&r);
+            if (l || r) { first_pwm=1; first_gate=0; dbg_printf("[resume] first PWM t%lu %d,%d\r\n",(unsigned long)HAL_GetTick(),l,r); }
+          }
         }
         else
         {
@@ -1219,12 +1249,17 @@ static void lidar_task(void *argument)
                             scan_ms, map_slice, 4U);
           map_slice = (uint8_t)((map_slice + 1U) & 3U);
           ogm_note_update_us(cyc_to_us(DWT->CYCCNT - t_map));
+          if (nav_run_active && !recovering) resume_save(&p, scan_ms);
         }
 
         if (guard_on != 0U)
         {
-          (void)maze_guard_evaluate(&p, guard_req_v_mm_s, guard_req_w_dps,
-                                    guard_dist, guard_age, guard_ret, HAL_GetTick());
+          float v=guard_req_v_mm_s, w=guard_req_w_dps;
+          uint8_t probe=first_gate;
+          if (probe) maze_motion_from_rpm(first_l,first_r,&v,&w);
+          uint32_t stamp=HAL_GetTick();
+          int32_t verdict=maze_guard_evaluate(&p,v,w,guard_dist,guard_age,guard_ret,stamp);
+          if (probe) { first_result=verdict; first_stamp=stamp; first_ready=1; }
           maze_note_guard_us(cyc_to_us(DWT->CYCCNT - t_guard));
         }
 
@@ -1246,6 +1281,13 @@ static void lidar_task(void *argument)
         maze_sides_t sd;
 
         (void)lidar_get_scan_aged(guard_dist, guard_age, guard_ret);
+        if (recovering) {
+          for (unsigned i=0;i<24;i++) {
+            unsigned b=i*15;
+            recovery_ranges[i]=(guard_ret[b] && guard_age[b]<=150U)?guard_dist[b]:0;
+          }
+          recovery_scan_ms=HAL_GetTick();
+        }
         maze_side_ranges(guard_dist, guard_age, guard_ret, &sd);
         nav_wall_l_mm = sd.left_mm;
         nav_wall_r_mm = sd.right_mm;
@@ -1323,6 +1365,29 @@ static uint8_t maze_emit_horizon(const path_point_t *pts, uint16_t n, uint8_t re
   uint16_t i;
   uint8_t  ok = 1U;
 
+  if (recovering && !first_pwm && !first_gate) {
+    pose_t p;
+    path_tracker_t slow={0};
+    int16_t l=0,r=0;
+    pose_get(&p);
+    for (i=0;i<n && path_arrived(&p,&pts[i]);i++) { }
+    if (i==n) return 0;
+    path_track_step_rate(&slow,&p,&pts[i],&l,&r);
+    if (!l && !r) return 0;
+    int peak=(int)fmaxf(fabsf((float)l),fabsf((float)r));
+    if (peak>18) { l=(int16_t)(l*18/peak); r=(int16_t)(r*18/peak); }
+    taskENTER_CRITICAL();
+    first_wp=pts[i]; first_l=l; first_r=r; first_ready=0; first_gate=1;
+    taskEXIT_CRITICAL();
+    uint32_t began=HAL_GetTick();
+    while (!first_ready && !nav_stopped_since(run_stop_snap) && HAL_GetTick()-began<250U) osDelay(5);
+    if (!first_ready || first_result!=LIDAR_GUARD_ALLOW || !maze_guard_armed() ||
+        HAL_GetTick()-first_stamp>MAZE_GUARD_MAX_AGE_MS || nav_stopped_since(run_stop_snap)) {
+      dbg_printf("[resume] first motion not cleared; cancelled\r\n");
+      nav_raise_stop(); return 0;
+    }
+    dbg_printf("[resume] guard allow t%lu rpm %d,%d\r\n",(unsigned long)first_stamp,l,r);
+  }
   taskENTER_CRITICAL();
   if (nav_stopped_since(run_stop_snap) != 0U)
   {
@@ -1386,7 +1451,7 @@ static void maze_run_continuous(void)
   uint32_t waited_ms = 0U;
   float    anchor_x;
   float    anchor_y;
-  uint32_t scale_pct = 100U;
+  uint32_t scale_pct = recovering ? 30U : 100U;
   {
     pose_t p0;
 
@@ -1395,8 +1460,8 @@ static void maze_run_continuous(void)
     anchor_y = p0.y_mm;
   }
   maze_cont_reset();
-  maze_cont_set_speed_scale(1.0f);
-  cont_scale_pct = 100U;
+  maze_cont_set_speed_scale((float)scale_pct / 100.0f);
+  cont_scale_pct = scale_pct;
   dbg_printf("[cont] continuous: A* + smoothing, replan %u ms, cruise %u mm/s\r\n",
              (unsigned)MAZE_CONT_PERIOD_MS, (unsigned)path_get_v_max());
 
@@ -1624,7 +1689,50 @@ static void maze_run_continuous(void)
 }
 
 /* PathGen owns the single run and releases its resources on every exit. */
-static void maze_run(const cmd_msg_t *start, uint32_t stop_snap)
+static int recovery_poll(void)
+{
+  osDelay(1); /* one global search row per slice; BT STOP can preempt progress */
+  return nav_stopped_since(recovery_snap) || HAL_GetTick()-recovery_begin>=8000U;
+}
+
+static int recover_pose(const resume_image_t *im,const ogm_config_t *map)
+{
+  uint16_t ranges[24];
+  uint32_t stamp=0;
+  pose_t fix;
+  if (!ogm_restore(&im->map,map)) { dbg_printf("[resume] map mismatch\r\n"); return 0; }
+  while (!recovery_poll()) {
+    if (stamp==recovery_scan_ms || HAL_GetTick()-recovery_scan_ms>150U) {osDelay(15); continue;}
+    taskENTER_CRITICAL();
+    stamp=recovery_scan_ms; memcpy(ranges,recovery_ranges,sizeof(ranges));
+    taskEXIT_CRITICAL();
+    int rc=resume_locate(im,ranges,&fix,recovery_poll);
+    if (rc<0) break;
+    if (!rc) continue;
+    /* Require a second, disjoint revolution at the same stopped-car pose. */
+    uint32_t end=HAL_GetTick();
+    while ((int32_t)(recovery_scan_ms-end)<200 && !recovery_poll()) osDelay(10);
+    taskENTER_CRITICAL();
+    memcpy(ranges,recovery_ranges,sizeof(ranges)); stamp=recovery_scan_ms;
+    taskEXIT_CRITICAL();
+    pose_t still;
+    pose_get(&still);
+    if (recovery_poll() || HAL_GetTick()-stamp>150U || !still.valid || HAL_GetTick()-still.stamp_ms>50U ||
+        fabsf(still.v_mm_s)>10 || fabsf(still.w_dps)>4 || !resume_confirm(im,ranges,&fix)) break;
+    taskENTER_CRITICAL();
+    int aligned=!nav_stopped_since(recovery_snap) && pose_reanchor(&fix);
+    if (aligned) icp_reset_req=1;
+    taskEXIT_CRITICAL();
+    if (!aligned) break;
+    dbg_printf("[resume] localized t%lu at %d,%d h%d map v%lu\r\n",(unsigned long)HAL_GetTick(),
+               (int)fix.x_mm,(int)fix.y_mm,(int)fix.heading_deg,(unsigned long)ogm_version());
+    return 1;
+  }
+  dbg_printf("[resume] stopped: %s\r\n",nav_stopped_since(recovery_snap)?"STOP/config change":"timeout or insufficient unique scan match");
+  return 0;
+}
+
+static void maze_run(const cmd_msg_t *start, uint32_t stop_snap,const resume_image_t *im)
 {
   ui_config_t config = *ui_config_get();
   maze_field_t field;
@@ -1655,6 +1763,7 @@ static void maze_run(const cmd_msg_t *start, uint32_t stop_snap)
   }
   else
   {
+    if (im && !recover_pose(im,&map)) {ogm_forget(); maze_stop(MAZE_STATE_ERROR); goto done;}
     ogm_note_clipped(clipped);
     dbg_printf("[maze] run %ux%u cell %u mm: start %u,%u heading %u -> goal %u,%u\r\n",
                (unsigned)field.cols, (unsigned)field.rows, (unsigned)field.cell_mm,
@@ -1665,6 +1774,8 @@ static void maze_run(const cmd_msg_t *start, uint32_t stop_snap)
                (ogm_version() != 0U) ? "carried over" : "starts empty");
 
     taskENTER_CRITICAL();
+    if (nav_stopped_since(stop_snap)) { taskEXIT_CRITICAL(); goto done; }
+    if (!im) resume_arm(&config,field.goal);
     guard_block_reported = 0U;
     nav_run_active = 1U;
     ogm_stream_arm(1U);
@@ -1681,7 +1792,9 @@ static void maze_run(const cmd_msg_t *start, uint32_t stop_snap)
     maze_run_continuous();
   }
 
+done:
   taskENTER_CRITICAL();
+  resume_cancel();
   maze_cont_halt();
   ogm_stream_arm(0U);
   maze_guard_arm(0U);
@@ -1697,6 +1810,18 @@ static void path_task(void *argument)
   (void)argument;
 
   dbg_task_started("pathGen", 0U, APP_PRIO_PATH, APP_STK_PATH);
+
+  recovery_snap=nav_stop_snapshot();
+  const resume_image_t *im=resume_claim(ui_config_get());
+  if (!im && resume_refusal()) dbg_printf("[resume] stopped: %s\r\n",resume_refusal());
+  if (im) {
+    cmd_msg_t prior={.type=CMD_TYPE_MAZE,.x_mm=(int16_t)im->goal.col,.y_mm=(int16_t)im->goal.row};
+    recovering=1; guard_bypass=0; recovery_begin=HAL_GetTick();
+    dbg_printf("[resume] IWDG attempt t%lu sample %lu goal %u,%u\r\n",(unsigned long)recovery_begin,
+               (unsigned long)im->pose.stamp_ms,im->goal.col,im->goal.row);
+    maze_run(&prior,recovery_snap,im);
+    first_gate=0; recovering=0;
+  }
 
   for (;;)
   {
@@ -1715,7 +1840,7 @@ static void path_task(void *argument)
       }
       if (nav_stopped_since(stop_before_reset) == 0U)
       {
-        maze_run(&cmd, stop_before_reset);
+        maze_run(&cmd, stop_before_reset,NULL);
       }
     }
     else if (cmd.type == (uint8_t)CMD_TYPE_STOP)
@@ -2525,6 +2650,8 @@ static void ui_commit_config(void)
   const ui_config_t *committed;
   int rc;
 
+  if (recovering) nav_raise_stop();
+  resume_cancel();
   rc = ui_config_commit(&ui_menu.cfg);
   if (rc != (int)UI_CONFIG_OK)
   {

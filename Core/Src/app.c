@@ -16,6 +16,7 @@
 #include "bt_rx.h"
 #include "pose.h"
 #include "wdg.h"
+#include "resume.h"
 
 #include "cmsis_os2.h"
 #include "FreeRTOS.h"
@@ -415,6 +416,9 @@ void app_init(void)
   uint8_t      wd_trace_ok = wdg_trace_take(&wd_trace);   /* before wdg_start() */
 
   __HAL_RCC_CLEAR_RESET_FLAGS();
+  resume_boot((reset_csr & RCC_CSR_IWDGRSTF) &&
+              !(reset_csr & (RCC_CSR_PORRSTF | RCC_CSR_BORRSTF | RCC_CSR_SFTRSTF |
+                             RCC_CSR_WWDGRSTF | RCC_CSR_LPWRRSTF)));
   retained_fault.magic = 0U;
   dwt_init();
 

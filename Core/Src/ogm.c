@@ -229,6 +229,27 @@ uint8_t ogm_valid(void)
   return s_stats.valid;
 }
 
+int ogm_export(ogm_image_t *im)
+{
+  if (!im || !s_stats.valid || !s_stats.version) return 0;
+  im->cfg.window = s_win;
+  im->cfg.lidar_cw = s_cw;
+  im->version = s_stats.version;
+  memcpy(im->cells, s_grid, sizeof(s_grid));
+  return 1;
+}
+
+int ogm_restore(const ogm_image_t *im, const ogm_config_t *expected)
+{
+  if (!im || !expected || s_stream || !im->version ||
+      memcmp(&im->cfg.window, &expected->window, sizeof(s_win)) ||
+      im->cfg.lidar_cw != expected->lidar_cw || ogm_begin(expected)) return 0;
+  memcpy(s_grid, im->cells, sizeof(s_grid));
+  memset(s_integrated_stamp, 0, sizeof(s_integrated_stamp)); /* new boot clock */
+  s_stats.version = im->version;
+  return 1;
+}
+
 void ogm_stream_arm(uint8_t on)
 {
   s_stream = (on != 0U) ? 1U : 0U;

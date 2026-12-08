@@ -61,6 +61,7 @@ void pose_get(pose_t *out);
 
 /* Define the current position as the origin (same orientation). */
 void pose_reset(void);
+int pose_reanchor(const pose_t *fix);
 
 /* Add a correction (pose frame, mm / deg) to the pose.  Safe from any task:
  * it is only queued here and applied by the Pose task at the start of its next

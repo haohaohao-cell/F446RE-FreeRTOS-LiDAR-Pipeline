@@ -114,6 +114,30 @@ void pose_reset(void)
   imu_reset_heading();
 }
 
+/* Called at standstill before the stream or waypoint queue is enabled. */
+int pose_reanchor(const pose_t *fix)
+{
+  imu_sample_t sample;
+  pose_lock();
+  imu_get(&sample);
+  if (!sample.valid || sample.saturated || !isfinite(sample.heading_deg)) {
+    pose_unlock();
+    return 0;
+  }
+  encoder_zero();
+  s_head_off_deg = angle_wrap180_cc(fix->heading_deg - POSE_IMU_TO_NAV_DEG - sample.heading_deg);
+  s_pose.x_mm = fix->x_mm;
+  s_pose.y_mm = fix->y_mm;
+  s_pose.heading_deg = fix->heading_deg;
+  s_pose.v_mm_s = s_pose.w_dps = 0;
+  s_pose.stamp_ms = HAL_GetTick();
+  s_pose.valid = 1U;
+  s_corr_pending = s_resync_pending = 0;
+  s_corr_x = s_corr_y = s_corr_th = 0;
+  pose_unlock();
+  return 1;
+}
+
 void pose_update(uint32_t period_ms)
 {
   int16_t d_left = 0;
