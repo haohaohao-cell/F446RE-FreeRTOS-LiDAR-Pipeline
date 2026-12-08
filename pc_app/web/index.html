@@ -97,7 +97,7 @@
         <span class="muted"><span class="kbd">Esc</span> 任何时候都是急停</span>
       </div>
       <div class="cmdrow">
-        <input id="cmd-in" placeholder="例如 M 5 1 · S · Z · U 0" autocomplete="off" spellcheck="false" maxlength="31">
+        <input id="cmd-in" placeholder="例如 M 5 1 · S · Z · V 180" autocomplete="off" spellcheck="false" maxlength="31">
         <button class="btn primary" id="cmd-send">发送</button>
       </div>
       <div class="quick" id="quick">
@@ -118,9 +118,10 @@
           <tr><td>M</td><td>迷宫跑到板子里保存的出口格</td></tr>
           <tr><td>M 列 行</td><td>迷宫跑到指定格（从 1 开始，行号向南增大），如 M 5 1；返程用 M 1 5</td></tr>
           <tr><td>U / U 0 / U 1</td><td>切换 / 启用 / 旁路防撞门</td></tr>
+          <tr><td>V / V 速度</td><td>查询 / 设置巡航速度（60..300 mm/s），如 V 180；重启回到 240</td></tr>
           <tr><td>P、?</td><td>查询（当前固件不回复）</td></tr>
         </table>
-        <div class="hint">回执：S→[nav] STOP，Z→[nav] ZERO，M→[maze] run，U→[guard]。3 秒内没看到会标黄。G 命令已随逐段导航删除。</div>
+        <div class="hint">回执：S→[nav] STOP，Z→[nav] ZERO，M→[maze] run，U→[guard]，V→[speed]。3 秒内没看到会标黄。G 命令已随逐段导航删除。</div>
       </details>
     </section>
 
@@ -143,13 +144,32 @@
     </section>
 
     <section class="card">
-      <div class="card-head"><h2>设置（只选任务，不会让车动）</h2></div>
+      <div class="card-head"><h2>设置</h2><span class="muted">起终点只选任务，不会让车动</span></div>
       <div class="fields">
         <label>起点 <input id="sc" value="1"><input id="sr" value="5"></label>
         <label>终点 <input id="gc" value="5"><input id="gr" value="1"></label>
       </div>
       <div class="hint">开始会清零位姿和地图。返程会保留地图并驶向设置的起点格。</div>
-      <div class="kv"><span>速度</span><b>240 mm/s</b></div>
+      <div class="speedbox">
+        <div class="speed-head">
+          <span>巡航速度</span>
+          <b id="spd-now" title="小车最近一次报告的值">—</b>
+        </div>
+        <div class="speed-row">
+          <input type="range" id="spd-range" min="60" max="300" step="10" value="240">
+          <input id="spd-in" class="spd-in" value="240" inputmode="numeric" maxlength="3">
+          <span class="muted">mm/s</span>
+          <button class="btn sm primary" id="spd-apply" disabled>应用</button>
+        </div>
+        <div class="speed-presets" id="spd-presets">
+          <button class="btn sm" data-v="120">120</button>
+          <button class="btn sm" data-v="180">180</button>
+          <button class="btn sm" data-v="240">240</button>
+          <button class="btn sm" data-v="300">300</button>
+          <button class="btn sm" id="spd-query" title="让小车报告当前速度（V）">查询</button>
+        </div>
+        <div class="hint" id="spd-hint">范围 60..300 mm/s。跑动中改也立即生效；小车重启后回到 240（不保存）。</div>
+      </div>
       <div class="kv"><span>场地图</span><b>5 × 5 · 700 mm</b></div>
     </section>
 

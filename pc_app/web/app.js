@@ -255,6 +255,7 @@ function updateDom() {
     $("q-goal").textContent = t.err ? "M 终点" : `M ${t.goal[0]} ${t.goal[1]}`;
   }
   $("bypass").hidden = !S.bypass;
+  updateSpeed();
   $("btn-guard-on").classList.toggle("on", !S.bypass);
   $("btn-guard-off").classList.toggle("on", !!S.bypass);
   const hint = $("benchhint");
@@ -453,8 +454,17 @@ function checkCmd(text) {
     if (p.length === 2 && (p[1] === "0" || p[1] === "1")) return { line: `U ${p[1]}` };
     return { err: "U 的写法：U、U 0 或 U 1" };
   }
+  if (k === "V") {
+    if (p.length === 1) return { line: "V" };
+    if (p.length === 2 && /^\d+$/.test(p[1])) {
+      const v = +p[1];
+      if (v >= 60 && v <= 300) return { line: `V ${v}` };
+      return { err: "速度范围 60..300 mm/s" };
+    }
+    return { err: "V 的写法：V（查询）或 V 速度，例如 V 180" };
+  }
   if (k === "G") return { err: "G 已随逐段导航删除，请用 M 列 行" };
-  return { err: `小车不认识 ${k}，可用：S Z M U P ?` };
+  return { err: `小车不认识 ${k}，可用：S Z M U V P ?` };
 }
 
 const HIST_KEY = "amr_cmd_hist";
@@ -515,6 +525,64 @@ document.querySelectorAll("#quick .btn").forEach((b) => b.addEventListener("clic
 // Esc = emergency stop, from anywhere on the page (also inside the input box).
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") { e.preventDefault(); stopNow(); say("Esc → 已发 S", false); }
+});
+
+// ---- cruise speed (settings card) ---------------------------------------------
+const spdIn = $("spd-in"), spdRange = $("spd-range");
+let spdTouched = false;            // the user is editing: do not overwrite with the car's value
+let spdPending = null;             // value sent, waiting for the car's [speed] line
+function spdValue() {
+  const v = Number(spdIn.value.trim());
+  return (Number.isInteger(v) && v >= 60 && v <= 300) ? v : null;
+}
+function spdRefresh() {
+  const v = spdValue();
+  spdIn.classList.toggle("bad", v === null);
+  $("spd-apply").disabled = !(S && S.bench) || v === null;
+  const cur = S && S.speed ? S.speed.cruise : null;
+  document.querySelectorAll("#spd-presets [data-v]").forEach((b) =>
+    b.classList.toggle("cur", cur !== null && Number(b.dataset.v) === cur));
+}
+function updateSpeed() {
+  const sp = S.speed || {};
+  const now = $("spd-now");
+  if (sp.cruise === null || sp.cruise === undefined) {
+    now.textContent = `未知（重启后默认 ${sp.boot || 240}）`;
+    now.className = "stale";
+  } else {
+    const v = spdValue();
+    now.textContent = `${sp.cruise} mm/s`;
+    now.className = (spdTouched && v !== null && v !== sp.cruise) ? "diff" : "";
+    if (!spdTouched) { spdIn.value = sp.cruise; spdRange.value = sp.cruise; }
+    if (spdPending !== null && sp.cruise === spdPending) {
+      $("spd-hint").textContent = `小车已确认：巡航 ${sp.cruise} mm/s（跑动中也立即生效，重启回到 ${sp.boot}）`;
+      spdPending = null;
+    }
+  }
+  document.querySelectorAll("#spd-presets .btn").forEach((b) => { b.disabled = !S.bench; });
+  spdRefresh();
+}
+async function applySpeed(v) {
+  if (v === null) { say("速度范围 60..300 mm/s", true); return; }
+  if (S && !S.bench) { say("先打开右上角的台架控制开关", true); return; }
+  spdIn.value = v; spdRange.value = v;
+  const ok = await cmd("speed", { value: v });
+  if (ok) { spdTouched = false; spdPending = v; $("spd-hint").textContent = `已发 V ${v}，等小车回 [speed] …`; }
+}
+spdIn.addEventListener("input", () => {
+  spdTouched = true;
+  const v = spdValue();
+  if (v !== null) spdRange.value = v;
+  spdRefresh();
+});
+spdIn.addEventListener("keydown", (e) => { if (e.key === "Enter") applySpeed(spdValue()); });
+spdRange.addEventListener("input", () => { spdTouched = true; spdIn.value = spdRange.value; spdRefresh(); });
+$("spd-apply").addEventListener("click", () => applySpeed(spdValue()));
+document.querySelectorAll("#spd-presets [data-v]").forEach((b) =>
+  b.addEventListener("click", () => applySpeed(Number(b.dataset.v))));
+$("spd-query").addEventListener("click", () => {
+  if (S && !S.bench) { say("先打开右上角的台架控制开关", true); return; }
+  cmd("speed_query");
 });
 ["ly-ogm", "ly-scan", "ly-trail", "ly-plan", "ly-robot"].forEach((id) =>
   $(id).addEventListener("change", draw));

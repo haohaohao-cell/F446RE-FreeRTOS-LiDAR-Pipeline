@@ -209,6 +209,20 @@ pre{
 .cmdhelp td{padding:4px 6px; border-bottom:1px solid var(--line); vertical-align:top}
 .cmdhelp td:first-child{font:650 12px ui-monospace,Consolas,monospace; white-space:nowrap; width:96px}
 .flash{animation:flash .6s ease}
+
+/* speed box (settings card) */
+.speedbox{margin-top:12px; padding:12px; border:1px solid var(--line); border-radius:12px; background:#f8fafc}
+.speed-head{display:flex; justify-content:space-between; align-items:baseline; font-size:13px}
+.speed-head b{font-size:16px; font-variant-numeric:tabular-nums}
+.speed-head b.stale{color:var(--muted); font-weight:600; font-size:13px}
+.speed-head b.diff{color:var(--amber)}
+.speed-row{display:flex; align-items:center; gap:8px; margin-top:8px}
+.speed-row input[type=range]{flex:1; min-width:0; accent-color:var(--blue)}
+.spd-in{width:56px; padding:6px 8px; border:1px solid var(--line); border-radius:8px; text-align:center;
+  font:650 14px ui-monospace,Consolas,monospace; background:#fff}
+.spd-in.bad{border-color:var(--red)}
+.speed-presets{display:flex; flex-wrap:wrap; gap:6px; margin-top:8px}
+.speed-presets .btn.cur{border-color:var(--blue); color:var(--blue); background:var(--blue-weak)}
 @keyframes flash{from{background:#fee2e2}to{background:transparent}}
 
 @media (max-width:1100px){

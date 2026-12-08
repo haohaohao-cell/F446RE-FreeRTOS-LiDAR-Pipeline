@@ -66,7 +66,11 @@ ROWS = 5
 # ---- Bluetooth command grammar (mirrors Core/Src/bt_protocol.c) -------------
 BT_LINE_MAX = 31          # BT_LINE_MAX 32 incl. NUL; longer lines are dropped
 BT_MAZE_MAX_CELL = 32
+BT_SPEED_MIN = 60         # BT_SPEED_MIN/MAX_MM_S in bt_protocol.h
+BT_SPEED_MAX = 300
+SPEED_BOOT = 240          # PATH_V_MAX_MM_S: what the car uses after a reset
 ACK_WAIT_S = 3.0
+RE_CRUISE = re.compile(r"^\[speed\] cruise (?:\d+ -> )?(\d+) mm/s|^\[cont\] continuous: .*cruise (\d+) mm/s")
 
 
 def parse_cmd(text: str) -> tuple[str | None, str | None]:
@@ -97,16 +101,25 @@ def parse_cmd(text: str) -> tuple[str | None, str | None]:
         if len(parts) == 2 and parts[1] in ("0", "1"):
             return f"U {parts[1]}", None
         return None, "U 的写法：U（切换）、U 0（启用防撞）、U 1（旁路）"
+    if k == "V":
+        if len(parts) == 1:
+            return "V", None
+        if len(parts) == 2 and parts[1].isdigit():
+            v = int(parts[1])
+            if BT_SPEED_MIN <= v <= BT_SPEED_MAX:
+                return f"V {v}", None
+            return None, f"速度范围 {BT_SPEED_MIN}..{BT_SPEED_MAX} mm/s"
+        return None, "V 的写法：V（查询）或 V 速度，例如 V 180"
     if k == "G":
         return None, "G 已随逐段导航删除，请用 M 列 行"
-    return None, f"小车不认识 {k}，可用：S Z M U P ?"
+    return None, f"小车不认识 {k}，可用：S Z M U V P ?"
 
 
 def ack_prefix(line: str) -> str | None:
     """The firmware log line that proves the car acted on a command."""
     k = line.split(" ")[0]
     return {"S": "[nav] STOP", "Z": "[nav] ZERO", "M": "[maze] run",
-            "U": "[guard]"}.get(k)
+            "U": "[guard]", "V": "[speed]"}.get(k)
 
 
 def git_desc() -> tuple[str, str]:
@@ -183,6 +196,10 @@ class State:
         self.rec_dir: Path | None = None
         self.rec_name = ""
         self.cur_run: dict | None = None
+        # Cruise speed as last reported by the car ([speed] / [cont] lines);
+        # None = not seen since this page (or the car) started.
+        self.cruise: int | None = None
+        self.cruise_t = 0.0
         if not sim:
             try:
                 sha, dirty = git_desc()
@@ -322,11 +339,19 @@ class State:
     def _sim_echo(self, text: str) -> None:
         """--sim: answer like the firmware so the page can be tried without a car."""
         k = text.split(" ")[0]
-        lines = {"S": ["[nav] STOP: Q_Path cleared, PWM to 0 (sim)", "[maze] run stopped (sim)"],
-                 "Z": ["[nav] ZERO: Q_Path cleared, pose + encoders will zero (sim)"],
-                 "M": [f"[maze] run 5x5 cell 700 mm (sim) -> goal {text[2:] or 'exit'}"],
-                 "U": ["[guard] (sim) bypass " + ("ON" if text != "U 0" else "off")]}.get(k, [])
         now = time.time()
+        if k == "V":
+            with self.lock:
+                old = self.cruise if self.cruise is not None else SPEED_BOOT
+                self._sim_cruise = int(text[2:]) if len(text) > 1 else getattr(self, "_sim_cruise", old)
+            v = self._sim_cruise
+            lines = [f"[speed] cruise {old} -> {v} mm/s (sim)" if len(text) > 1
+                     else f"[speed] cruise {v} mm/s (boot {SPEED_BOOT}, range {BT_SPEED_MIN}..{BT_SPEED_MAX}) (sim)"]
+        else:
+            lines = {"S": ["[nav] STOP: Q_Path cleared, PWM to 0 (sim)", "[maze] run stopped (sim)"],
+                     "Z": ["[nav] ZERO: Q_Path cleared, pose + encoders will zero (sim)"],
+                     "M": [f"[maze] run 5x5 cell 700 mm (sim) -> goal {text[2:] or 'exit'}"],
+                     "U": ["[guard] (sim) bypass " + ("ON" if text != "U 0" else "off")]}.get(k, [])
         with self.lock:
             for ln in lines:
                 self.btlog.append(time.strftime("%H:%M:%S ", time.localtime(now)) + ln)
@@ -370,6 +395,12 @@ class State:
                 e["st"] = "ok"
                 e["note"] = line[:90]
                 break
+        m = RE_CRUISE.match(line)
+        if m:
+            self.cruise = int(m.group(1) or m.group(2))
+            self.cruise_t = now
+        elif line.startswith("[reset]"):
+            self.cruise = None    # the car rebooted: back to its boot value
         if line.startswith("[maze] run ") and not line.startswith(("[maze] run stopped", "[maze] run failed")):
             if self.cur_run is not None:
                 self._run_row(now, "被新的运行取代")
@@ -464,6 +495,8 @@ class State:
                 "cmdlog": self._cmd_view(time.time()),
                 "seq_busy": self.seq_lock.locked(),
                 "link_up": self.link_up(),
+                "speed": {"cruise": self.cruise, "boot": SPEED_BOOT,
+                          "min": BT_SPEED_MIN, "max": BT_SPEED_MAX},
                 "rec": self.rec_name,
                 "link_status": self.link_status,
             }
@@ -729,7 +762,14 @@ class Handler(BaseHTTPRequestHandler):
                 "zero": [("Z", 0.25), ("Z", 0.0)],
                 "bypass_on": [("U 1", 0.0)],
                 "bypass_off": [("U 0", 0.0)],
+                "speed_query": [("V", 0.0)],
             }.get(action)
+            if action == "speed":
+                try:
+                    seq = [(f"V {int(body.get('value'))}", 0.0)]
+                except (TypeError, ValueError):
+                    self._json(400, {"error": "速度要填整数 mm/s"})
+                    return
             if seq is None:
                 self._json(400, {"error": f"未知操作 {action}"})
                 return
