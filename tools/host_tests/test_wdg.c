@@ -87,6 +87,42 @@ int main(void)
   check(wdg_ready(WDG_ALL_TASKS) == 1U && wdg_ready(WDG_ALL_TASKS >> 1) == 0U,
         "wdg_ready needs the full mask");
 
+  /* ---- reset trace (2026-12-08) ---- */
+  {
+    wdg_trace_t tr;
+
+    wdg_reset_state();
+    check(wdg_trace_take(&tr) == 0U, "trace: nothing before the watchdog starts");
+    wdg_host_set_now(1000U);
+    wdg_start();
+    wdg_host_set_now(1010U);
+    checkin_all();
+    (void)wdg_service(1010U);                   /* fed at 1010 */
+    wdg_trace_nav(1U, 'R', 821.4f, 560.0f, 62.3f);
+    /* From 1020 on the LiDAR task stops; everybody else keeps going. */
+    for (t = 1020U; t <= 2500U; t += 10U)
+    {
+      wdg_host_set_now(t);
+      wdg_checkin(WDG_TASK_POSE);
+      wdg_checkin(WDG_TASK_IMU);
+      wdg_checkin(WDG_TASK_BT_RX);
+      wdg_checkin(WDG_TASK_BT_TX);
+      wdg_checkin(WDG_TASK_OLED);
+      (void)wdg_service(t);
+    }
+    check(wdg_trace_take(&tr) == 1U, "trace: a record exists after the run");
+    check(tr.last_pid_ms == 2500U, "trace: last PID loop time");
+    check(tr.last_feed_ms == 1010U, "trace: last successful feed");
+    check(tr.checkin_ms[WDG_TASK_LIDAR] == 1010U, "trace: the stalled task's last check-in");
+    check(tr.checkin_ms[WDG_TASK_BT_TX] == 2500U, "trace: a healthy task is recent");
+    check(tr.nav_run == 1U && tr.nav_state == 'R', "trace: nav state");
+    check(tr.x_mm == 821 && tr.y_mm == 560 && tr.h_cdeg == 6230, "trace: pose");
+    check(wdg_trace_take(&tr) == 0U, "trace: taken once, then invalid");
+    wdg_trace_nav(0U, '-', 1.0e6f, -1.0e6f, 1.0e5f);
+    (void)wdg_trace_take(&tr);
+    check(tr.x_mm == 32767 && tr.y_mm == -32768 && tr.h_cdeg == 32767, "trace: values saturate");
+  }
+
   printf("\nPASS: %d checks, %d failures\n", checks, failures);
   return failures ? 1 : 0;
 }

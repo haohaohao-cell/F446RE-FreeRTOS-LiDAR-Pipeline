@@ -15,6 +15,7 @@
 #include "buttons.h"
 #include "bt_rx.h"
 #include "pose.h"
+#include "wdg.h"
 
 #include "cmsis_os2.h"
 #include "FreeRTOS.h"
@@ -114,7 +115,57 @@ void app_clear_wdg_starve(void)
   }
 }
 
-static void log_boot_reset(uint32_t csr, const boot_fault_t *fault)
+/* IWDG reset: print the trace once (wdg.h).  Times are shown as "ms before the
+ * last sign of life" (the newest stamp of all), so a task that stopped stands
+ * out as the one with the big number. */
+static void log_wdg_trace(const wdg_trace_t *t)
+{
+  static const char *const names[WDG_TASK_COUNT] = { "pose", "imu", "lidar", "btRx", "btTx", "oled" };
+  uint32_t ref = t->last_pid_ms;
+  uint32_t ago[WDG_TASK_COUNT];
+  char late[48];
+  size_t len = 0U;
+  unsigned i;
+
+  if ((int32_t)(t->last_feed_ms - ref) > 0) { ref = t->last_feed_ms; }
+  for (i = 0U; i < (unsigned)WDG_TASK_COUNT; i++)
+  {
+    if ((int32_t)(t->checkin_ms[i] - ref) > 0) { ref = t->checkin_ms[i]; }
+  }
+  for (i = 0U; i < (unsigned)WDG_TASK_COUNT; i++)
+  {
+    ago[i] = ref - t->checkin_ms[i];
+  }
+  dbg_printf("[reset] wd trace: t%lu | pid -%lu ms | feed -%lu ms | nav %c run%u at %d,%d h%d\r\n",
+             (unsigned long)ref, (unsigned long)(ref - t->last_pid_ms),
+             (unsigned long)(ref - t->last_feed_ms), (t->nav_state != '\0') ? t->nav_state : '?',
+             (unsigned)t->nav_run, (int)t->x_mm, (int)t->y_mm, (int)(t->h_cdeg / 100));
+  dbg_printf("[reset] wd check-in -ms: pose %lu imu %lu lidar %lu btRx %lu btTx %lu oled %lu\r\n",
+             (unsigned long)ago[0], (unsigned long)ago[1], (unsigned long)ago[2],
+             (unsigned long)ago[3], (unsigned long)ago[4], (unsigned long)ago[5]);
+  late[0] = '\0';
+  for (i = 0U; i < (unsigned)WDG_TASK_COUNT; i++)
+  {
+    if ((ago[i] > (uint32_t)WDG_WARN_MS) && (len < sizeof(late)))
+    {
+      len += (size_t)snprintf(&late[len], sizeof(late) - len, "%s%s", (len != 0U) ? "," : "",
+                              names[i]);
+    }
+  }
+  if ((ref - t->last_pid_ms) > (uint32_t)WDG_WARN_MS)
+  {
+    dbg_printf("[reset] wd verdict: the PID task itself stopped %lu ms before the end\r\n",
+               (unsigned long)(ref - t->last_pid_ms));
+  }
+  else
+  {
+    dbg_printf("[reset] wd verdict: PID kept running, no check-in from %s\r\n",
+               (late[0] != '\0') ? late : "? (all recent: CPU froze at the very end)");
+  }
+}
+
+static void log_boot_reset(uint32_t csr, const boot_fault_t *fault,
+                           const wdg_trace_t *trace, uint8_t trace_ok)
 {
   dbg_printf("[reset] CSR=%08lX%s%s%s%s%s%s%s\r\n", (unsigned long)csr,
              (csr & RCC_CSR_PORRSTF) ? " POR" : "",
@@ -150,11 +201,15 @@ static void log_boot_reset(uint32_t csr, const boot_fault_t *fault)
       dbg_printf("[reset] watchdog: no check-in from %s for %lu ms\r\n",
                  (list[0] != '\0') ? list : "?", (unsigned long)fault->hfsr);
     }
-    else
+    else if (trace_ok == 0U)
     {
       /* The PID task could not even record: the whole CPU stopped (an ISR or
        * a critical section that never ended), or the PID task itself hung. */
       dbg_printf("[reset] watchdog: no record - PID task / whole CPU stopped\r\n");
+    }
+    if (trace_ok != 0U)
+    {
+      log_wdg_trace(trace);
     }
   }
   if ((fault->magic == BOOT_FAULT_MAGIC) &&
@@ -356,6 +411,8 @@ void app_init(void)
   tim_cal_result_t cal_fast;
   uint32_t reset_csr = RCC->CSR;
   boot_fault_t boot_fault = retained_fault;
+  wdg_trace_t  wd_trace;
+  uint8_t      wd_trace_ok = wdg_trace_take(&wd_trace);   /* before wdg_start() */
 
   __HAL_RCC_CLEAR_RESET_FLAGS();
   retained_fault.magic = 0U;
@@ -376,7 +433,7 @@ void app_init(void)
   /* Console transport (USART2 TX DMA).  Must precede the first dbg_printf that
    * wants to be non-blocking; the boot banner still uses the blocking path. */
   log_status = log_init();
-  log_boot_reset(reset_csr, &boot_fault);
+  log_boot_reset(reset_csr, &boot_fault, &wd_trace, wd_trace_ok);
 
   /* Telemetry first: its autobaud probe reconfigures UART5, which would throw
    * away the DMA reception that bt_rx_init() installs.  Order matters. */

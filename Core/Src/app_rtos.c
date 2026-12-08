@@ -846,6 +846,15 @@ static void pid_motor_task(void *argument)
 
       pose_get(&pose);
       dbg_cycles++;
+      /* Reset trace (wdg.h): where the car was and what it was doing, for the
+       * boot report if the watchdog fires.  A few stores (state: a 40-byte copy). */
+      {
+        maze_stats_t mzt;
+
+        maze_get_stats(&mzt);
+        wdg_trace_nav(nav_run_active, maze_state_letter(mzt.state),
+                      pose.x_mm, pose.y_mm, pose.heading_deg);
+      }
 
       /* 1. Is the waypoint we are following already reached? */
       if ((have_wp != 0U) && (path_arrived(&pose, &wp) != 0U))

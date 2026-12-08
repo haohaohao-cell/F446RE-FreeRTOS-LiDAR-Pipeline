@@ -88,4 +88,37 @@ uint8_t wdg_ready(uint32_t checked_in_mask);
 uint32_t wdg_feeds(void);
 void wdg_reset_state(void);
 
+/* ---- reset trace (2026-12-08) --------------------------------------------------
+ * A small record in .noinit RAM that survives the IWDG reset.  Every monitored
+ * task writes ONLY its own check-in time (inside wdg_checkin), the PID task
+ * writes its loop time, the last successful feed and the navigation state.  No
+ * locks: each word has exactly one writer.  The boot code takes one copy before
+ * the watchdog restarts and prints it once.  That separates "the PID task itself
+ * stopped" (last_pid_ms old) from "PID ran but some task stopped checking in"
+ * (last_pid_ms recent, one checkin_ms old).
+ * Valid only into the same build: .noinit moves when .bss changes size. */
+typedef struct
+{
+  uint32_t magic;
+  uint32_t last_feed_ms;               /* last IWDG refresh                 */
+  uint32_t last_pid_ms;                /* last wdg_service() call           */
+  uint32_t checkin_ms[WDG_TASK_COUNT]; /* last check-in of each task        */
+  uint8_t  nav_run;                    /* nav_run_active                    */
+  char     nav_state;                  /* maze state letter (R D B N T E -) */
+  int16_t  x_mm;                       /* pose at the last PID update       */
+  int16_t  y_mm;
+  int16_t  h_cdeg;
+} wdg_trace_t;
+
+#define WDG_TRACE_MAGIC  0x57445452U   /* "WDTR" */
+
+/* PID task, every loop (cheap: four stores). */
+void wdg_trace_nav(uint8_t run, char state, float x_mm, float y_mm, float h_deg);
+/* Boot, before wdg_start(): copy the record out and invalidate it.
+ * Returns 1 when the copy is a real record from the previous run. */
+uint8_t wdg_trace_take(wdg_trace_t *out);
+#ifdef WDG_HOST_TEST
+void wdg_host_set_now(uint32_t now_ms);   /* fake tick for wdg_checkin() */
+#endif
+
 #endif /* WDG_H */

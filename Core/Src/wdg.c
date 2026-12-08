@@ -9,6 +9,7 @@
 #include "wdg.h"
 
 #include <stddef.h>
+#include <string.h>
 
 #ifndef WDG_HOST_TEST
 #include "stm32f4xx.h"
@@ -64,11 +65,23 @@ static void hw_start(void)
 }
 #endif
 
+/* ---- reset trace (wdg.h) ------------------------------------------------------ */
+#ifdef WDG_HOST_TEST
+static wdg_trace_t s_trace;
+static uint32_t    s_host_now;
+void wdg_host_set_now(uint32_t now_ms) { s_host_now = now_ms; }
+static uint32_t trace_now(void) { return s_host_now; }
+#else
+static volatile wdg_trace_t s_trace __attribute__((section(".noinit")));
+static uint32_t trace_now(void) { return (uint32_t)xTaskGetTickCount(); }
+#endif
+
 /* ---- logic ------------------------------------------------------------------ */
 void wdg_checkin(wdg_task_t task)
 {
   if ((uint32_t)task < (uint32_t)WDG_TASK_COUNT)
   {
+    s_trace.checkin_ms[task] = trace_now();   /* only this task writes this slot */
 #ifndef WDG_HOST_TEST
     taskENTER_CRITICAL();
 #endif
@@ -88,9 +101,61 @@ void wdg_start(void)
 {
   if (s_started == 0U)
   {
+    uint32_t i;
+    uint32_t now = trace_now();
+
+    /* Fresh record for this run (the boot code has already taken the old one). */
+    s_trace.last_feed_ms = now;
+    s_trace.last_pid_ms = now;
+    for (i = 0U; i < (uint32_t)WDG_TASK_COUNT; i++)
+    {
+      s_trace.checkin_ms[i] = now;
+    }
+    s_trace.nav_run = 0U;
+    s_trace.nav_state = '-';
+    s_trace.x_mm = 0;
+    s_trace.y_mm = 0;
+    s_trace.h_cdeg = 0;
+    s_trace.magic = WDG_TRACE_MAGIC;
     s_started = 1U;
     hw_start();
   }
+}
+
+void wdg_trace_nav(uint8_t run, char state, float x_mm, float y_mm, float h_deg)
+{
+  float hc = h_deg * 100.0f;
+
+  s_trace.nav_run = run;
+  s_trace.nav_state = state;
+  s_trace.x_mm = (int16_t)((x_mm > 32767.0f) ? 32767.0f : ((x_mm < -32768.0f) ? -32768.0f : x_mm));
+  s_trace.y_mm = (int16_t)((y_mm > 32767.0f) ? 32767.0f : ((y_mm < -32768.0f) ? -32768.0f : y_mm));
+  s_trace.h_cdeg = (int16_t)((hc > 32767.0f) ? 32767.0f : ((hc < -32768.0f) ? -32768.0f : hc));
+}
+
+uint8_t wdg_trace_take(wdg_trace_t *out)
+{
+  uint8_t ok = (s_trace.magic == WDG_TRACE_MAGIC) ? 1U : 0U;
+
+  if (out != NULL)
+  {
+    uint32_t i;
+
+    out->magic = s_trace.magic;
+    out->last_feed_ms = s_trace.last_feed_ms;
+    out->last_pid_ms = s_trace.last_pid_ms;
+    for (i = 0U; i < (uint32_t)WDG_TASK_COUNT; i++)
+    {
+      out->checkin_ms[i] = s_trace.checkin_ms[i];
+    }
+    out->nav_run = s_trace.nav_run;
+    out->nav_state = s_trace.nav_state;
+    out->x_mm = s_trace.x_mm;
+    out->y_mm = s_trace.y_mm;
+    out->h_cdeg = s_trace.h_cdeg;
+  }
+  s_trace.magic = 0U;
+  return ok;
 }
 
 uint8_t wdg_service(uint32_t now_ms)
@@ -101,6 +166,7 @@ uint8_t wdg_service(uint32_t now_ms)
   {
     return 0U;
   }
+  s_trace.last_pid_ms = now_ms;
   if (s_round_start == 0U)
   {
     s_round_start = now_ms;
@@ -108,6 +174,7 @@ uint8_t wdg_service(uint32_t now_ms)
   if (wdg_ready(s_checked) != 0U)
   {
     hw_feed();
+    s_trace.last_feed_ms = now_ms;
 #ifndef WDG_HOST_TEST
     taskENTER_CRITICAL();
 #endif
@@ -163,4 +230,8 @@ void wdg_reset_state(void)
   s_started = 0U;
   s_long_stall = 0U;
   s_feeds = 0U;
+#ifdef WDG_HOST_TEST
+  memset(&s_trace, 0, sizeof(s_trace));
+  s_host_now = 0U;
+#endif
 }
