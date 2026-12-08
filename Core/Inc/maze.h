@@ -366,6 +366,21 @@ typedef enum
   MAZE_CONT_ERROR = -1
 } maze_cont_result_t;
 
+/* Why a plan produced no route (2026-12-08, field log).  Every return of
+ * maze_plan_continuous() sets it, so the caller never prints stale values. */
+typedef enum
+{
+  MAZE_WHY_OK = 0,
+  MAZE_WHY_MAP_EMPTY,      /* no OGM window, or nothing integrated yet      */
+  MAZE_WHY_POSE_INVALID,   /* the pose is not valid yet                     */
+  MAZE_WHY_START_BLOCKED,  /* start inside inflation, release impossible    */
+  MAZE_WHY_SEARCH_NO_PATH, /* A* exhausted the grid                         */
+  MAZE_WHY_PATH_REJECTED,  /* A* found one, smoothing/keep logic refused it */
+  MAZE_WHY_OUTSIDE,        /* pose or goal outside the field / OGM          */
+  MAZE_WHY_GRID_ERROR      /* bad arguments or the grid could not be built  */
+} maze_why_t;
+const char *maze_why_text(uint8_t why);   /* "map_empty", "start_blocked", ... */
+
 typedef struct
 {
   uint8_t        changed;       /* a new path was adopted this call        */
@@ -376,11 +391,20 @@ typedef struct
   uint32_t       cost_kept;     /* cost of the kept path (or BLOCKED)      */
   uint32_t       cost_new;      /* cost of the fresh plan (or BLOCKED)     */
   int32_t        astar;         /* astar_result_t of the fresh plan        */
-  uint16_t       expanded;
+  uint16_t       expanded;      /* 0 unless A* actually ran                */
   uint16_t       arcs;
   float          offpath_mm;
   uint8_t        hold;          /* reversal confirmations so far (HOLD)     */
   uint8_t        tabu;          /* fresh plan charged the tabu penalty      */
+  /* no-route diagnostics (2026-12-08) */
+  uint8_t        why;           /* maze_why_t                              */
+  uint8_t        start_blocked; /* 1 blocked, 0 free, 255 = not evaluated   */
+  uint8_t        goal_blocked;  /* same                                    */
+  uint32_t       ogm_version;   /* ogm_version() at this plan              */
+  int16_t        start_pc;      /* planning-grid cell (100 mm) col, -1 n/a */
+  int16_t        start_pr;
+  int16_t        goal_pc;
+  int16_t        goal_pr;
 } maze_cont_info_t;
 
 typedef struct

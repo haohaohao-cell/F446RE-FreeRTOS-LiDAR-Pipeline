@@ -1348,6 +1348,17 @@ static void maze_cont_halt(void)
   (void)osEventFlagsSet(evt_nav, APP_NAV_EVT_NEW_PATH);
 }
 
+/* No-route report: the first of a streak and the one that ends the run.
+ * blk 255 = not evaluated (the plan stopped before the grid was built). */
+static void cont_print_noroute(const char *which, uint32_t count, const maze_cont_info_t *in)
+{
+  dbg_printf("[cont] no route %s #%lu: %s | exp %u | ogm v%lu | start p%d,%d blk%u | goal p%d,%d blk%u\r\n",
+             which, (unsigned long)count, maze_why_text(in->why), (unsigned)in->expanded,
+             (unsigned long)in->ogm_version, (int)in->start_pc, (int)in->start_pr,
+             (unsigned)in->start_blocked, (int)in->goal_pc, (int)in->goal_pr,
+             (unsigned)in->goal_blocked);
+}
+
 static void maze_run_continuous(void)
 {
   static path_point_t maze_pts[MAZE_CONT_HORIZON];
@@ -1377,6 +1388,11 @@ static void maze_run_continuous(void)
     pose_t             pose;
     maze_cont_info_t   info;
     maze_cont_result_t r;
+
+    /* Belt and braces: maze_plan_continuous writes every field on every
+     * return now, but a zeroed struct means an early return can never again
+     * print stack garbage (the 12-07 "expanded 36252"). */
+    (void)memset(&info, 0, sizeof(info));
     uint16_t           n = 0U;
     uint32_t           t0;
     uint32_t           us;
@@ -1435,12 +1451,13 @@ static void maze_run_continuous(void)
         maze_cont_halt();
         if (nopath == 0U)
         {
-          dbg_printf("[cont] A* has no route (expanded %u) - stopped, waiting for the map\r\n",
-                     (unsigned)info.expanded);
+          cont_print_noroute("first", 1U, &info);
+          dbg_printf("[cont] stopped, waiting for the map\r\n");
         }
         if (++nopath >= (uint32_t)MAZE_CONT_NO_PATH_LIMIT)
         {
           maze_stop(MAZE_STATE_NO_PATH);
+          cont_print_noroute("final", nopath, &info);
           dbg_printf("[maze] no route after %lu plans\r\n", (unsigned long)nopath);
           return;
         }

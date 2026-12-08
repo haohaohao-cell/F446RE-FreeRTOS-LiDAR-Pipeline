@@ -169,6 +169,37 @@ static void test_field_lifecycle(void)
   check(maze_ogm_window(&map, NULL) == 0 && ogm_begin(&map) == 0, "lifecycle: OGM ready");
   check(maze_plan_continuous(&pose, points, Q_PATH_CAPACITY, &count, NULL) ==
         MAZE_CONT_NO_PATH && count == 0U, "empty OGM waits without emitting a path");
+  {
+    /* 2026-12-08: an early return must still write every diagnostic field
+     * (the field log once printed "expanded 36252" from an unwritten struct). */
+    maze_cont_info_t inf;
+
+    memset(&inf, 0xA5, sizeof(inf));
+    (void)maze_plan_continuous(&pose, points, Q_PATH_CAPACITY, &count, &inf);
+    check(inf.why == (uint8_t)MAZE_WHY_MAP_EMPTY, "no-route reason: map_empty before any scan");
+    check(inf.expanded == 0U && inf.ogm_version == 0U, "early return: expanded 0, OGM v0");
+    {
+      uint16_t oc = 0U;
+      uint16_t orow = 0U;
+
+      (void)ogm_world_to_cell(0.0f, 0.0f, &oc, &orow);
+      check(inf.start_pc == (int16_t)(oc / 2U) && inf.start_pr == (int16_t)(orow / 2U),
+            "early return: start planning cell = OGM cell / 2");
+    }
+    check(inf.goal_pc >= 0 && inf.goal_blocked == 255U, "early return: goal cell, blocked n/a");
+    check(strcmp(maze_why_text(inf.why), "map_empty") == 0, "reason text");
+    pose.valid = 0U;
+    memset(&inf, 0xA5, sizeof(inf));
+    fill_scan(1000U, 1U, 0U);
+    (void)maze_plan_continuous(&pose, points, Q_PATH_CAPACITY, &count, &inf);
+    check(inf.why == (uint8_t)MAZE_WHY_POSE_INVALID, "no-route reason: pose_invalid");
+    pose.valid = 1U;
+    pose.x_mm = -400.0f;
+    memset(&inf, 0xA5, sizeof(inf));
+    check(maze_plan_continuous(&pose, points, Q_PATH_CAPACITY, &count, &inf) == MAZE_CONT_ERROR &&
+          inf.why == (uint8_t)MAZE_WHY_OUTSIDE, "outside the field -> reason outside");
+    pose.x_mm = 0.0f;
+  }
   pose.x_mm = -400.0f;
   check(maze_plan_continuous(&pose, points, Q_PATH_CAPACITY, &count, NULL) ==
         MAZE_CONT_ERROR && count == 0U, "outside field refuses motion");

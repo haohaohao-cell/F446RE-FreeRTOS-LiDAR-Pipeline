@@ -568,6 +568,55 @@ static uint16_t maze_cont_pull_back(psm_point_t *p, uint16_t n)
   return n;
 }
 
+const char *maze_why_text(uint8_t why)
+{
+  switch (why)
+  {
+    case MAZE_WHY_OK:             return "ok";
+    case MAZE_WHY_MAP_EMPTY:      return "map_empty";
+    case MAZE_WHY_POSE_INVALID:   return "pose_invalid";
+    case MAZE_WHY_START_BLOCKED:  return "start_blocked";
+    case MAZE_WHY_SEARCH_NO_PATH: return "search_no_path";
+    case MAZE_WHY_PATH_REJECTED:  return "path_rejected";
+    case MAZE_WHY_OUTSIDE:        return "outside";
+    case MAZE_WHY_GRID_ERROR:     return "grid_error";
+    default:                      return "?";
+  }
+}
+
+/* Planning-grid (100 mm) cell of a pose-frame point: the OGM cell / 2, since
+ * the grid starts at the OGM window origin (astar_grid_from_ogm).  -1 = outside. */
+static void maze_plan_cell(float x_mm, float y_mm, int16_t *pc, int16_t *pr)
+{
+  uint16_t c = 0U;
+  uint16_t r = 0U;
+
+  if ((ogm_valid() != 0U) && (ogm_world_to_cell(x_mm, y_mm, &c, &r) != 0U))
+  {
+    *pc = (int16_t)(c / 2U);
+    *pr = (int16_t)(r / 2U);
+  }
+  else
+  {
+    *pc = -1;
+    *pr = -1;
+  }
+}
+
+/* Every exit of maze_plan_continuous goes through here, so *info is always
+ * fully written - no caller can print a value left over from a previous call. */
+static maze_cont_result_t maze_cont_out(maze_cont_info_t *info, maze_cont_info_t *inf,
+                                        maze_why_t why, maze_cont_result_t res)
+{
+  inf->why = (uint8_t)why;
+  inf->ogm_version = ogm_version();
+  if (info != NULL)
+  {
+    *info = *inf;
+  }
+  return res;
+}
+
 maze_cont_result_t maze_plan_continuous(const pose_t *pose, path_point_t *pts,
                                         uint16_t cap, uint16_t *n,
                                         maze_cont_info_t *info)
@@ -591,6 +640,12 @@ maze_cont_result_t maze_plan_continuous(const pose_t *pose, path_point_t *pts,
 
   memset(&inf, 0, sizeof(inf));
   inf.astar = (int32_t)ASTAR_ERR_GRID;
+  inf.start_blocked = 255U;
+  inf.goal_blocked = 255U;
+  inf.start_pc = -1;
+  inf.start_pr = -1;
+  inf.goal_pc = -1;
+  inf.goal_pr = -1;
   if (n != NULL)
   {
     *n = 0U;
@@ -598,55 +653,49 @@ maze_cont_result_t maze_plan_continuous(const pose_t *pose, path_point_t *pts,
   if ((pose == NULL) || (pts == NULL) || (n == NULL) || (cap == 0U) ||
       (s_maze.initialized == 0U))
   {
-    return MAZE_CONT_ERROR;
+    return maze_cont_out(info, &inf, MAZE_WHY_GRID_ERROR, MAZE_CONT_ERROR);
   }
   if ((ogm_valid() == 0U))
   {
-    return MAZE_CONT_NO_PATH;
+    return maze_cont_out(info, &inf, MAZE_WHY_MAP_EMPTY, MAZE_CONT_NO_PATH);
   }
+  (void)maze_goal_point(&gx, &gy);
+  maze_plan_cell(pose->x_mm, pose->y_mm, &inf.start_pc, &inf.start_pr);
+  maze_plan_cell(gx, gy, &inf.goal_pc, &inf.goal_pr);
 
   if (pose->valid == 0U)
   {
-    return MAZE_CONT_NO_PATH;
+    return maze_cont_out(info, &inf, MAZE_WHY_POSE_INVALID, MAZE_CONT_NO_PATH);
   }
   maze_pose_to_map(pose, &east, &north);
   if (maze_cell_of(east, north, &cell) == 0U)
   {
-    return MAZE_CONT_ERROR;
+    return maze_cont_out(info, &inf, MAZE_WHY_OUTSIDE, MAZE_CONT_ERROR);
   }
-  if (ogm_valid() == 0U)
+  if (inf.goal_pc < 0)
   {
-    return MAZE_CONT_NO_PATH;
-  }
-  (void)maze_goal_point(&gx, &gy);
-  {
-    uint16_t col;
-    uint16_t row;
-
-    if (ogm_world_to_cell(gx, gy, &col, &row) == 0U)
-    {
-      return MAZE_CONT_ERROR;
-    }
+    return maze_cont_out(info, &inf, MAZE_WHY_OUTSIDE, MAZE_CONT_ERROR);
   }
 
   /* Arrival is measured at the body centre. */
   if ((cell.col == s_maze.cfg.goal.col) && (cell.row == s_maze.cfg.goal.row) &&
       (maze_at_goal_center(pose) != 0U))
   {
-    if (info != NULL)
-    {
-      *info = inf;
-    }
-    return (maze_stopped(pose) != 0U) ? MAZE_CONT_FINISHED : MAZE_CONT_WAIT;
+    return maze_cont_out(info, &inf, MAZE_WHY_OK,
+                         (maze_stopped(pose) != 0U) ? MAZE_CONT_FINISHED : MAZE_CONT_WAIT);
   }
 
   if (ogm_version() == 0U)
   {
-    return MAZE_CONT_NO_PATH;
+    return maze_cont_out(info, &inf, MAZE_WHY_MAP_EMPTY, MAZE_CONT_NO_PATH);
   }
   if (astar_grid_from_ogm(&s_cgrid) != 0)
   {
-    return MAZE_CONT_ERROR;
+    return maze_cont_out(info, &inf, MAZE_WHY_GRID_ERROR, MAZE_CONT_ERROR);
+  }
+  if (inf.goal_pc >= 0)
+  {
+    inf.goal_blocked = astar_grid_blocked(&s_cgrid, (uint16_t)inf.goal_pc, (uint16_t)inf.goal_pr);
   }
   px = pose->x_mm;
   py = pose->y_mm;
@@ -654,12 +703,10 @@ maze_cont_result_t maze_plan_continuous(const pose_t *pose, path_point_t *pts,
   {
     s_cvalid = 0U;
     inf.astar = ASTAR_ERR_BLOCKED;
-    if (info != NULL)
-    {
-      *info = inf;
-    }
-    return MAZE_CONT_NO_PATH;
+    inf.start_blocked = 1U;
+    return maze_cont_out(info, &inf, MAZE_WHY_START_BLOCKED, MAZE_CONT_NO_PATH);
   }
+  inf.start_blocked = 0U;   /* free, possibly after the local release */
 
   /* Deadlock breaker: stopped at the end of the kept path but NOT at the goal
    * centre (pose noise, a nudge).  Its FINAL point is already "reached", so
@@ -700,6 +747,8 @@ maze_cont_result_t maze_plan_continuous(const pose_t *pose, path_point_t *pts,
                   s_capts, MAZE_CONT_ASTAR_POINTS, &an, &ast);
   inf.astar = (int32_t)ar;
   inf.expanded = ast.expanded;
+  /* A* exempts a blocked start / goal cell; report whether it had to. */
+  inf.goal_blocked = ast.goal_unblocked;
 
   if ((ar == ASTAR_OK) && (an >= 1U))
   {
@@ -785,11 +834,7 @@ maze_cont_result_t maze_plan_continuous(const pose_t *pose, path_point_t *pts,
         inf.hold = s_cflip;
         inf.cost_kept = cost_kept;
         inf.cost_new = cost_new;
-        if (info != NULL)
-        {
-          *info = inf;
-        }
-        return MAZE_CONT_HOLD;
+        return maze_cont_out(info, &inf, MAZE_WHY_OK, MAZE_CONT_HOLD);
       }
     }
     else
@@ -839,12 +884,18 @@ maze_cont_result_t maze_plan_continuous(const pose_t *pose, path_point_t *pts,
     /* Nothing usable: no fresh plan, and the kept one is gone or blocked. */
     s_cvalid = 0U;
     s_cstats.no_path++;
-    if (info != NULL)
+    if (ar == ASTAR_NO_PATH)
     {
-      *info = inf;
+      return maze_cont_out(info, &inf, MAZE_WHY_SEARCH_NO_PATH, MAZE_CONT_NO_PATH);
     }
-    return ((ar == ASTAR_NO_PATH) || (ar == ASTAR_OK)) ? MAZE_CONT_NO_PATH
-                                                       : MAZE_CONT_ERROR;
+    if (ar == ASTAR_OK)
+    {
+      /* A* answered but the smoothed path came out empty / unusable. */
+      return maze_cont_out(info, &inf, MAZE_WHY_PATH_REJECTED, MAZE_CONT_NO_PATH);
+    }
+    return maze_cont_out(info, &inf,
+                         (ar == ASTAR_ERR_OUTSIDE) ? MAZE_WHY_OUTSIDE : MAZE_WHY_GRID_ERROR,
+                         MAZE_CONT_ERROR);
   }
 
   /* 4. The horizon. */
@@ -854,11 +905,7 @@ maze_cont_result_t maze_plan_continuous(const pose_t *pose, path_point_t *pts,
   inf.progress = s_cidx;
   inf.remaining_mm = psm_length(s_cpath, s_cn, s_cidx);
 
-  if (info != NULL)
-  {
-    *info = inf;
-  }
-  return (*n > 0U) ? MAZE_CONT_DRIVE : MAZE_CONT_WAIT;
+  return maze_cont_out(info, &inf, MAZE_WHY_OK, (*n > 0U) ? MAZE_CONT_DRIVE : MAZE_CONT_WAIT);
 }
 
 void maze_motion_from_rpm(int16_t rpm_l, int16_t rpm_r,
