@@ -450,6 +450,27 @@ static int cmd_sink(const cmd_msg_t *msg)
     return BT_OK;
   }
 
+  /* Cruise speed: applied here too, so it changes a run already in progress
+   * (the tracker clamps to it at once; the next horizon is built with it). */
+  if (msg->type == (uint8_t)CMD_TYPE_SPEED)
+  {
+    if (msg->y_mm != 0)
+    {
+      float before = path_get_v_max();
+      float now_v = path_set_v_max((float)msg->x_mm);
+
+      dbg_printf("[speed] cruise %u -> %u mm/s%s\r\n", (unsigned)before, (unsigned)now_v,
+                 (nav_run_active != 0U) ? " (applies to this run now)" : "");
+    }
+    else
+    {
+      dbg_printf("[speed] cruise %u mm/s (boot %u, range %u..%u)\r\n",
+                 (unsigned)path_get_v_max(), (unsigned)PATH_V_MAX_MM_S,
+                 (unsigned)PATH_V_SET_MIN_MM_S, (unsigned)PATH_V_SET_MAX_MM_S);
+    }
+    return BT_OK;
+  }
+
   if ((msg->type == (uint8_t)CMD_TYPE_STOP) || (msg->type == (uint8_t)CMD_TYPE_ZERO))
   {
     /* Cancel any queued target before waking PathGen. */
@@ -585,8 +606,8 @@ static uint8_t brake_test_step(uint32_t now_ms)
   if (brk_phase == 1U)
   {
     float half = 0.5f * BOARD_TRACK_WIDTH_MM * BRK_W_DPS * (BOARD_PI_F / 180.0f);
-    int16_t l = (brk_kind == 1U) ? brk_rpm((float)PATH_V_MAX_MM_S) : brk_rpm(-half);
-    int16_t r = (brk_kind == 1U) ? brk_rpm((float)PATH_V_MAX_MM_S) : brk_rpm(half);
+      int16_t l = (brk_kind == 1U) ? brk_rpm(path_get_v_max()) : brk_rpm(-half);
+      int16_t r = (brk_kind == 1U) ? brk_rpm(path_get_v_max()) : brk_rpm(half);
 
     if ((now_ms - brk_t0) < BRK_RUN_MS)
     {
@@ -1267,7 +1288,7 @@ static void maze_run_continuous(void)
   maze_cont_set_speed_scale(1.0f);
   cont_scale_pct = 100U;
   dbg_printf("[cont] continuous: A* + smoothing, replan %u ms, cruise %u mm/s\r\n",
-             (unsigned)MAZE_CONT_PERIOD_MS, (unsigned)PATH_V_MAX_MM_S);
+             (unsigned)MAZE_CONT_PERIOD_MS, (unsigned)path_get_v_max());
 
   for (;;)
   {

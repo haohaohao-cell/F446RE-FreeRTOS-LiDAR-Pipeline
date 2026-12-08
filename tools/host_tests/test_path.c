@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "path.h"
+#include "bt_protocol.h"   /* BT_SPEED_MIN/MAX_MM_S must match path.h */
 
 static int failures;
 static int checks;
@@ -291,12 +292,44 @@ static void test_manhattan(void)
   check(path_generate_manhattan(0, 0, 10, 10, pts, 0) == -1, "zero capacity refused");
 }
 
+/* Runtime cruise speed ("V <mm/s>", 2026-12-08). */
+static void test_runtime_speed(void)
+{
+  pose_t p;
+  int16_t l = 0;
+  int16_t r = 0;
+  path_point_t wp = { 0, 1000, 0, 0, 0 };
+
+  memset(&p, 0, sizeof(p));
+  p.heading_deg = 90.0f;
+
+  check(path_get_v_max() == PATH_V_MAX_MM_S, "boot cruise is PATH_V_MAX_MM_S");
+  check(path_set_v_max(150.0f) == 150.0f, "set 150 mm/s");
+  path_track_step(&p, &wp, &l, &r);
+  check(l == (int16_t)rpm_of(150.0f) && r == l, "straight ahead follows the new cruise");
+  check(path_vcap_decode(0U) == 150.0f, "uncapped waypoint decodes to the runtime cruise");
+  {
+    path_point_t capped = { 0, 1000, 0, 0, 0 };
+    capped.v_cap = path_vcap_encode(200.0f);
+    path_track_step(&p, &capped, &l, &r);
+    check(l == (int16_t)rpm_of(150.0f), "a waypoint cap above the cruise is clamped to it");
+  }
+  check(path_set_v_max(10.0f) == PATH_V_SET_MIN_MM_S, "below the range clamps to the minimum");
+  check(path_set_v_max(5000.0f) == PATH_V_SET_MAX_MM_S, "above the range clamps to the maximum");
+  check(path_set_v_max(0.0f / 0.0f) == PATH_V_SET_MIN_MM_S, "NaN clamps to the minimum");
+  check(PATH_V_SET_MIN_MM_S == (float)BT_SPEED_MIN_MM_S &&
+        PATH_V_SET_MAX_MM_S == (float)BT_SPEED_MAX_MM_S,
+        "path.h and bt_protocol.h agree on the V range");
+  (void)path_set_v_max(PATH_V_MAX_MM_S);
+}
+
 int main(void)
 {
   test_generate();
   test_manhattan();
   test_arrive();
   test_track();
+  test_runtime_speed();
 
   printf("\n%d checks, %d failures\n", checks, failures);
   return failures ? 1 : 0;

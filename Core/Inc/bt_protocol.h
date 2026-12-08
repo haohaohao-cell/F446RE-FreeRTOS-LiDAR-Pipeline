@@ -57,6 +57,8 @@ typedef enum
   CMD_TYPE_MAZE  = 4,   /* maze run to cell (x_mm, y_mm) = (col, row) */
   CMD_TYPE_BYPASS = 5,  /* collision-gate bypass ("U" toggle, "U 0/1" set:
                          * y_mm = 1 means explicit, x_mm = the value)  */
+  CMD_TYPE_SPEED = 6,   /* cruise speed ("V" report, "V <mm/s>" set:
+                         * y_mm = 1 means set, x_mm = mm/s)            */
 } cmd_type_t;
 
 /* Why CMD_TYPE_ZERO exists: the pose is relative to boot and the console key
@@ -95,6 +97,11 @@ _Static_assert(offsetof(cmd_msg_t, x_mm) == 2, "x_mm must be 2-byte aligned");
 
 /* Largest cell index accepted by the wire protocol. */
 #define BT_MAZE_MAX_CELL       32
+
+/* "V <mm/s>" range.  Kept equal to PATH_V_SET_MIN/MAX_MM_S in path.h (the
+ * protocol module does not include path.h; test_bt_protocol pins both). */
+#define BT_SPEED_MIN_MM_S      60
+#define BT_SPEED_MAX_MM_S     300
 
 /* Longest line the parser will look at, including the terminator.  Longer
  * lines are rejected with BT_ERR_SYNTAX rather than truncated. */

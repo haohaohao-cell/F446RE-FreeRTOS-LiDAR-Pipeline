@@ -269,11 +269,36 @@ uint8_t path_vcap_encode(float v_mm_s)
   return (uint8_t)lroundf(c);
 }
 
+/* Runtime cruise speed, see path.h.  A float store is a single 32-bit write on
+ * the M4, so the BT RX task may set it while the PID task and PathGen read it. */
+static volatile float s_v_max_mm_s = PATH_V_MAX_MM_S;
+
+float path_set_v_max(float v_mm_s)
+{
+  float v = v_mm_s;
+
+  if (!(v >= PATH_V_SET_MIN_MM_S))   /* also catches NaN */
+  {
+    v = PATH_V_SET_MIN_MM_S;
+  }
+  if (v > PATH_V_SET_MAX_MM_S)
+  {
+    v = PATH_V_SET_MAX_MM_S;
+  }
+  s_v_max_mm_s = v;
+  return v;
+}
+
+float path_get_v_max(void)
+{
+  return s_v_max_mm_s;
+}
+
 float path_vcap_decode(uint8_t v_cap)
 {
   if (v_cap == 0U)
   {
-    return PATH_V_MAX_MM_S;
+    return path_get_v_max();
   }
   return (float)v_cap * PATH_VCAP_UNIT_MM_S;
 }
@@ -394,9 +419,9 @@ static void path_law(const pose_t *pose, const path_point_t *wp,
   /* Speed cap: the waypoint's own cap, then braking into a FINAL point so the
    * car stops on it rather than 100 mm past it at 240 mm/s. */
   cap = path_vcap_decode(wp->v_cap);
-  if (cap > PATH_V_MAX_MM_S)
+  if (cap > path_get_v_max())
   {
-    cap = PATH_V_MAX_MM_S;
+    cap = path_get_v_max();
   }
   if (path_is_final(wp) != 0U)
   {

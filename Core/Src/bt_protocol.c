@@ -282,6 +282,41 @@ int bt_parse_line(const char *line, cmd_msg_t *out)
       return BT_OK;
     }
 
+    case 'V':
+      /* Cruise speed for speed tests (2026-12-08).
+       *   "V"         report the current value          (y_mm = 0)
+       *   "V <mm/s>"  set it, BT_SPEED_MIN..MAX_MM_S     (y_mm = 1, x_mm = value)
+       * Out of range is rejected, not clamped: a typo like "V 2400" must not
+       * quietly become "full speed". */
+    {
+      int16_t val = 0;
+      int16_t explicit_set = 0;
+
+      bt_skip_spaces(&p);
+      if (bt_at_end(p) == 0)
+      {
+        int32_t v = 0;
+        int st = bt_parse_int(&p, &v);
+
+        if ((st != BT_OK) || (bt_at_end(p) == 0))
+        {
+          return BT_ERR_SYNTAX;
+        }
+        if ((v < BT_SPEED_MIN_MM_S) || (v > BT_SPEED_MAX_MM_S))
+        {
+          return BT_ERR_RANGE;
+        }
+        val = (int16_t)v;
+        explicit_set = 1;
+      }
+      out->type = (uint8_t)CMD_TYPE_SPEED;
+      out->reserved = 0U;
+      out->x_mm = val;
+      out->y_mm = explicit_set;
+      out->reserved2 = 0U;
+      return BT_OK;
+    }
+
     default:
       return BT_ERR_SYNTAX;
   }

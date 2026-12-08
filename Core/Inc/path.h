@@ -62,6 +62,20 @@
 #define PATH_ACCEL_MM_S2    400.0f   /* ASSUMPTION 待实测: speed ramp-up       */
 #define PATH_WHEEL_MAX_MM_S 300.0f   /* ASSUMPTION 待实测: per-wheel ceiling   */
 
+/* ---- runtime cruise speed (2026-12-08, for speed tests) --------------------
+ * PATH_V_MAX_MM_S is the boot value.  The Bluetooth command "V <mm/s>" (and the
+ * web page's speed box) changes it while the firmware runs, so a speed test does
+ * not need a rebuild.  Not saved: every reset is back to PATH_V_MAX_MM_S.
+ * Range: below 60 mm/s the wheels sit in the motor dead band; above the
+ * per-wheel ceiling the tracker would scale every command back down anyway.
+ * Every consumer of the cruise speed (tracking law, smoothed-path caps, the
+ * brake test) reads path_get_v_max(), so one value governs the whole car. */
+#define PATH_V_SET_MIN_MM_S   60.0f
+#define PATH_V_SET_MAX_MM_S   PATH_WHEEL_MAX_MM_S
+/* Clamps into [PATH_V_SET_MIN_MM_S, PATH_V_SET_MAX_MM_S]; returns the value set. */
+float path_set_v_max(float v_mm_s);
+float path_get_v_max(void);
+
 /* ---- pursuit mode (PATH_FLAG_PURSUIT waypoints, the continuous planner) ---- *
  * A pursuit point is a pass-through point of a dense, smoothed path: it is
  * "reached" as soon as it is within PATH_LOOKAHEAD_MM, so the point the

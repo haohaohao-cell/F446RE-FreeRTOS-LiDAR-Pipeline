@@ -17,6 +17,7 @@ static const char *type_name(uint8_t t)
     case CMD_TYPE_ZERO:  return "ZERO";
     case CMD_TYPE_MAZE:  return "MAZE";
     case CMD_TYPE_BYPASS: return "BYPASS";
+    case CMD_TYPE_SPEED: return "SPEED";
     default:             return "?";
   }
 }
@@ -40,10 +41,10 @@ static void expect_ok(const char *line, cmd_type_t type, int x, int y)
    * must leave x_mm / y_mm at 0. */
   if ((m.type != (uint8_t)type) ||
       (((type == CMD_TYPE_MAZE) ||
-        (type == CMD_TYPE_BYPASS)) &&
+        (type == CMD_TYPE_BYPASS) || (type == CMD_TYPE_SPEED)) &&
        (m.x_mm != x || m.y_mm != y)) ||
       ((type != CMD_TYPE_MAZE) &&
-       (type != CMD_TYPE_BYPASS) &&
+       (type != CMD_TYPE_BYPASS) && (type != CMD_TYPE_SPEED) &&
        (m.x_mm != 0 || m.y_mm != 0)))
   {
     printf("FAIL  %-28s expected %s %d %d, got %s %d %d\n", line,
@@ -123,6 +124,19 @@ int main(void)
   /* Explicit set (2026-12-06, web UI): y_mm = 1 marks it, x_mm is the value. */
   expect_ok("U 1", CMD_TYPE_BYPASS, 1, 1);
   expect_ok("u 0\n", CMD_TYPE_BYPASS, 0, 1);
+  /* 'V' cruise speed (2026-12-08): bare = report, "V <mm/s>" = set. */
+  expect_ok("V", CMD_TYPE_SPEED, 0, 0);
+  expect_ok("v \r\n", CMD_TYPE_SPEED, 0, 0);
+  expect_ok("V 180", CMD_TYPE_SPEED, 180, 1);
+  expect_ok("v  60\n", CMD_TYPE_SPEED, 60, 1);          /* lower bound */
+  expect_ok("V 300", CMD_TYPE_SPEED, 300, 1);           /* upper bound */
+  expect_err("V 59", BT_ERR_RANGE);
+  expect_err("V 301", BT_ERR_RANGE);
+  expect_err("V 2400", BT_ERR_RANGE);                   /* typo is refused, not clamped */
+  expect_err("V -100", BT_ERR_RANGE);
+  expect_err("V x", BT_ERR_SYNTAX);
+  expect_err("V 180 1", BT_ERR_SYNTAX);
+  expect_ok("V180", CMD_TYPE_SPEED, 180, 1);            /* like "U1": no space needed */
 
   expect_err("G 0 1400", BT_ERR_SYNTAX);
   expect_err("N 2", BT_ERR_SYNTAX);

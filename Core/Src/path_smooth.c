@@ -675,7 +675,7 @@ uint16_t psm_horizon(const psm_point_t *p, uint16_t n, uint16_t from,
   {
     v_scale = 1.0f;
   }
-  v_top = PATH_V_MAX_MM_S * v_scale;
+  v_top = path_get_v_max() * v_scale;
 
   /* Braking room.  The car is about one lookahead BEHIND the point it steers
    * at.  Into a FINAL goal it can roll until it is PATH_ARRIVE_MM from the goal,
