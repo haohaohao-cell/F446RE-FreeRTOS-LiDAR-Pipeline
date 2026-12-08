@@ -228,6 +228,46 @@ int32_t maze_guard_last(uint32_t now_ms, uint32_t *age_ms);
 void maze_note_blocked(void);       /* PID task refused a motion          */
 void maze_note_guard_us(uint32_t us); /* measured evaluation time          */
 
+/* ---- diagnostics for the field log (2026-12-08) ---------------------------
+ * Nearest wall to the left, right and front, from the raw scan, in mm from the
+ * LiDAR centre.  Angles are the guard frame (0 = forward, counter-clockwise, so
+ * +90 = left): left = 90 +/- MAZE_SIDE_HALF_DEG, right = -90 +/- the same,
+ * front = 0 +/- MAZE_FRONT_HALF_DEG.  Only fresh (<= MAZE_GUARD_SCAN_AGE_MS)
+ * echoes outside the self-occlusion shell (MAZE_SELF_RANGE_MM) count; 0 means
+ * "no echo in that sector".  Same sensor -> guard mirror as the guard itself. */
+#define MAZE_SIDE_HALF_DEG   20
+#define MAZE_FRONT_HALF_DEG  10
+typedef struct
+{
+  uint16_t left_mm;
+  uint16_t right_mm;
+  uint16_t front_mm;
+} maze_sides_t;
+void maze_side_ranges(const uint16_t *dist_mm, const uint32_t *age_ms,
+                      const uint8_t *has_return, maze_sides_t *out);
+
+/* What the guard saw when it vetoed.  Captured inside maze_guard_evaluate() on
+ * the FIRST non-ALLOW verdict and whenever the reason changes (an ALLOW in
+ * between re-arms it), never on every 22 ms repeat.  For OBSTACLE / COVERAGE
+ * the bin that triggered is found by re-running lidar_guard_evaluate() on
+ * halves of the scan (the component returns only a code and is not modified);
+ * for STALE it is the oldest bin; ERR_ARGUMENT has no bin (beam_deg = -999). */
+typedef struct
+{
+  uint32_t seq;          /* bumps on every capture; 0 = nothing yet         */
+  uint32_t t_ms;         /* when it was captured                            */
+  int32_t  result;       /* lidar_guard_result_t                            */
+  int16_t  beam_deg;     /* guard frame, -179..180 (+ = left); -999 none    */
+  uint16_t beam_mm;      /* that bin's range as the guard was given it      */
+  uint32_t beam_age_ms;  /* that bin's data age                             */
+  float    req_v_mm_s;   /* requested motion (from the controller)          */
+  float    req_w_dps;
+  float    meas_v_mm_s;  /* measured motion (pose)                          */
+  float    meas_w_dps;
+  maze_sides_t sides;    /* nearest left / right / front at that moment     */
+} maze_guard_diag_t;
+void maze_guard_diag(maze_guard_diag_t *out);
+
 #define MAZE_MAX_ABANDONS  12U
 
 /* Returns closer than this are the robot itself, not the world.

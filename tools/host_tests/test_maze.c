@@ -981,10 +981,83 @@ static void test_cont_debounce(void)
   ogm_forget();
 }
 
+/* Field-log diagnostics (2026-12-08): which beam vetoed, and the side walls.
+ * Sensor bins are clockwise (MAZE_LIDAR_CW): guard angle a <-> sensor bin
+ * (360 - a) % 360, so +15 deg (left of forward) is sensor bin 345. */
+static void test_guard_diag(void)
+{
+  pose_t pose = make_pose(0.0f, 0.0f, 90.0f, 200.0f, 0.0f);
+  maze_guard_diag_t d;
+  maze_sides_t sd;
+  int32_t r;
+
+  maze_init();
+  maze_guard_arm(1U);
+  maze_guard_diag(&d);
+  check(d.seq == 0U, "no diagnostic before the first veto");
+
+  fill_scan(5000U, 1U, 0U);
+  r = maze_guard_evaluate(&pose, 240.0f, 0.0f, scan_dist, scan_age, scan_ret, 100U);
+  check(r == (int32_t)LIDAR_GUARD_ALLOW, "diag: clear scan allows");
+
+  scan_dist[345] = 200U;                               /* one echo at +15 deg */
+  r = maze_guard_evaluate(&pose, 240.0f, -12.0f, scan_dist, scan_age, scan_ret, 110U);
+  check(r == (int32_t)LIDAR_GUARD_STOP_OBSTACLE, "diag: one close echo vetoes");
+  maze_guard_diag(&d);
+  check(d.seq == 1U, "first veto captured once");
+  check(d.result == (int32_t)LIDAR_GUARD_STOP_OBSTACLE, "captured result 1");
+  check(d.beam_deg == 15, "bisection names the +15 deg bin (left of forward)");
+  check(d.beam_mm == 200U && d.beam_age_ms == 0U, "captured bin range and age");
+  check(d.req_v_mm_s == 240.0f && d.req_w_dps == -12.0f, "requested v / w recorded");
+  check(d.meas_v_mm_s == 200.0f, "measured v recorded");
+  check(d.t_ms == 110U, "capture time recorded");
+
+  (void)maze_guard_evaluate(&pose, 240.0f, 0.0f, scan_dist, scan_age, scan_ret, 132U);
+  maze_guard_diag(&d);
+  check(d.seq == 1U, "the same verdict repeating is not re-captured");
+
+  fill_scan(5000U, 1U, 0U);
+  scan_age[90] = 500U;                                 /* guard bin 270 = -90 */
+  r = maze_guard_evaluate(&pose, 240.0f, 0.0f, scan_dist, scan_age, scan_ret, 154U);
+  check(r == (int32_t)LIDAR_GUARD_STOP_STALE, "diag: one stale bin -> STALE");
+  maze_guard_diag(&d);
+  check(d.seq == 2U && d.result == (int32_t)LIDAR_GUARD_STOP_STALE, "a changed reason is captured");
+  check(d.beam_deg == -90 && d.beam_age_ms == 500U, "STALE names the oldest bin (right side)");
+
+  fill_scan(5000U, 1U, 0U);
+  r = maze_guard_evaluate(&pose, 5000.0f, 0.0f, scan_dist, scan_age, scan_ret, 176U);
+  check(r == (int32_t)LIDAR_GUARD_ERR_ARGUMENT, "diag: absurd request -> ERR_ARGUMENT");
+  maze_guard_diag(&d);
+  check(d.seq == 3U && d.beam_deg == -999, "ERR_ARGUMENT has no bin");
+
+  /* Re-arming starts a new episode: the same reason is captured again. */
+  maze_guard_arm(1U);
+  (void)maze_guard_evaluate(&pose, 5000.0f, 0.0f, scan_dist, scan_age, scan_ret, 200U);
+  maze_guard_diag(&d);
+  check(d.seq == 4U, "a new run captures its first veto even if the reason is unchanged");
+  maze_guard_arm(0U);
+
+  /* Side walls: left 90 (sensor 270), right -90 (sensor 90), front 0. */
+  fill_scan(5000U, 1U, 0U);
+  scan_dist[270] = 300U;
+  scan_dist[90] = 400U;
+  scan_dist[0] = 600U;
+  scan_dist[275] = 200U;  scan_age[275] = 500U;        /* stale, closer: ignored */
+  scan_dist[265] = 120U;                               /* self-occlusion: ignored */
+  maze_side_ranges(scan_dist, scan_age, scan_ret, &sd);
+  check(sd.left_mm == 300U, "left wall = nearest fresh echo around +90");
+  check(sd.right_mm == 400U, "right wall = nearest fresh echo around -90");
+  check(sd.front_mm == 600U, "front = nearest fresh echo around 0");
+  fill_scan(0U, 0U, 0U);
+  maze_side_ranges(scan_dist, scan_age, scan_ret, &sd);
+  check(sd.left_mm == 0U && sd.right_mm == 0U && sd.front_mm == 0U, "no echo -> 0");
+}
+
 int main(void)
 {
   test_motion();
   test_guard();
+  test_guard_diag();
   test_ogm_window();
   test_field_lifecycle();
   test_continuous();

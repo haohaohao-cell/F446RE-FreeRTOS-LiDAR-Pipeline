@@ -185,6 +185,39 @@ static volatile float guard_req_w_dps;
 /* Set once per block while the guard is vetoing, so the planner is told once
  * instead of every 10 ms. */
 static uint8_t guard_block_reported;
+/* Last guard diagnostic printed (maze_guard_diag seq), PID task only. */
+static uint32_t guard_diag_seen;
+
+/* Nearest wall left / right / front (mm, 0 = no echo), refreshed by the LiDAR
+ * task (every block during a run, 10 Hz otherwise), read by the NAV frame. */
+static volatile uint16_t nav_wall_l_mm;
+static volatile uint16_t nav_wall_r_mm;
+static volatile uint16_t nav_wall_f_mm;
+static uint32_t          side_last_ms;
+
+/* One line, first veto or a changed reason (maze_guard_diag).  Integers only:
+ * this runs on the PID task's stack, and %f would pull in the float printf. */
+static void guard_print_diag(const maze_guard_diag_t *d, uint32_t verdict_age_ms)
+{
+  char beam[28];
+
+  if (d->beam_deg == -999)
+  {
+    (void)snprintf(beam, sizeof(beam), "no bin");
+  }
+  else
+  {
+    (void)snprintf(beam, sizeof(beam), "%+ddeg %umm %lums", (int)d->beam_deg,
+                   (unsigned)d->beam_mm, (unsigned long)d->beam_age_ms);
+  }
+  dbg_printf("[guard] why r%d age%lums | beam %s | req v%d w%d | meas v%d w%d | L%u R%u F%u\r\n",
+             (int)d->result,
+             (unsigned long)((verdict_age_ms > 99999U) ? 99999U : verdict_age_ms), beam,
+             (int)lroundf(d->req_v_mm_s), (int)lroundf(d->req_w_dps),
+             (int)lroundf(d->meas_v_mm_s), (int)lroundf(d->meas_w_dps),
+             (unsigned)d->sides.left_mm, (unsigned)d->sides.right_mm,
+             (unsigned)d->sides.front_mm);
+}
 
 /* Who armed the collision guard: 0 = nothing running, 1 = maze_run().
  *
@@ -913,6 +946,19 @@ static void pid_motor_task(void *argument)
           {
             guard_block_reported = 0U;
           }
+
+          /* Why: printed once per captured veto (first one of an episode, or a
+           * changed reason) - the capture itself is rate-limited by the guard. */
+          {
+            maze_guard_diag_t gd;
+
+            maze_guard_diag(&gd);
+            if ((gd.seq != 0U) && (gd.seq != guard_diag_seen))
+            {
+              guard_diag_seen = gd.seq;
+              guard_print_diag(&gd, g_age);
+            }
+          }
         }
 
         if (allowed != 0U)
@@ -1164,6 +1210,30 @@ static void lidar_task(void *argument)
                                     guard_dist, guard_age, guard_ret, HAL_GetTick());
           maze_note_guard_us(cyc_to_us(DWT->CYCCNT - t_guard));
         }
+
+        /* Left / right / front wall distance for the field log, from the same
+         * raw snapshot the guard used. */
+        {
+          maze_sides_t sd;
+
+          maze_side_ranges(guard_dist, guard_age, guard_ret, &sd);
+          nav_wall_l_mm = sd.left_mm;
+          nav_wall_r_mm = sd.right_mm;
+          nav_wall_f_mm = sd.front_mm;
+          side_last_ms = HAL_GetTick();
+        }
+      }
+      else if ((st == osOK) && ((HAL_GetTick() - side_last_ms) >= 100U))
+      {
+        /* Idle: still report the walls (10 Hz), e.g. while placing the car. */
+        maze_sides_t sd;
+
+        (void)lidar_get_scan_aged(guard_dist, guard_age, guard_ret);
+        maze_side_ranges(guard_dist, guard_age, guard_ret, &sd);
+        nav_wall_l_mm = sd.left_mm;
+        nav_wall_r_mm = sd.right_mm;
+        nav_wall_f_mm = sd.front_mm;
+        side_last_ms = HAL_GetTick();
       }
     }
 

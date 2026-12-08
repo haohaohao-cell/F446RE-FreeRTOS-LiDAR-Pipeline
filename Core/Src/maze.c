@@ -46,6 +46,12 @@ static uint8_t s_guard_cfg_ready;
 static volatile uint8_t s_guard_armed;
 static volatile uint32_t s_guard_value;
 static volatile uint32_t s_guard_stamp_ms;
+/* Veto diagnostics (maze_guard_diag): written by the LiDAR task inside
+ * maze_guard_evaluate(), read by the PID task.  seq is written last. */
+static lidar_guard_scan_t s_guard_probe;          /* bisection scratch, 3.2 KB */
+static int32_t            s_guard_prev = 0;       /* last verdict (capture on change) */
+static maze_guard_diag_t  s_guard_diag[2];
+static volatile uint32_t  s_guard_diag_seq;
 
 
 /* ========================================================================== */
@@ -257,6 +263,9 @@ void maze_init(void)
   memset(&s_maze, 0, sizeof(s_maze));
   memset(&s_stats, 0, sizeof(s_stats));
   s_stats.guard_result = (int32_t)LIDAR_GUARD_ALLOW;
+  memset(s_guard_diag, 0, sizeof(s_guard_diag));
+  s_guard_diag_seq = 0U;
+  s_guard_prev = (int32_t)LIDAR_GUARD_ALLOW;
 }
 
 maze_field_result_t maze_field_validate(const maze_field_t *cfg)
@@ -873,11 +882,164 @@ void maze_motion_from_rpm(int16_t rpm_l, int16_t rpm_r,
 void maze_guard_arm(uint8_t on)
 {
   s_guard_armed = (on != 0U) ? 1U : 0U;
+  s_guard_prev = (int32_t)LIDAR_GUARD_ALLOW;   /* a new run captures its first veto */
 }
 
 uint8_t maze_guard_armed(void)
 {
   return (s_guard_armed != 0U) ? 1U : 0U;
+}
+
+/* ---- field-log diagnostics (2026-12-08) ------------------------------------ */
+static uint16_t maze_side_min(const uint16_t *dist_mm, const uint32_t *age_ms,
+                              const uint8_t *has_return, int32_t centre_deg,
+                              int32_t half_deg)
+{
+  int32_t a;
+  uint16_t best = 0U;
+
+  for (a = centre_deg - half_deg; a <= centre_deg + half_deg; a++)
+  {
+    /* guard bin (CCW, 0 = forward) -> sensor bin: the same mirror as below */
+    uint32_t gun = (uint32_t)(((a % 360) + 360) % 360);
+    uint32_t i = (MAZE_LIDAR_CW != 0) ? ((LIDAR_GUARD_BINS - gun) % LIDAR_GUARD_BINS) : gun;
+
+    if ((has_return[i] != 0U) && (dist_mm[i] != 0U) &&
+        ((float)dist_mm[i] >= MAZE_SELF_RANGE_MM) &&
+        (age_ms[i] <= (uint32_t)MAZE_GUARD_SCAN_AGE_MS) &&
+        ((best == 0U) || (dist_mm[i] < best)))
+    {
+      best = dist_mm[i];
+    }
+  }
+  return best;
+}
+
+void maze_side_ranges(const uint16_t *dist_mm, const uint32_t *age_ms,
+                      const uint8_t *has_return, maze_sides_t *out)
+{
+  if (out == NULL)
+  {
+    return;
+  }
+  out->left_mm = 0U;
+  out->right_mm = 0U;
+  out->front_mm = 0U;
+  if ((dist_mm == NULL) || (age_ms == NULL) || (has_return == NULL))
+  {
+    return;
+  }
+  out->left_mm = maze_side_min(dist_mm, age_ms, has_return, 90, MAZE_SIDE_HALF_DEG);
+  out->right_mm = maze_side_min(dist_mm, age_ms, has_return, -90, MAZE_SIDE_HALF_DEG);
+  out->front_mm = maze_side_min(dist_mm, age_ms, has_return, 0, MAZE_FRONT_HALF_DEG);
+}
+
+/* Which bin made lidar_guard_evaluate() return `want`?  The component tests
+ * every bin on its own (a HIT inside the envelope is OBSTACLE whatever the
+ * other bins hold), so the property "this subset still gives `want`" splits
+ * cleanly: keep one half of the bins, neutralise the rest (CLEAR at the
+ * assumed free range, fresh), re-evaluate, recurse into the half that still
+ * reproduces it.  ~9 calls, only on a capture.  Returns the guard bin or -1. */
+static int32_t maze_guard_find_bin(int32_t want, const lidar_guard_motion_t *m)
+{
+  uint32_t lo = 0U;
+  uint32_t hi = LIDAR_GUARD_BINS;
+  uint32_t i;
+
+  if (want == (int32_t)LIDAR_GUARD_STOP_STALE)
+  {
+    int32_t  oldest = -1;
+    uint32_t age = 0U;
+
+    for (i = 0U; i < LIDAR_GUARD_BINS; i++)
+    {
+      if ((s_guard_scan.age_ms[i] > s_guard_cfg.max_age_ms) &&
+          (s_guard_scan.age_ms[i] >= age))
+      {
+        age = s_guard_scan.age_ms[i];
+        oldest = (int32_t)i;
+      }
+    }
+    return oldest;
+  }
+  if ((want != (int32_t)LIDAR_GUARD_STOP_OBSTACLE) &&
+      (want != (int32_t)LIDAR_GUARD_STOP_COVERAGE))
+  {
+    return -1;   /* ERR_ARGUMENT: the motion, not a bin */
+  }
+  while ((hi - lo) > 1U)
+  {
+    uint32_t mid = lo + ((hi - lo) / 2U);
+
+    for (i = 0U; i < LIDAR_GUARD_BINS; i++)
+    {
+      if ((i >= lo) && (i < mid))
+      {
+        s_guard_probe.state[i] = s_guard_scan.state[i];
+        s_guard_probe.range_mm[i] = s_guard_scan.range_mm[i];
+        s_guard_probe.age_ms[i] = s_guard_scan.age_ms[i];
+      }
+      else
+      {
+        s_guard_probe.state[i] = (uint8_t)LIDAR_GUARD_CLEAR;
+        s_guard_probe.range_mm[i] = MAZE_NORETURN_FREE_MM;
+        s_guard_probe.age_ms[i] = 0U;
+      }
+    }
+    if ((int32_t)lidar_guard_evaluate(&s_guard_cfg, &s_guard_probe, m) == want)
+    {
+      hi = mid;
+    }
+    else
+    {
+      lo = mid;
+    }
+  }
+  return (int32_t)lo;
+}
+
+static void maze_guard_capture(int32_t result, const lidar_guard_motion_t *m,
+                               const uint16_t *dist_mm, const uint32_t *age_ms,
+                               const uint8_t *has_return, uint32_t now_ms)
+{
+  maze_guard_diag_t d;
+  int32_t bin = maze_guard_find_bin(result, m);
+
+  (void)memset(&d, 0, sizeof(d));
+  d.t_ms = now_ms;
+  d.result = result;
+  d.beam_deg = -999;
+  if (bin >= 0)
+  {
+    d.beam_deg = (int16_t)((bin > 180) ? (bin - 360) : bin);
+    d.beam_mm = (uint16_t)((s_guard_scan.range_mm[bin] > 65535.0f) ? 65535.0f
+                                                                     : s_guard_scan.range_mm[bin]);
+    d.beam_age_ms = s_guard_scan.age_ms[bin];
+  }
+  d.req_v_mm_s = m->requested_linear_mm_s;
+  d.req_w_dps = m->requested_angular_deg_s;
+  d.meas_v_mm_s = m->measured_linear_mm_s;
+  d.meas_w_dps = m->measured_angular_deg_s;
+  maze_side_ranges(dist_mm, age_ms, has_return, &d.sides);
+  d.seq = s_guard_diag_seq + 1U;
+  /* Double buffer: the reader (PID task, higher priority) can preempt this
+   * task but never the reverse, so writing the buffer it is NOT reading and
+   * then flipping seq gives it a consistent copy without a lock. */
+  s_guard_diag[d.seq & 1U] = d;
+  s_guard_diag_seq = d.seq;      /* published last */
+}
+
+void maze_guard_diag(maze_guard_diag_t *out)
+{
+  uint32_t seq;
+
+  if (out == NULL)
+  {
+    return;
+  }
+  seq = s_guard_diag_seq;
+  *out = s_guard_diag[seq & 1U];
+  out->seq = seq;
 }
 
 int32_t maze_guard_evaluate(const pose_t *pose, float req_v_mm_s,
@@ -969,6 +1131,15 @@ int32_t maze_guard_evaluate(const pose_t *pose, float req_v_mm_s,
   motion.requested_angular_deg_s = req_w_dps;
 
   result = (int32_t)lidar_guard_evaluate(&s_guard_cfg, &s_guard_scan, &motion);
+
+  /* First veto of an episode, or the reason changed: record why, BEFORE the
+   * verdict is published, so the PID task that acts on it finds the matching
+   * snapshot.  Repeats of the same verdict every ~22 ms are not re-captured. */
+  if ((result != (int32_t)LIDAR_GUARD_ALLOW) && (result != s_guard_prev))
+  {
+    maze_guard_capture(result, &motion, dist_mm, age_ms, has_return, now_ms);
+  }
+  s_guard_prev = result;
 
   s_stats.guard_checks++;
   if (result != (int32_t)LIDAR_GUARD_ALLOW)
