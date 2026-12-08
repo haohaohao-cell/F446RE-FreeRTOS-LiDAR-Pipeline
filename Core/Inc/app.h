@@ -7,6 +7,10 @@
  * Called from main() before the scheduler is started. */
 void app_init(void);
 
+/* Fault-context recording for the next warm boot. No RTOS or UART calls. */
+void app_record_hard_fault(void);
+void app_record_stack_overflow(const char *task_name);
+
 /* Blocking, polling UART transmit on USART2 (debug console).
  * Only ever called from task context.
  *

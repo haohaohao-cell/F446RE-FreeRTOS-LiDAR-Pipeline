@@ -43,10 +43,10 @@ static double now_us(void)
 
 int main(void)
 {
-  flood_nav_config_t cfg; ogm_config_t oc; uint8_t clipped; pose_t p;
+  maze_field_t cfg; ogm_config_t oc; uint8_t clipped; pose_t p;
   memset(&cfg, 0, sizeof(cfg));
-  cfg.cols = 5; cfg.rows = 5; cfg.cell_mm = 700; cfg.lookahead_mm = 700;
-  cfg.start.col = 1; cfg.start.row = 5; cfg.goal.col = 5; cfg.goal.row = 1; cfg.initial_heading = FLOOD_NAV_NORTH;
+  cfg.cols = 5; cfg.rows = 5; cfg.cell_mm = 700; 
+  cfg.start.col = 1; cfg.start.row = 5; cfg.goal.col = 5; cfg.goal.row = 1; cfg.initial_heading = MAZE_NORTH;
   add(-350,-350,3150,-350); add(-350,3150,3150,3150); add(-350,-350,-350,3150); add(3150,-350,3150,3150);
   for (int r = 1; r <= 5; r++) for (int c = 1; c <= 5; c++) {
     float cx = (c-1)*700.f, cy = (5-r)*700.f;
@@ -61,7 +61,6 @@ int main(void)
     for (int b = 0; b < 360; b++) { float d = cast(p.x_mm, p.y_mm, (p.heading_deg - b) * 0.0174533f);
       sa[b] = 0; if (d < 4000) { sd[b] = (uint16_t)d; sr[b] = 1; } else { sd[b] = 0; sr[b] = 0; } }
     ogm_update(&p, sd, sa, sr, 0); ogm_update(&p, sd, sa, sr, 0);
-    (void)maze_observe_scan(&p, sd, sa, sr);   /* edge map -> sticky walls get painted */
   }
   p.x_mm = 1400; p.y_mm = 0;   /* mid corridor */
 
@@ -77,8 +76,8 @@ int main(void)
   path_point_t h[16]; uint16_t hn; maze_cont_info_t info;
   maze_cont_reset();
   t = now_us(); for (int i = 0; i < N; i++) maze_plan_continuous(&p, h, 16, &hn, &info); double t_all = (now_us()-t)/N;
-  printf("A*: %u turn pts, %u expanded | path %d pts, %u los pts, %u arcs | sticky walls %lu, painted %u\n",
-         n, st.expanded, nn, ps.los_points, ps.arcs, (unsigned long)maze_sticky_walls(), info.walls_painted);
+  printf("A*: %u turn pts, %u expanded | path %d pts, %u los pts, %u arcs\n",
+         n, st.expanded, nn, ps.los_points, ps.arcs);
   printf("grid_from_ogm %8.0f us\nastar_plan    %8.0f us\npsm_build     %8.0f us\npsm_cost      %8.0f us\nwhole plan    %8.0f us\n",
          t_grid, t_astar, t_build, t_cost, t_all);
   return 0;

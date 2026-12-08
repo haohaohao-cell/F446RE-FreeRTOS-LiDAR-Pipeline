@@ -90,21 +90,6 @@ static void menu_step_cell(ui_config_t *c, uint8_t is_goal, int8_t step)
   }
 }
 
-/* Two presets, so both directions toggle.  From CUSTOM the next preset is
- * MAZE5, because that is the field the project runs on. */
-static void menu_preset_step(menu_t *m, int8_t step)
-{
-  uint8_t next;
-
-  (void)step;
-  next = (m->cfg.preset == (uint8_t)UI_PRESET_MAZE5)
-         ? (uint8_t)UI_PRESET_CROSS3
-         : (uint8_t)UI_PRESET_MAZE5;
-
-  ui_config_preset(&m->cfg, next);
-  menu_touch(m, 1U);
-}
-
 void menu_init(menu_t *m, const ui_config_t *cfg)
 {
   if (m == NULL)
@@ -135,8 +120,9 @@ static void menu_change(menu_t *m, int8_t step)
   switch ((menu_item_t)m->item)
   {
     case MENU_ITEM_PRESET:
-      menu_preset_step(m, step);
-      return;   /* the preset carries its own label + touch */
+      ui_config_preset(c, UI_PRESET_MAZE5);
+      menu_touch(m, 1U);
+      return;
 
     case MENU_ITEM_COLS:
       c->cols = (uint8_t)((int)c->cols + step);

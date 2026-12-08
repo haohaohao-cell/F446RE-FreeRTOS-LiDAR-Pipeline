@@ -227,12 +227,7 @@ function updateDom() {
                   (t.goal[0] !== S.goal.col || t.goal[1] !== S.goal.row)) ? t.goal : null;
     $("goalpend").textContent = pend ? `待开始 ${pend[0]},${pend[1]}` : "";
   }
-  $("legs").textContent = S.maze.legs;
-  $("edges").textContent = S.maze.edges;
   const nav = S.nav || {};
-  const pl = nav.planner || ((S.maze.state || "").slice(-1));
-  const plName = { C: "C · 连续 A* + 平滑", F: "F · flood_nav 逐段", A: "A · A* 逐段" }[pl] || "—";
-  $("planner").textContent = plName;
   updateNav(nav);
   updateLog();
 
@@ -254,18 +249,12 @@ function updateDom() {
   $("bench").checked = !!S.bench;
   document.querySelectorAll(".ctrl-grid .btn, .seg-btn").forEach((b) => { b.disabled = !S.bench; });
   $("btn-stop").disabled = false;           // stop always works
-  // Choosing a task is local only (nothing is sent), so it is never disabled.
-  document.querySelectorAll(".mode-btn").forEach((b) => { b.disabled = false; });
   $("bypass").hidden = !S.bypass;
   $("btn-guard-on").classList.toggle("on", !S.bypass);
   $("btn-guard-off").classList.toggle("on", !!S.bypass);
-  document.querySelectorAll("#planner-seg .seg-btn").forEach((b) => {
-    const letter = { 2: "C", 0: "F", 1: "A" }[b.dataset.p];
-    b.classList.toggle("on", letter === pl);
-  });
   const hint = $("benchhint");
   hint.textContent = S.bench
-    ? "台架控制开启 · PC 会发 Z/M/S/U/N（正式计时跑请关闭）"
+    ? "台架控制开启 · PC 会发 Z/M/S/U（正式计时跑请关闭）"
     : "台架控制关闭 · 只读遥测（停车按钮始终可用）";
   hint.className = "hint" + (S.bench ? " on" : "");
 }
@@ -352,36 +341,23 @@ $("bench").addEventListener("change", async (e) => {
   await post("/api/bench", { on: e.target.checked });
 });
 
-// ONE place starts motion: the Start button, which runs the task selected in
-// "设置".  Choosing a task or editing a cell / coordinate sends nothing.
-let mode = "maze";
-
-function readTask(m) {
-  m = m || mode;
+function readTask(mode = "maze") {
   const goal = [Number($("gc").value), Number($("gr").value)];
   const start = [Number($("sc").value), Number($("sr").value)];
-  const x = Number($("tx").value), y = Number($("ty").value);
   const cellOk = (c) => c.every((v) => Number.isInteger(v) && v >= 1 && v <= 5);
-  if (m === "go") {
-    if (!Number.isInteger(x) || !Number.isInteger(y) || Math.abs(x) > 5000 || Math.abs(y) > 5000) {
-      return { err: "坐标必须是整数毫米，范围 ±5000" };
-    }
-    return { mode: m, goal, start, x, y, text: `前往坐标 G ${x} ${y}（不避障）` };
-  }
   if (!cellOk(goal) || !cellOk(start)) return { err: "格号必须是 1..5 的整数" };
-  if (m === "return") {
-    return { mode: m, goal, start, text: `返程 → 起点 (${start[0]},${start[1]})，保留地图` };
+  if (mode === "return") {
+    return { mode, goal, start, text: `返程 → 起点 (${start[0]},${start[1]})，保留地图` };
   }
-  return { mode: m, goal, start, text: `清零位姿 + 迷宫 → 终点 (${goal[0]},${goal[1]})` };
+  return { mode, goal, start, text: `清零位姿 + 迷宫 → 终点 (${goal[0]},${goal[1]})` };
 }
 
 function refreshTask() {
   const t = readTask();
   const r = readTask("return");
   $("taskhint").textContent = t.err ? `将执行：参数有误 · ${t.err}` : `将执行：${t.text}`;
-  $("btn-start").textContent = { maze: "开始：迷宫", go: "开始：坐标 G" }[mode];
+  $("btn-start").textContent = "开始：迷宫";
   $("btn-return").textContent = r.err ? "返程（保留地图）" : `返程 → (${r.start[0]},${r.start[1]})`;
-  document.querySelectorAll(".mode-btn").forEach((b) => b.classList.toggle("on", b.dataset.m === mode));
   if (S) { updateDom(); draw(); }   // pending goal: task card + map, at once
 }
 
@@ -393,8 +369,7 @@ async function cmd(action, extra) {
 $("btn-start").addEventListener("click", () => {
   const t = readTask();
   if (t.err) { alert(t.err); return; }
-  if (mode === "go" && !confirm(`${t.text}？\nG 不避障，确认路线上没有障碍。`)) return;
-  cmd("start", { mode: t.mode, goal: t.goal, start: t.start, x: t.x, y: t.y });
+  cmd("start", { mode: t.mode, goal: t.goal, start: t.start });
 });
 $("btn-stop").addEventListener("click", () => cmd("stop"));
 $("btn-return").addEventListener("click", () => {
@@ -406,18 +381,13 @@ $("btn-zero").addEventListener("click", () => {
   if (!confirm("清零位姿会同时清掉地图（返程需要的地图也没了）。继续？")) return;
   cmd("zero");
 });
-document.querySelectorAll(".mode-btn").forEach((b) =>
-  b.addEventListener("click", () => { mode = b.dataset.m; refreshTask(); }));
-["sc", "sr", "gc", "gr", "tx", "ty"].forEach((id) => $(id).addEventListener("input", refreshTask));
+["sc", "sr", "gc", "gr"].forEach((id) => $(id).addEventListener("input", refreshTask));
 refreshTask();
 $("btn-guard-on").addEventListener("click", () => cmd("bypass_off"));
 $("btn-guard-off").addEventListener("click", () => {
   if (!confirm("旁路防撞门？旁路时车不会为障碍停车。")) return;
   cmd("bypass_on");
 });
-document.querySelectorAll("#planner-seg .seg-btn").forEach((b) =>
-  b.addEventListener("click", () => cmd("planner", { planner: Number(b.dataset.p) })));
-
 ["ly-ogm", "ly-scan", "ly-trail", "ly-plan", "ly-robot"].forEach((id) =>
   $(id).addEventListener("change", draw));
 

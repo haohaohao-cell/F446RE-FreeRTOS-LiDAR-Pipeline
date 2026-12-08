@@ -253,12 +253,18 @@ void log_bt_mirror(const char *buf, uint16_t len)
 {
   uint16_t i;
   uint16_t free_bytes;
+  BaseType_t scheduler_state;
 
   if ((buf == NULL) || (len == 0U))
   {
     return;
   }
-  taskENTER_CRITICAL();
+  scheduler_state = xTaskGetSchedulerState();
+  /* The boot banner runs before the port has started task critical sections. */
+  if (scheduler_state != taskSCHEDULER_NOT_STARTED)
+  {
+    taskENTER_CRITICAL();
+  }
   free_bytes = (uint16_t)((bt_tail - bt_head - 1U) & LOG_BT_RING_MASK);
   if (len > free_bytes)
   {
@@ -272,7 +278,10 @@ void log_bt_mirror(const char *buf, uint16_t len)
       bt_head = (uint16_t)((bt_head + 1U) & LOG_BT_RING_MASK);
     }
   }
-  taskEXIT_CRITICAL();
+  if (scheduler_state != taskSCHEDULER_NOT_STARTED)
+  {
+    taskEXIT_CRITICAL();
+  }
 }
 
 uint16_t log_bt_take(char *dst, uint16_t max)

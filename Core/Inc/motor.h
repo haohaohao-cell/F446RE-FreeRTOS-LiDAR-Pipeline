@@ -46,10 +46,8 @@ typedef struct
 
 typedef struct
 {
-  int16_t  target_limit;      /* |target| clamp, RPM-ish units            */
+  int16_t  target_limit;      /* |target| clamp in RPM                     */
   int16_t  ramp_step;         /* per 10 ms cycle, same units              */
-  float    left_scale;        /* mechanical trim, left wheel              */
-  float    right_scale;       /* mechanical trim, right wheel             */
   int16_t  left_pwm_limit;    /* |PWM| clamp in CCR counts                */
   int16_t  right_pwm_limit;
   int16_t  requested_l;

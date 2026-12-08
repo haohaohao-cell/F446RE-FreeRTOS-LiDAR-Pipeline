@@ -269,7 +269,7 @@ try {
 
     if ($r2.NoMovement) {
         Write-Host 'leg 2: the car never moved.' -ForegroundColor Red
-        Write-Host '  check COM8: "[maze] map: ... carried over" and any "[guard] veto" / "no route" line' -ForegroundColor Yellow
+        Write-Host '  check COM8: "[maze] OGM: carried over" and any "[guard] veto" / "no route" line' -ForegroundColor Yellow
         $sp.Write("S`n")
         exit 4
     }
@@ -303,8 +303,8 @@ try {
     Write-Host ("  telemetry: {0} + {1} frames, CRC errors {2} + {3}" -f $r1.Frames, $r2.Frames, $r1.BadCrc, $r2.BadCrc) -ForegroundColor DarkGray
     Write-Host ''
     Write-Host '  Cross-check COM8 (USB) - the two headers must read:' -ForegroundColor Yellow
-    Write-Host '    leg 1: [maze] map: N edges starts empty (new field or pose zeroed)' -ForegroundColor DarkGray
-    Write-Host '    leg 2: [maze] map: N edges carried over from the previous run'      -ForegroundColor DarkGray
+    Write-Host '    leg 1: [maze] OGM: starts empty' -ForegroundColor DarkGray
+    Write-Host '    leg 2: [maze] OGM: carried over'      -ForegroundColor DarkGray
     Write-Host '  If leg 2 says "starts empty", the map did not survive and this was' -ForegroundColor Yellow
     Write-Host '  two independent trips, not a round trip.'                          -ForegroundColor Yellow
 }

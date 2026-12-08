@@ -84,7 +84,7 @@ class State:
         self.last_trail = 0.0
         self.mcu: dict[str, str] = {}
         self.events: deque[str] = deque(maxlen=8)
-        self.maze = {"state": "-", "goal": "5,1", "legs": 0, "edges": 0}
+        self.maze = {"state": "-", "goal": "5,1"}
         self.goal_cell = (5, 1)
         self.start_cell = (1, 5)
         self.bench = False
@@ -145,11 +145,12 @@ class State:
     def on_event_line(self, line: str) -> None:
         """Run timing + event list, from either the USB or the Bluetooth log.
         Caller holds self.lock."""
-        if line.startswith("[maze] run"):
+        if line.startswith("[maze] run ") and not line.startswith(("[maze] run stopped", "[maze] run failed")):
             self.run_start = time.time()
             self.run_done = None
         elif (line.startswith("[maze] goal") or line.startswith("[maze] summary") or
-              line.startswith("[maze] run stopped") or line.startswith("[maze] giving up") or
+              line.startswith("[maze] run stopped") or line.startswith("[maze] run failed") or
+              line.startswith("[maze] interrupted") or line.startswith("[maze] giving up") or
               line.startswith("[maze] no route")):
             if self.run_start is not None and self.run_done is None:
                 self.run_done = time.time()
@@ -356,11 +357,10 @@ class McuReader(threading.Thread):
             # bypassed; expose it so the page can show a red warning.
             s.mcu["bypass"] = "1" if " BP" in line else "0"
         elif line.startswith("[1s] P:"):
-            m = re.search(r"MZ: (\S+) (\d+),(\d+) l(\d+) e(\d+)", line)
+            m = re.search(r"MZ: (\S+) (\d+),(\d+)", line)
             if m:
                 with s.lock:
-                    s.maze = {"state": m.group(1), "goal": f"{m.group(2)},{m.group(3)}",
-                              "legs": int(m.group(4)), "edges": int(m.group(5))}
+                    s.maze = {"state": m.group(1), "goal": f"{m.group(2)},{m.group(3)}"}
         elif line.startswith("["):
             # Event lines: when the Bluetooth NAV log is live it already carries
             # these, so only use the USB copy when no NAV frames arrive.
@@ -449,13 +449,7 @@ class Handler(BaseHTTPRequestHandler):
         except (TypeError, ValueError, IndexError):
             self._send(400, b'{"error":"bad cell"}', "application/json")
             return
-        planner = body.get("planner", None)
-        # ONE ENTRY POINT FOR MOTION.  Only "start" may emit M or G; which one
-        # is chosen by body["mode"] (maze / return / go).  The old stand-alone
-        # actions "goal" (M c r), "return" and "go" made the car drive the
-        # moment a goal was sent, which is easy to trigger by accident; they
-        # are refused now so no other page or script can bypass the Start
-        # button either.
+        # Start and return share the M command.
         mode = str(body.get("mode", "maze"))
         start_cmds = None
         if action == "start":
@@ -466,22 +460,11 @@ class Handler(BaseHTTPRequestHandler):
                 start_cmds = [("Z", 0.25), ("Z", 0.7), (f"M {g}", 0.0)]
             elif mode == "return":
                 start_cmds = [(f"M {st}", 0.0)]
-            elif mode == "go":
-                try:
-                    gx = int(body.get("x"))
-                    gy = int(body.get("y"))
-                except (TypeError, ValueError):
-                    self._send(400, b'{"error":"x/y must be integers (mm)"}', "application/json")
-                    return
-                if abs(gx) > 5000 or abs(gy) > 5000:
-                    self._send(400, b'{"error":"|x|,|y| <= 5000 mm"}', "application/json")
-                    return
-                start_cmds = [(f"G {gx} {gy}", 0.0)]
             else:
-                self._send(400, b'{"error":"mode must be maze/return/go"}', "application/json")
+                self._send(400, b'{"error":"mode must be maze/return"}', "application/json")
                 return
         if action in ("goal", "return", "go"):
-            self._send(400, b'{"error":"motion only via action=start (mode maze/return/go)"}',
+            self._send(400, b'{"error":"motion only via action=start (mode maze/return)"}',
                        "application/json")
             return
         cmds = {
@@ -493,11 +476,6 @@ class Handler(BaseHTTPRequestHandler):
             "bypass_off": [("U 0", 0.0)],
             "bypass": [("U 0" if (s.nav.get("bypass") or s.tel.bypass) else "U 1", 0.0)],
         }.get(action)
-        if action == "planner":
-            if planner not in (0, 1, 2):
-                self._send(400, b'{"error":"planner must be 0/1/2"}', "application/json")
-                return
-            cmds = [(f"N {planner}", 0.0)]
         if cmds is None:
             self._send(400, b'{"error":"unknown action"}', "application/json")
             return

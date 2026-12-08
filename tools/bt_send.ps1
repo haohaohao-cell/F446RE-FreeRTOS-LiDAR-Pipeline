@@ -17,7 +17,6 @@
 # asks for anyway.
 #
 # Usage (or use bt_send.cmd):
-#     tools\bt_send.ps1 "G 0 1400"      drive to (0, 1400) mm
 #     tools\bt_send.ps1 "S"             stop and clear the path
 #     tools\bt_send.ps1 "P"             query (no reply yet - see NEXT_SESSION 8)
 #

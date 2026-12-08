@@ -40,6 +40,78 @@ static void dwt_init(void)
   DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
 }
 
+#define BOOT_FAULT_MAGIC 0x4641554CU
+
+enum { BOOT_HARD_FAULT = 1U, BOOT_STACK_OVERFLOW };
+
+typedef struct
+{
+  uint32_t magic;
+  uint32_t kind;
+  uint32_t cfsr;
+  uint32_t hfsr;
+  char task[16];
+} boot_fault_t;
+
+static volatile boot_fault_t retained_fault __attribute__((section(".noinit")));
+
+static void record_fault(uint32_t kind, const char *task_name)
+{
+  unsigned i = 0U;
+
+  retained_fault.magic = 0U;
+  retained_fault.kind = kind;
+  retained_fault.cfsr = SCB->CFSR;
+  retained_fault.hfsr = SCB->HFSR;
+  if (task_name != NULL)
+  {
+    while ((i < sizeof(retained_fault.task) - 1U) && (task_name[i] != '\0'))
+    {
+      retained_fault.task[i] = task_name[i];
+      i++;
+    }
+  }
+  retained_fault.task[i] = '\0';
+  __DMB();
+  retained_fault.magic = BOOT_FAULT_MAGIC;
+  __DSB();
+}
+
+void app_record_hard_fault(void)
+{
+  record_fault(BOOT_HARD_FAULT, NULL);
+}
+
+void app_record_stack_overflow(const char *task_name)
+{
+  record_fault(BOOT_STACK_OVERFLOW, task_name);
+}
+
+static void log_boot_reset(uint32_t csr, const boot_fault_t *fault)
+{
+  dbg_printf("[reset] CSR=%08lX%s%s%s%s%s%s%s\r\n", (unsigned long)csr,
+             (csr & RCC_CSR_PORRSTF) ? " POR" : "",
+             (csr & RCC_CSR_BORRSTF) ? " BOR" : "",
+             (csr & RCC_CSR_PINRSTF) ? " PIN" : "",
+             (csr & RCC_CSR_SFTRSTF) ? " SW" : "",
+             (csr & RCC_CSR_IWDGRSTF) ? " IWDG" : "",
+             (csr & RCC_CSR_WWDGRSTF) ? " WWDG" : "",
+             (csr & RCC_CSR_LPWRRSTF) ? " LPWR" : "");
+  if ((fault->magic == BOOT_FAULT_MAGIC) &&
+      ((csr & (RCC_CSR_PORRSTF | RCC_CSR_BORRSTF)) == 0U))
+  {
+    if (fault->kind == BOOT_HARD_FAULT)
+    {
+      dbg_printf("[reset] HardFault CFSR=%08lX HFSR=%08lX\r\n",
+                 (unsigned long)fault->cfsr, (unsigned long)fault->hfsr);
+    }
+    else if (fault->kind == BOOT_STACK_OVERFLOW)
+    {
+      dbg_printf("[reset] stack overflow task=%.15s\r\n", fault->task);
+    }
+  }
+}
+
 /* ========================================================================== */
 /* debug console                                                              */
 /* ========================================================================== */
@@ -97,6 +169,10 @@ void dbg_printf(const char *fmt, ...)
     /* Boot: single-threaded, and a blocking transmit is the only way to keep
      * the banner in order before any task exists. */
     (void)HAL_UART_Transmit(&huart2, (uint8_t *)buf, (uint16_t)n, 100U);
+    if (strncmp(buf, "[reset]", 7U) == 0)
+    {
+      log_bt_mirror(buf, (uint16_t)n);
+    }
   }
 }
 
@@ -218,8 +294,12 @@ void app_init(void)
   uint8_t cfg_from_flash = 0U;
   tim_cal_result_t cal_motor;
   tim_cal_result_t cal_fast;
+  uint32_t reset_csr = RCC->CSR;
+  boot_fault_t boot_fault = retained_fault;
 
-  dwt_init();          /* must be first: everything below times itself with DWT */
+  __HAL_RCC_CLEAR_RESET_FLAGS();
+  retained_fault.magic = 0U;
+  dwt_init();
 
   /* Motor and encoder hardware first: motor_init() starts with both H-bridge
    * inputs low and 0 % duty, so the car cannot move while the rest boots. */
@@ -236,6 +316,7 @@ void app_init(void)
   /* Console transport (USART2 TX DMA).  Must precede the first dbg_printf that
    * wants to be non-blocking; the boot banner still uses the blocking path. */
   log_status = log_init();
+  log_boot_reset(reset_csr, &boot_fault);
 
   /* Telemetry first: its autobaud probe reconfigures UART5, which would throw
    * away the DMA reception that bt_rx_init() installs.  Order matters. */
@@ -354,7 +435,7 @@ void app_init(void)
    *   - that the watchdog is not enabled yet.
    * Kept ASCII on purpose: a captured log goes through cmd.exe and the PC tools,
    * where non-ASCII text turns into mojibake on a non-UTF-8 code page. */
-  dbg_printf("note: WD=0 (IWDG off, TBD on HW); wheel dia/track TBD on HW\r\n");
+  dbg_printf("note: IWDG starts with PID task; wheel dia/track TBD on HW\r\n");
 
   /* TIM6 last: it is the 10 ms cadence, and every tick released before the
    * scheduler starts is one credit the IMU task can never consume (they would

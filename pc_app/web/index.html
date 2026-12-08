@@ -66,8 +66,6 @@
       </div>
       <div class="task-meta">
         <span>目标 <b id="goalcell">5,1</b> <i id="goalpend" class="pend"></i></span>
-        <span>腿 <b id="legs">0</b></span>
-        <span>已知边 <b id="edges">0</b></span>
       </div>
     </section>
 
@@ -85,12 +83,6 @@
         <button class="btn" id="btn-zero" disabled>清零位姿 Z</button>
       </div>
       <div class="hint" id="taskhint">将执行：—</div>
-      <div class="seg" id="planner-seg">
-        <span class="seg-label">规划器</span>
-        <button class="seg-btn" data-p="2" disabled>C 连续</button>
-        <button class="seg-btn" data-p="0" disabled>F flood_nav</button>
-        <button class="seg-btn" data-p="1" disabled>A A* 逐段</button>
-      </div>
       <div class="seg" id="bypass-seg">
         <span class="seg-label">防撞门</span>
         <button class="seg-btn" id="btn-guard-on" disabled>启用</button>
@@ -119,21 +111,12 @@
 
     <section class="card">
       <div class="card-head"><h2>设置（只选任务，不会让车动）</h2></div>
-      <div class="seg" id="mode-seg">
-        <span class="seg-label">任务</span>
-        <button class="seg-btn mode-btn on" data-m="maze">迷宫 → 终点（先清零）</button>
-        <button class="seg-btn mode-btn" data-m="go">前往坐标 G</button>
-      </div>
       <div class="fields">
         <label>起点 <input id="sc" value="1"><input id="sr" value="5"></label>
         <label>终点 <input id="gc" value="5"><input id="gr" value="1"></label>
       </div>
-      <div class="fields">
-        <label>坐标 mm x <input id="tx" value="0" class="wide"> y <input id="ty" value="700" class="wide"></label>
-      </div>
-      <div class="hint">选好任务和参数后，到"控制"里点<b>开始</b>才会发命令（"返程"按钮直接回到上面的起点格，保留地图）。坐标以最近一次清零 Z 的位置为原点：x 向右，y 向前（车头方向）。G 走"先直后横"的 L 形，不避障。</div>
+      <div class="hint">开始会清零位姿和地图。返程会保留地图并驶向设置的起点格。</div>
       <div class="kv"><span>速度</span><b>240 mm/s</b></div>
-      <div class="kv"><span>规划器</span><b id="planner">—</b></div>
       <div class="kv"><span>场地图</span><b>5 × 5 · 700 mm</b></div>
     </section>
 

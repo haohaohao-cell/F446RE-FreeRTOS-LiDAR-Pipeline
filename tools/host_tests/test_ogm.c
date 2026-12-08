@@ -24,6 +24,7 @@
 #include <string.h>
 
 #include "ogm.h"
+#include "sensor_filter.h"
 
 static int failures;
 static int checks;
@@ -237,32 +238,32 @@ static void test_single_ray(void)
   check(ogm_logodds(40U, 45U) == OGM_L_MIN, "free space saturates at -4.0");
   check(ogm_logodds(40U, 51U) == 0, "an untouched cell stays at 0");
 
-  /* One no-echo ray: free to the assumed range, no occupied endpoint. */
+  /* No echo provides no evidence anywhere along the ray. */
   ogm_init();
   window_default(&cfg);
   (void)ogm_begin(&cfg);
   scan_clear(dist, age, has);
-  dist[0] = 0U;
   age[0] = 0U;
-  has[0] = 0U;
   p = pose_at(1000.0f, 500.0f, 90.0f);
   ogm_update(&p, dist, age, has, 0U);
-  ogm_update(&p, dist, age, has, 0U);
-  check(cell_is(&w, 20, 60, OGM_FREE), "no echo frees up to the assumed range");
-  check(cell_is(&w, 20, 79, OGM_FREE), "no echo reaches the window edge");
-  {
-    int r;
-    int occupied = 0;
+  check(ogm_logodds(20U, 60U) == 0, "no echo leaves space unknown");
+  check(ogm_version() == 0U, "no echo adds no map evidence");
 
-    for (r = 0; r < (int)OGM_MAX_ROWS; r++)
-    {
-      if (ogm_cell_state(20U, (uint16_t)r) == OGM_OCCUPIED)
-      {
-        occupied++;
-      }
-    }
-    check(occupied == 0, "no echo marks no endpoint occupied");
-  }
+  /* A rejected return must leave the existing wall and cells behind it alone. */
+  ogm_init();
+  window_default(&cfg);
+  (void)ogm_begin(&cfg);
+  scan_clear(dist, age, has);
+  scan_ray(dist, age, has, 0U, 500U);
+  p = pose_at(2000.0f, 2000.0f, 90.0f);
+  ogm_update(&p, dist, age, has, 0U);
+  dist[0] = 0U;
+  has[0] = SCAN_DISCARDED;
+  ogm_update(&p, dist, age, has, 0U);
+  ogm_get_stats(&st);
+  check(st.skipped_invalid == 1U, "discarded returns are counted");
+  check(ogm_logodds(40U, 50U) == OGM_L_OCC, "discarded return leaves wall unchanged");
+  check(ogm_logodds(40U, 51U) == 0, "discarded return does not free space behind wall");
 
   /* Own body: a 100 mm return is dropped, not painted. */
   ogm_init();
@@ -338,6 +339,7 @@ static void test_thresholds(void)
   ogm_update(&p, dist, age, has, 0U);
   check(cell_is(&w, 40, 50, OGM_OCCUPIED), "one hit is already occupied (p>=0.65)");
   check(ogm_logodds(40U, 50U) == OGM_L_OCC, "one hit adds exactly +0.85");
+  check(ogm_logodds(40U, 49U) == 0, "the approach cell beside a hit stays unchanged");
 
   /* One free traversal: -8 -> p = 0.40, still NOT free (needs -13). */
   check(cell_is(&w, 40, 45, OGM_UNKNOWN), "one free traversal is not yet free");
@@ -345,8 +347,7 @@ static void test_thresholds(void)
   ogm_update(&p, dist, age, has, 0U);
   check(cell_is(&w, 40, 45, OGM_FREE), "two free traversals are free");
 
-  /* A hit cell that is then traversed twice drops out of "occupied" again:
-   * the map is evidence, not a one-way switch. */
+  /* Five clear traversals leave two previous hits unknown. Six confirm free. */
   scan_clear(dist, age, has);
   {
     /* Put the robot on the other side of (40,50) so the ray crosses it, but
@@ -366,8 +367,10 @@ static void test_thresholds(void)
         ogm_update(&q, d2, a2, h2, 0U);
       }
     }
+    check(cell_is(&w, 40, 50, OGM_UNKNOWN), "five traversals do not clear two hits");
+    ogm_update(&q, d2, a2, h2, 0U);
   }
-  check(ogm_logodds(40U, 50U) <= 0, "free evidence can soften an old hit");
+  check(cell_is(&w, 40, 50, OGM_FREE), "six clear traversals confirm an opening after two hits");
 
   /* Thresholds are not magic numbers: compare against the probability that
    * the log-odds value represents. */
@@ -571,6 +574,7 @@ static void test_box_room(void)
 static void test_sliced(void)
 {
   ogm_config_t cfg;
+  ogm_stats_t  stats;
   pose_t       p;
   uint16_t     dist[BINS];
   uint32_t     age[BINS];
@@ -608,7 +612,7 @@ static void test_sliced(void)
   (void)ogm_begin(&cfg);
   for (b = 0; b < 4; b++)
   {
-    ogm_update_sliced(&p, dist, age, has, 0U, (uint8_t)b, 4U);
+    ogm_update_sliced(&p, dist, age, has, 100U, (uint8_t)b, 4U);
   }
   for (r = 0; r < (int)OGM_MAX_ROWS; r++)
   {
@@ -621,12 +625,25 @@ static void test_sliced(void)
     }
   }
   check(same == 1, "four 90-ray slices equal one 360-ray update");
+  ogm_get_stats(&stats);
+  check(stats.rays == 360U, "one sweep contributes 360 rays");
+  for (b = 0; b < (int)BINS; b++)
+  {
+    age[b] = 50U;
+  }
+  ogm_update_sliced(&p, dist, age, has, 150U, 0U, 4U);
+  ogm_get_stats(&stats);
+  check(stats.rays == 360U, "the same rolling bins at a later tick are deduplicated");
+  ogm_update_sliced(&p, dist, age, has, 151U, 0U, 4U);
+  ogm_get_stats(&stats);
+  check(stats.rays == 450U, "a new timestamp contributes fresh evidence");
+  age[0] = 0U;
 
   /* A slice index beyond the slice count wraps instead of reading out of range. */
   ogm_init();
   window_default(&cfg);
   (void)ogm_begin(&cfg);
-  ogm_update_sliced(&p, dist, age, has, 0U, 9U, 4U);
+  ogm_update_sliced(&p, dist, age, has, 100U, 9U, 4U);
   check(ogm_version() != 0U, "an out-of-range slice number wraps and still updates");
 }
 

@@ -101,7 +101,7 @@ static int bt_parse_int(const char **pp, int32_t *out)
   while (bt_is_digit(*p) != 0)
   {
     /* Saturate instead of overflowing: sign and magnitude are preserved well
-     * past NAV_MAX_MM, which is all the range check needs. */
+     * past BT_MAZE_MAX_CELL, which is all the range check needs. */
     if (value < 100000000)
     {
       value = (value * 10) + (int32_t)(*p - '0');
@@ -156,63 +156,12 @@ int bt_parse_line(const char *line, cmd_msg_t *out)
 
   switch (cmd)
   {
-    case 'G':
-    {
-      int32_t x = 0;
-      int32_t y = 0;
-      int st;
-
-      bt_skip_spaces(&p);
-      st = bt_parse_int(&p, &x);
-      if (st != BT_OK)
-      {
-        return st;              /* missing or malformed x */
-      }
-
-      if (bt_is_space(*p) == 0)
-      {
-        return BT_ERR_SYNTAX;   /* missing second parameter */
-      }
-      bt_skip_spaces(&p);
-
-      st = bt_parse_int(&p, &y);
-      if (st != BT_OK)
-      {
-        return st;              /* missing or malformed y */
-      }
-
-      if (bt_at_end(p) == 0)
-      {
-        return BT_ERR_SYNTAX;   /* trailing junk */
-      }
-
-      /* Range is checked after the whole line parses, so "G 99999 abc" is a
-       * syntax error while "G 99999 0" is a range error - the two are reported
-       * as what they are instead of depending on token order. */
-      if ((x > NAV_MAX_MM) || (x < -NAV_MAX_MM) ||
-          (y > NAV_MAX_MM) || (y < -NAV_MAX_MM))
-      {
-        return BT_ERR_RANGE;
-      }
-
-      out->type = (uint8_t)CMD_TYPE_GO;
-      out->reserved = 0U;
-      out->x_mm = (int16_t)x;
-      out->y_mm = (int16_t)y;
-      out->reserved2 = 0U;
-      return BT_OK;
-    }
-
     case 'S':
       if (bt_at_end(p) == 0)
       {
         return BT_ERR_SYNTAX;
       }
-      out->type = (uint8_t)CMD_TYPE_STOP;
-      out->reserved = 0U;
-      out->x_mm = 0;
-      out->y_mm = 0;
-      out->reserved2 = 0U;
+      *out = (cmd_msg_t){.type = CMD_TYPE_STOP};
       return BT_OK;
 
     case 'M':
@@ -329,31 +278,6 @@ int bt_parse_line(const char *line, cmd_msg_t *out)
       out->reserved = 0U;
       out->x_mm = val;
       out->y_mm = explicit_set;
-      out->reserved2 = 0U;
-      return BT_OK;
-    }
-
-    case 'N':
-    {
-      /* "N <mode>": planner mode, 0 = flood_nav legs, 1 = A* legs,
-       * 2 = continuous (maze.h MAZE_PLANNER_*).  Applies to the next run. */
-      int32_t v = 0;
-      int st;
-
-      bt_skip_spaces(&p);
-      st = bt_parse_int(&p, &v);
-      if ((st != BT_OK) || (bt_at_end(p) == 0))
-      {
-        return BT_ERR_SYNTAX;
-      }
-      if ((v < 0) || (v > 2))
-      {
-        return BT_ERR_RANGE;
-      }
-      out->type = (uint8_t)CMD_TYPE_PLANNER;
-      out->reserved = 0U;
-      out->x_mm = (int16_t)v;
-      out->y_mm = 0;
       out->reserved2 = 0U;
       return BT_OK;
     }

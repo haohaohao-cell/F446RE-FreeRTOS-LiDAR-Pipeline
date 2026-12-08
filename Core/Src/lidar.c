@@ -550,14 +550,14 @@ void lidar_get_scan(uint16_t *dist_mm, uint8_t *quality)
   memcpy(quality, scan_qual, sizeof(scan_qual));
 }
 
-void lidar_get_scan_aged(uint16_t *dist_mm, uint32_t *age_ms, uint8_t *have_return)
+uint32_t lidar_get_scan_aged(uint16_t *dist_mm, uint32_t *age_ms, uint8_t *have_return)
 {
   uint32_t now = HAL_GetTick();
   uint16_t i;
 
   if ((dist_mm == NULL) || (age_ms == NULL) || (have_return == NULL))
   {
-    return;
+    return now;
   }
 
   memcpy(dist_mm, scan_dist, sizeof(scan_dist));
@@ -572,6 +572,7 @@ void lidar_get_scan_aged(uint16_t *dist_mm, uint32_t *age_ms, uint8_t *have_retu
      * STALE instead of treating the empty map as a clear field. */
     age_ms[i] = (stamp == 0U) ? 0xFFFFFFFFU : (uint32_t)(now - stamp);
   }
+  return now;
 }
 
 /* Quality is a separate, optional copy: the collision guard has no use for it,

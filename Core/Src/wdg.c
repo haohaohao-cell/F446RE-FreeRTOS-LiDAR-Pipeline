@@ -20,7 +20,7 @@ static volatile uint32_t s_checked;     /* bits of tasks seen this round   */
 static volatile uint32_t s_round_start; /* ms when the current round began */
 static volatile uint8_t  s_started;
 static volatile uint8_t  s_long_stall;
-static uint32_t          s_feeds;
+static volatile uint32_t s_feeds;
 
 /* ---- hardware access ------------------------------------------------------- */
 #ifdef WDG_HOST_TEST
