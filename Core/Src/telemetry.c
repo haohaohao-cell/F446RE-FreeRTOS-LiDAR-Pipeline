@@ -360,7 +360,8 @@ int telemetry_send_nav(const telemetry_nav_t *n, const char *log, uint8_t log_le
     log_len = (uint8_t)TELEMETRY_NAV_LOG_MAX;
   }
 
-  pos = frame_start(TELEMETRY_NAV, (uint16_t)(TELEMETRY_NAV_FIXED + 1U + log_len));
+  pos = frame_start(TELEMETRY_NAV, (uint16_t)(TELEMETRY_NAV_FIXED + 1U + log_len +
+                                              TELEMETRY_NAV_EXT_LEN));
   put32(&tx_buf[pos], n->t_ms);            pos += 4U;
   put16(&tx_buf[pos], (uint16_t)n->x_mm);  pos += 2U;
   put16(&tx_buf[pos], (uint16_t)n->y_mm);  pos += 2U;
@@ -392,6 +393,15 @@ int telemetry_send_nav(const telemetry_nav_t *n, const char *log, uint8_t log_le
   {
     tx_buf[pos++] = (uint8_t)log[i];
   }
+  /* extension v1, after the text (telemetry.h) */
+  tx_buf[pos++] = (uint8_t)TELEMETRY_NAV_EXT_VER;
+  put16(&tx_buf[pos], n->wall_l_mm);    pos += 2U;
+  put16(&tx_buf[pos], n->wall_r_mm);    pos += 2U;
+  put16(&tx_buf[pos], n->wall_f_mm);    pos += 2U;
+  put32(&tx_buf[pos], n->ogm_version);  pos += 4U;
+  put16(&tx_buf[pos], n->ogm_known);    pos += 2U;
+  put16(&tx_buf[pos], n->ogm_occ);      pos += 2U;
+  tx_buf[pos++] = n->why;
 
   pos = frame_finish(pos);
   return frame_send(pos);

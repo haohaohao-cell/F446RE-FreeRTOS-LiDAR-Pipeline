@@ -25,7 +25,14 @@
  *   i8  guard result (lidar_guard_result_t)
  *   u16 plan_us, plan_us_max, gyro_sat (count), windup (count), pivot_holds
  *   u8  q_path depth, goal_col, goal_row, speed_scale_pct
- *   u8  log_len, then log_len bytes of ASCII (whole lines, '\n' separated) */
+ *   u8  log_len, then log_len bytes of ASCII (whole lines, '\n' separated)
+ *   -- extension v1 (2026-12-08), AFTER the log text so older decoders, which
+ *      slice exactly log_len bytes, ignore it (TELEMETRY_NAV_EXT_LEN bytes):
+ *   u8  ext version (1)
+ *   u16 wall_l_mm, wall_r_mm, wall_f_mm (nearest echo left/right/front, 0 = none)
+ *   u32 ogm_version (OGM integrations so far; 0 = empty map)
+ *   u16 ogm_known, ogm_occ (cells; refreshed ~2 Hz)
+ *   u8  no-route reason of the last plan (maze_why_t, 0 = ok) */
 typedef struct
 {
   uint32_t t_ms;
@@ -54,10 +61,20 @@ typedef struct
   uint8_t  goal_col;
   uint8_t  goal_row;
   uint8_t  scale_pct;
+  /* extension v1 */
+  uint16_t wall_l_mm;
+  uint16_t wall_r_mm;
+  uint16_t wall_f_mm;
+  uint32_t ogm_version;
+  uint16_t ogm_known;
+  uint16_t ogm_occ;
+  uint8_t  why;
 } telemetry_nav_t;
 
 #define TELEMETRY_NAV_FIXED   46U
 #define TELEMETRY_NAV_LOG_MAX 200U
+#define TELEMETRY_NAV_EXT_VER 1U
+#define TELEMETRY_NAV_EXT_LEN 16U
 
 int telemetry_send_nav(const telemetry_nav_t *n, const char *log, uint8_t log_len);
 

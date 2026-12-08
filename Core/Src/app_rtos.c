@@ -194,6 +194,8 @@ static volatile uint16_t nav_wall_l_mm;
 static volatile uint16_t nav_wall_r_mm;
 static volatile uint16_t nav_wall_f_mm;
 static uint32_t          side_last_ms;
+/* maze_why_t of the latest continuous plan (PathGen writes, NAV frame reads). */
+static volatile uint8_t  nav_last_why;
 
 /* One line, first veto or a changed reason (maze_guard_diag).  Integers only:
  * this runs on the PID task's stack, and %f would pull in the float printf. */
@@ -1427,6 +1429,7 @@ static void maze_run_continuous(void)
     /* 3. Plan, measured.  This is the number B7 asks for (A* < 20 ms). */
     t0 = DWT->CYCCNT;
     r = maze_plan_continuous(&pose, maze_pts, (uint16_t)MAZE_CONT_HORIZON, &n, &info);
+    nav_last_why = info.why;   /* NAV frame: reason of the latest plan */
     us = cyc_to_us(DWT->CYCCNT - t0);
     cont_plan_us_last = us;
     if (us > cont_plan_us_max)
@@ -2129,6 +2132,26 @@ static void bt_tx_task(void *argument)
       nv.goal_col = mzs.goal_col;
       nv.goal_row = mzs.goal_row;
       nv.scale_pct = (uint8_t)cont_scale_pct;
+
+      /* Extension v1: walls, map, last no-route reason.  The OGM counts walk
+       * every cell, so they are refreshed every 5th frame (~2 Hz). */
+      {
+        static uint8_t ogm_div;
+
+        nv.wall_l_mm = nav_wall_l_mm;
+        nv.wall_r_mm = nav_wall_r_mm;
+        nv.wall_f_mm = nav_wall_f_mm;
+        nv.ogm_version = ogm_version();
+        if ((ogm_div++ % 5U) == 0U)
+        {
+          ogm_stats_t os;
+
+          ogm_get_stats(&os);
+          nv.ogm_known = (uint16_t)((os.known > 65535U) ? 65535U : os.known);
+          nv.ogm_occ = (uint16_t)((os.occupied > 65535U) ? 65535U : os.occupied);
+        }
+        nv.why = nav_last_why;
+      }
 
       /* Take log text only if the frame will actually go out, so a busy UART
        * never eats a line. */

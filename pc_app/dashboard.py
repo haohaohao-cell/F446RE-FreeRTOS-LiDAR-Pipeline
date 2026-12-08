@@ -51,6 +51,11 @@ TYPE_NAV = 0x03
 # NAV payload (Core/Inc/telemetry.h): u32, 12 x i16, 4 x u8/i8, 5 x u16, 4 x u8
 NAV_FMT = "<I12hBBBb5H4B"
 NAV_FIXED = struct.calcsize(NAV_FMT)   # 46
+# Extension v1 after the log text: ver, wall L/R/F mm, OGM version, known, occ, why
+NAV_EXT_FMT = "<B3HI2HB"
+NAV_EXT_LEN = struct.calcsize(NAV_EXT_FMT)   # 16 = TELEMETRY_NAV_EXT_LEN
+WHY_NAMES = ("ok", "map_empty", "pose_invalid", "start_blocked", "search_no_path",
+             "path_rejected", "outside", "grid_error")   # maze_why_t order
 N_POINTS = 360
 BAUD = 115200
 
@@ -184,10 +189,17 @@ class Telemetry:
         d["heading_wheels"] = bool(fl & 0x04)
         d["guard_armed"] = bool(fl & 0x08)
         d["run"] = bool(fl & 0x10)
+        n = payload[NAV_FIXED]
+        # Extension v1 (telemetry.h, 2026-12-08), after the log text; absent in
+        # frames from older firmware, which simply leaves the keys out.
+        ext = NAV_FIXED + 1 + n
+        if len(payload) >= ext + NAV_EXT_LEN and payload[ext] >= 1:
+            (_, d["wall_l"], d["wall_r"], d["wall_f"], d["ogm_ver"], d["ogm_known"],
+             d["ogm_occ"], why) = struct.unpack_from(NAV_EXT_FMT, payload, ext)
+            d["why"] = WHY_NAMES[why] if why < len(WHY_NAMES) else str(why)
         self.nav = d
         self.nav_frames += 1
         self.new_nav = True
-        n = payload[NAV_FIXED]
         if n:
             text = payload[NAV_FIXED + 1:NAV_FIXED + 1 + n].decode("ascii", "replace")
             self._log_buf += text
@@ -335,6 +347,9 @@ class SimSource:
                           ord("R"), ord("C"), 0x10, 0,
                           1800, 4200, 0, 3, 1, 12, 5, 1, 100)
         payload = nav + bytes((len(log),)) + log
+        wl = 300 + int(80 * math.sin(t))
+        payload += struct.pack(NAV_EXT_FMT, 1, wl, 650 - wl, 900, self.n, 4000 + self.n % 900,
+                               300, 0)
         x = TYPE_NAV ^ (len(payload) & 0xFF) ^ ((len(payload) >> 8) & 0xFF)
         for byte in payload:
             x ^= byte

@@ -54,7 +54,9 @@ LOG_ROOT = ROOT / "test_logs"
 NAV_CSV_KEYS = ("t_ms", "x", "y", "h", "gz", "v", "w", "tgt_l", "tgt_r", "fb_l", "fb_r",
                 "pwm_l", "pwm_r", "state", "planner", "flags", "guard", "plan_us",
                 "plan_us_max", "gyro_sat", "windup", "pivot_holds", "q_path",
-                "goal_col", "goal_row", "scale_pct")
+                "goal_col", "goal_row", "scale_pct",
+                # extension v1 (2026-12-08): walls, map, last no-route reason
+                "wall_l", "wall_r", "wall_f", "ogm_ver", "ogm_known", "ogm_occ", "why")
 BAUD = 115200
 OGM_MIN = -1000
 OGM_RES = 50

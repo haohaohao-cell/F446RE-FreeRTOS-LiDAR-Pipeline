@@ -292,6 +292,18 @@ function updateNav(n) {
   set("d-q", `${n.q_path} / ${n.scale_pct}%`, n.scale_pct < 100);
   set("d-guard", `${n.bypass ? "旁路" : (n.guard_armed ? "已布防" : "未布防")} · 结果 ${n.guard}`, n.bypass);
   set("d-vw", `${n.v} mm/s · ${n.w.toFixed(1)} °/s`);
+  if (n.wall_l !== undefined) {
+    const mm = (v) => (v ? `${v}` : "—");
+    const near = (v) => v && v < 200;
+    set("d-wall", `${mm(n.wall_l)} / ${mm(n.wall_r)} / ${mm(n.wall_f)} mm`,
+        near(n.wall_l) || near(n.wall_r) || near(n.wall_f));
+    set("d-ogm", `v${n.ogm_ver} · ${n.ogm_known} / ${n.ogm_occ}`, n.run && n.ogm_ver === 0);
+    const WHY = { ok: "正常", map_empty: "地图还空", pose_invalid: "位姿无效", start_blocked: "起点被堵",
+                  search_no_path: "A* 无路", path_rejected: "路径被拒", outside: "出界", grid_error: "栅格错误" };
+    set("d-why", WHY[n.why] || n.why, n.why && n.why !== "ok");
+  } else {
+    ["d-wall", "d-ogm", "d-why"].forEach((id) => set(id, "固件未带（旧版本）"));
+  }
 }
 
 let lastLogLen = -1, lastLogTail = "";
@@ -302,7 +314,7 @@ function updateLog() {
   if (lines.length !== lastLogLen || tail !== lastLogTail) {
     lastLogLen = lines.length; lastLogTail = tail;
     const esc = (t) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;");
-    const cls = (t) => /veto|refused|no route|fail|giving up|never|timeout|BYPASS ON|error/i.test(t) ? "w"
+    const cls = (t) => /veto|why r|refused|no route|fail|giving up|never|timeout|BYPASS ON|error|watchdog|wd verdict/i.test(t) ? "w"
       : /goal .*reached|DONE|finished/i.test(t) ? "g" : /\[cont\]|\[plan\]/.test(t) ? "c" : "";
     const el = $("btlog");
     el.innerHTML = lines.length
