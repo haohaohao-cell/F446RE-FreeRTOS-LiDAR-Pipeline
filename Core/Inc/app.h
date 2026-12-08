@@ -10,6 +10,13 @@ void app_init(void);
 /* Fault-context recording for the next warm boot. No RTOS or UART calls. */
 void app_record_hard_fault(void);
 void app_record_stack_overflow(const char *task_name);
+/* Watchdog starvation (2026-12-08): called by the PID task while some monitored
+ * task has not checked in for longer than WDG_WARN_MS.  missing = wdg_missing()
+ * bits, age_ms = how long the round has been open.  If the IWDG then resets the
+ * board, the boot log names the task(s) that stalled.  Cleared again by
+ * app_clear_wdg_starve() once the watchdog is fed. */
+void app_record_wdg_starve(uint32_t missing, uint32_t age_ms);
+void app_clear_wdg_starve(void);
 
 /* Blocking, polling UART transmit on USART2 (debug console).
  * Only ever called from task context.

@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "path.h"
+#include "angle_wrap.h"
 #include "bt_protocol.h"   /* BT_SPEED_MIN/MAX_MM_S must match path.h */
 
 static int failures;
@@ -323,6 +324,34 @@ static void test_runtime_speed(void)
   (void)path_set_v_max(PATH_V_MAX_MM_S);
 }
 
+/* Bounded angle wrap (angle_wrap.h, 2026-12-08): the old while loops never
+ * ended for these inputs; the new ones must return at once, and leave every
+ * in-range value bit-for-bit unchanged. */
+static void test_angle_wrap(void)
+{
+  const float in_range[] = { 0.0f, 179.9f, -179.9f, 180.0f, 90.5f, -45.25f };
+  unsigned i;
+
+  for (i = 0U; i < sizeof(in_range) / sizeof(in_range[0]); i++)
+  {
+    check(angle_wrap180_oc(in_range[i]) == in_range[i], "in-range value unchanged (oc)");
+    check(angle_wrap180_cc(in_range[i]) == in_range[i], "in-range value unchanged (cc)");
+  }
+  check(angle_wrap180_oc(-180.0f) == 180.0f, "oc: -180 maps to 180");
+  check(angle_wrap180_cc(-180.0f) == -180.0f, "cc: -180 stays");
+  check(fabsf(angle_wrap180_oc(181.0f) - -179.0f) < 1e-4f, "181 -> -179");
+  check(fabsf(angle_wrap180_oc(-181.0f) - 179.0f) < 1e-4f, "-181 -> 179");
+  check(fabsf(angle_wrap180_oc(720.0f + 30.0f) - 30.0f) < 1e-3f, "750 -> 30");
+  check(fabsf(angle_wrap180_oc(540.0f) - 180.0f) < 1e-4f, "540 -> 180 (oc boundary)");
+  {
+    float big = angle_wrap180_oc(1.0e10f);       /* old loop: never ends */
+    check((big > -180.0f) && (big <= 180.0f), "1e10 returns inside the range");
+  }
+  check(angle_wrap180_oc(1.0f / 0.0f) == 0.0f, "+inf returns 0, no hang");
+  check(angle_wrap180_cc(-1.0f / 0.0f) == 0.0f, "-inf returns 0, no hang");
+  check(angle_wrap180_oc(0.0f / 0.0f) == 0.0f, "NaN returns 0");
+}
+
 int main(void)
 {
   test_generate();
@@ -330,6 +359,7 @@ int main(void)
   test_arrive();
   test_track();
   test_runtime_speed();
+  test_angle_wrap();
 
   printf("\n%d checks, %d failures\n", checks, failures);
   return failures ? 1 : 0;

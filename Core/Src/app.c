@@ -42,7 +42,7 @@ static void dwt_init(void)
 
 #define BOOT_FAULT_MAGIC 0x4641554CU
 
-enum { BOOT_HARD_FAULT = 1U, BOOT_STACK_OVERFLOW };
+enum { BOOT_HARD_FAULT = 1U, BOOT_STACK_OVERFLOW, BOOT_WDG_STARVE };
 
 typedef struct
 {
@@ -87,6 +87,33 @@ void app_record_stack_overflow(const char *task_name)
   record_fault(BOOT_STACK_OVERFLOW, task_name);
 }
 
+/* Never overwrites a HardFault / stack-overflow record (those are final). */
+void app_record_wdg_starve(uint32_t missing, uint32_t age_ms)
+{
+  if ((retained_fault.magic == BOOT_FAULT_MAGIC) &&
+      (retained_fault.kind != (uint32_t)BOOT_WDG_STARVE))
+  {
+    return;
+  }
+  retained_fault.magic = 0U;
+  retained_fault.kind = BOOT_WDG_STARVE;
+  retained_fault.cfsr = missing;     /* reused fields: mask and age */
+  retained_fault.hfsr = age_ms;
+  retained_fault.task[0] = '\0';
+  __DMB();
+  retained_fault.magic = BOOT_FAULT_MAGIC;
+  __DSB();
+}
+
+void app_clear_wdg_starve(void)
+{
+  if ((retained_fault.magic == BOOT_FAULT_MAGIC) &&
+      (retained_fault.kind == (uint32_t)BOOT_WDG_STARVE))
+  {
+    retained_fault.magic = 0U;
+  }
+}
+
 static void log_boot_reset(uint32_t csr, const boot_fault_t *fault)
 {
   dbg_printf("[reset] CSR=%08lX%s%s%s%s%s%s%s\r\n", (unsigned long)csr,
@@ -97,6 +124,39 @@ static void log_boot_reset(uint32_t csr, const boot_fault_t *fault)
              (csr & RCC_CSR_IWDGRSTF) ? " IWDG" : "",
              (csr & RCC_CSR_WWDGRSTF) ? " WWDG" : "",
              (csr & RCC_CSR_LPWRRSTF) ? " LPWR" : "");
+  if ((csr & RCC_CSR_IWDGRSTF) != 0U)
+  {
+    if ((fault->magic == BOOT_FAULT_MAGIC) && (fault->kind == BOOT_WDG_STARVE))
+    {
+      /* Bit order = wdg_task_t in wdg.h. */
+      static const char *const names[] = { "pose", "imu", "lidar", "btRx", "btTx", "oled" };
+      char list[48];
+      unsigned i;
+      size_t len = 0U;
+
+      list[0] = '\0';
+      for (i = 0U; i < (sizeof(names) / sizeof(names[0])); i++)
+      {
+        if ((fault->cfsr & (1UL << i)) != 0U)
+        {
+          len += (size_t)snprintf(&list[len], sizeof(list) - len, "%s%s",
+                                  (len != 0U) ? "," : "", names[i]);
+          if (len >= sizeof(list))
+          {
+            break;
+          }
+        }
+      }
+      dbg_printf("[reset] watchdog: no check-in from %s for %lu ms\r\n",
+                 (list[0] != '\0') ? list : "?", (unsigned long)fault->hfsr);
+    }
+    else
+    {
+      /* The PID task could not even record: the whole CPU stopped (an ISR or
+       * a critical section that never ended), or the PID task itself hung. */
+      dbg_printf("[reset] watchdog: no record - PID task / whole CPU stopped\r\n");
+    }
+  }
   if ((fault->magic == BOOT_FAULT_MAGIC) &&
       ((csr & (RCC_CSR_PORRSTF | RCC_CSR_BORRSTF)) == 0U))
   {

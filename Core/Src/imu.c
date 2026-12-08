@@ -50,6 +50,7 @@
 #include "board_pins.h"
 #include "i2c_bus.h"
 #include "sensor_filter.h"
+#include "angle_wrap.h"
 
 #include <string.h>
 
@@ -358,14 +359,7 @@ int imu_sample_once(void)
     heading_deg += gyro_filter_step(&s_gf, gzr, IMU_GYRO_SENS, s_wheels_still, dt) * dt;
     bias_gz = s_gf.bias_dps;
   }
-  while (heading_deg > 180.0f)
-  {
-    heading_deg -= 360.0f;
-  }
-  while (heading_deg < -180.0f)
-  {
-    heading_deg += 360.0f;
-  }
+  heading_deg = angle_wrap180_cc(heading_deg);   /* bounded; was a while loop */
 
   if (stats.samples == 0U)
   {

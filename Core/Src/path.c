@@ -59,6 +59,7 @@
  * -------------------------------------------------------------------------- */
 
 #include "path.h"
+#include "angle_wrap.h"
 #include "board_pins.h"
 
 #include <math.h>
@@ -96,18 +97,11 @@ static float path_abs(float v)
   return (v < 0.0f) ? -v : v;
 }
 
-/* Wrap an angle to (-180, 180]. */
+/* Wrap an angle to (-180, 180].  Constant time (angle_wrap.h): the old while
+ * loops never ended for an inf or astronomically large input. */
 static float wrap180(float deg)
 {
-  while (deg > 180.0f)
-  {
-    deg -= 360.0f;
-  }
-  while (deg <= -180.0f)
-  {
-    deg += 360.0f;
-  }
-  return deg;
+  return angle_wrap180_oc(deg);
 }
 
 int path_generate_line(int16_t x0, int16_t y0, int16_t x1, int16_t y1,

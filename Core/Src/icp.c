@@ -18,6 +18,7 @@
  * -------------------------------------------------------------------------- */
 
 #include "icp.h"
+#include "angle_wrap.h"
 
 #include <math.h>
 #include <string.h>
@@ -327,14 +328,7 @@ icp_status_t icp_match(const icp_point_t *ref, uint16_t ref_n,
     out->rmse_mm = (active != 0U) ? sqrtf(best_sum / (float)active) : 0.0f;
   }
 
-  while (total_th > 3.14159265f)
-  {
-    total_th -= 6.28318531f;
-  }
-  while (total_th < -3.14159265f)
-  {
-    total_th += 6.28318531f;
-  }
+  total_th = angle_wrap180_cc(total_th * 57.2957795f) / 57.2957795f;
   out->dx_mm = total_x;
   out->dy_mm = total_y;
   out->dtheta_deg = total_th * 57.2957795f;
@@ -404,14 +398,7 @@ icp_fuse_t icp_fuse_pose(const icp_pose_t *odom, const icp_pose_t *icp,
   out->x_mm = odom->x_mm + (ICP_ALPHA * dx);
   out->y_mm = odom->y_mm + (ICP_ALPHA * dy);
   out->theta_deg = odom->theta_deg + (ICP_ALPHA * icp_angle_diff_deg(icp->theta_deg, odom->theta_deg));
-  while (out->theta_deg > 180.0f)
-  {
-    out->theta_deg -= 360.0f;
-  }
-  while (out->theta_deg <= -180.0f)
-  {
-    out->theta_deg += 360.0f;
-  }
+  out->theta_deg = angle_wrap180_oc(out->theta_deg);
   return ICP_FUSE_BLEND;
 }
 
@@ -675,6 +662,19 @@ static icp_status_t icp_match_p2l(const icp_point_t *cur, uint16_t cur_n,
           (a13 * ((a12 * b3) - (b2 * a13)))) / det;
     dth = ((a11 * ((a22 * b3) - (b2 * a23))) - (a12 * ((a12 * b3) - (b2 * a13))) +
            (b1 * ((a12 * a23) - (a22 * a13)))) / det;
+    /* 2026-12-08: a nearly singular system (one wall + a few cross points, a
+     * scan smeared by a turn) passes the det gate above and can return a huge
+     * step.  Unchecked, that rotation reached an angle-wrap loop that never ends
+     * (the likely cause of the 12-08 IWDG reset).  One Gauss-Newton step larger
+     * than the whole allowed correction is a divergence, not a fit: refuse. */
+    if (!isfinite(dx) || !isfinite(dy) || !isfinite(dth) ||
+        (fabsf(dx) > ICP_MAX_CORR_MM) || (fabsf(dy) > ICP_MAX_CORR_MM) ||
+        (fabsf(dth * 57.2957795f) > ICP_MAX_CORR_DEG))
+    {
+      out->used = used;
+      out->status = (uint8_t)ICP_REJECT_CORR;
+      return ICP_REJECT_CORR;
+    }
     /* compose: p -> R(dth) (R p + t) + d */
     {
       float cd = cosf(dth);
@@ -699,6 +699,14 @@ static icp_status_t icp_match_p2l(const icp_point_t *cur, uint16_t cur_n,
   out->dtheta_deg = th;
   out->used = used;
   out->rmse_mm = sqrtf(sse / (float)used);
+  /* The sum of eight bounded steps can still wander: the total must stay a
+   * correction of the seed, never a new pose from nowhere. */
+  if (!isfinite(tx) || !isfinite(ty) || !isfinite(th) ||
+      (fabsf(icp_angle_diff_deg(th, sth)) > ICP_MAX_CORR_DEG))
+  {
+    out->status = (uint8_t)ICP_REJECT_CORR;
+    return ICP_REJECT_CORR;
+  }
   out->status = (uint8_t)ICP_OK;
   return ICP_OK;
 }
@@ -769,9 +777,7 @@ icp_fuse_t icp_track_step(const uint16_t *dist_mm, const uint32_t *age_ms,
       icp_rot(s_trk_ref_pose.theta_deg - 90.0f, r.dx_mm, r.dy_mm, &wx, &wy);
       icp_pose.x_mm = s_trk_ref_pose.x_mm + wx;
       icp_pose.y_mm = s_trk_ref_pose.y_mm + wy;
-      icp_pose.theta_deg = s_trk_ref_pose.theta_deg + r.dtheta_deg;
-      while (icp_pose.theta_deg > 180.0f)   { icp_pose.theta_deg -= 360.0f; }
-      while (icp_pose.theta_deg <= -180.0f) { icp_pose.theta_deg += 360.0f; }
+      icp_pose.theta_deg = angle_wrap180_oc(s_trk_ref_pose.theta_deg + r.dtheta_deg);
 
       /* What ICP says the odometry got wrong over this one interval. */
       s_trk.last_dx_mm = icp_pose.x_mm - odom->x_mm;

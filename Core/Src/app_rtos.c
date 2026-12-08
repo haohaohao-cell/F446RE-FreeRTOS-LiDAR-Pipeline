@@ -69,6 +69,7 @@
 #include "i2c_bus.h"
 #include "pose.h"
 #include "path.h"
+#include "angle_wrap.h"
 #include "maze.h"
 #include "ogm.h"
 #include "astar.h"
@@ -636,9 +637,7 @@ static uint8_t brake_test_step(uint32_t now_ms)
       float yaw = p.heading_deg - brk_p0.heading_deg;
       uint32_t t = now_ms - brk_t0;
 
-      while (yaw > 180.0f)  { yaw -= 360.0f; }
-      while (yaw < -180.0f) { yaw += 360.0f; }
-      yaw = fabsf(yaw);
+      yaw = fabsf(angle_wrap180_cc(yaw));
       if (brk_kind == 1U)
       {
         float v0 = fabsf(brk_p0.v_mm_s);
@@ -981,7 +980,20 @@ static void pid_motor_task(void *argument)
      * be wired back in once it has been validated on its own. */
 
     /* REFACTOR A4: feed the IWDG only if every monitored task checked in. */
-    (void)wdg_service(osKernelGetTickCount());
+    {
+      uint32_t wd_now = osKernelGetTickCount();
+
+      if (wdg_service(wd_now) != 0U)
+      {
+        app_clear_wdg_starve();
+      }
+      else if (wdg_round_age_ms(wd_now) > WDG_WARN_MS)
+      {
+        /* Someone is starving: keep the record current, so if the IWDG fires
+         * the next boot names who stopped checking in (12-08 field reset). */
+        app_record_wdg_starve(wdg_missing(), wdg_round_age_ms(wd_now));
+      }
+    }
 
     timing_end(APP_TIMING_PID_MOTOR);
     osDelayUntil(tick);

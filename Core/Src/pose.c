@@ -34,6 +34,7 @@
 #include "board_pins.h"
 #include "encoder.h"
 #include "imu.h"
+#include "angle_wrap.h"
 
 #include <math.h>
 #include <string.h>
@@ -147,8 +148,7 @@ void pose_update(uint32_t period_ms)
     s_pose.y_mm += s_corr_y;
     s_pose.heading_deg += s_corr_th;
     s_head_off_deg += s_corr_th;
-    while (s_head_off_deg > 180.0f)  { s_head_off_deg -= 360.0f; }
-    while (s_head_off_deg < -180.0f) { s_head_off_deg += 360.0f; }
+    s_head_off_deg = angle_wrap180_cc(s_head_off_deg);   /* bounded: inside the lock */
     s_corr_x = 0.0f;
     s_corr_y = 0.0f;
     s_corr_th = 0.0f;
@@ -167,10 +167,8 @@ void pose_update(uint32_t period_ms)
      * heading actually matches (or 5 periods, whichever first) - otherwise the
      * pose would snap back to the under-counted value for one period. */
     float want = s_pose.heading_deg;
-    float diff = (imu.heading_deg + POSE_IMU_TO_NAV_DEG + s_head_off_deg) - want;
+    float diff = angle_wrap180_cc((imu.heading_deg + POSE_IMU_TO_NAV_DEG + s_head_off_deg) - want);
 
-    while (diff > 180.0f)  { diff -= 360.0f; }
-    while (diff < -180.0f) { diff += 360.0f; }
     dtheta_deg = ((dr_mm - dl_mm) / BOARD_TRACK_WIDTH_MM) * POSE_DEG_PER_RAD;
     s_pose.heading_deg += dtheta_deg;
     s_pose.heading_src = 1U;
@@ -196,17 +194,14 @@ void pose_update(uint32_t period_ms)
     /* Gyro heading is absolute (relative to boot), so it is assigned directly
      * rather than integrated - that is why no drift accumulates here.  The
      * offset converts "gyro zero = car forward" into the pose frame. */
-    float gyro_nav = imu.heading_deg + POSE_IMU_TO_NAV_DEG + s_head_off_deg;
-
-    /* 角度都归一到 (-180, 180]，后面所有"角度差"的比较才安全。 */
-    while (gyro_nav > 180.0f)  { gyro_nav -= 360.0f; }
-    while (gyro_nav < -180.0f) { gyro_nav += 360.0f; }
+    /* 角度都归一到 (-180, 180]，后面所有"角度差"的比较才安全。
+     * 2026-12-08: constant-time wrap (angle_wrap.h).  These run inside the pose
+     * critical section, where a spinning while loop would stop the scheduler. */
+    float gyro_nav = angle_wrap180_cc(imu.heading_deg + POSE_IMU_TO_NAV_DEG + s_head_off_deg);
 
     /* 本周期转过的角度，同样要处理跨 ±180° 的回绕（例如 179° -> -179°，
      * 真实只转了 -2°，不能算成 -358°）。 */
-    dtheta_deg = gyro_nav - s_pose.heading_deg;
-    while (dtheta_deg > 180.0f)  { dtheta_deg -= 360.0f; }
-    while (dtheta_deg < -180.0f) { dtheta_deg += 360.0f; }
+    dtheta_deg = angle_wrap180_cc(gyro_nav - s_pose.heading_deg);
 
     s_pose.heading_deg = gyro_nav;
     s_pose.heading_src = 0U;
@@ -230,8 +225,7 @@ void pose_update(uint32_t period_ms)
       s_stats.imu_missing++;
     }
   }
-  while (s_pose.heading_deg > 180.0f)  { s_pose.heading_deg -= 360.0f; }
-  while (s_pose.heading_deg < -180.0f) { s_pose.heading_deg += 360.0f; }
+  s_pose.heading_deg = angle_wrap180_cc(s_pose.heading_deg);
 
   /* 一阶欧拉积分：用本周期的朝向把位移分解到 x/y。
    * 10 ms 周期、速度不超过约 300 mm/s 时，单步只走 3 mm，
