@@ -46,11 +46,11 @@
 
 | §5 | 要求 | 状态 | 证据 / 缺口 |
 |---|---|---|---|
-| a | LiDAR via UART + 预处理 | ✅ | `lidar.c`：双缓冲 DMA、5 字节帧校验、invalid/no_return 计数、360 格滚动图 + **每束时间戳**；`sensor_filter.c`：尖峰剔除、单格补洞、距离/quality 门限（42 项主机测试）。**地图用滤波后扫描、防撞门用原始扫描**（安全门不能抹掉一格宽的障碍）。新固件未上板 |
+| a | LiDAR via UART + 预处理 | ✅ | `lidar.c`：双缓冲 DMA、5 字节帧校验、invalid/no_return 计数、360 格滚动图 + **每束时间戳**；`sensor_filter.c`：尖峰剔除、距离和 quality 门限。**地图用滤波后扫描、防撞门用原始扫描**（安全门不能抹掉一格宽的障碍）。新固件未上板 |
 | a | 编码器 + 里程计 + 闭环 | ✅ | TIM1/TIM8 **硬件 QEP** + 3 µs 滤波；`pose.c` 里程计；`motor.c` 双轮 PID。文档里说明了"QEP 替代 input capture"的理由 |
 | a | MPU-6500 + 滤波 | ⚠️ | 已配 DLPF（CONFIG=0x03）+ **上电 200 次零位标定**；实测静止漂移 **0.05 °/s**、陀螺符号正确。缺软件低通（`lpf_step` 原语与测试已就绪，**A/B 后再接**）—— 且**撞墙之后 I2C/IMU 会掉线**（机制未确认，§10） |
 | b | 位姿 + **ICP 扫描匹配** | ⚠️ | `icp.c`：点到点 + 最近邻 + **2D Kabsch 闭式**、里程计播种、融合门限（α0.1 / 20 cm / 20° / 2 cm / 2°），64 项主机测试（10° 旋转 2 次迭代收敛）。**未接 Pose 任务**：先上板测 WCET（R12） |
-| b | **OGM 占据栅格** | ⚠️ | `ogm.c`：80×80 / 5 cm / int8 对数几率（+0.85、−0.40、±4.0、p≥0.65），Bresenham + 无回波/自遮挡/过期策略，PGM/ASCII 导出；90 项主机测试 + 与参考仿真同数据对照（1 格容差）。**已接进激光任务**（滤波后逐块更新、`[ogm] window`、1 Hz `MAP:`）；**上板耗时待实测**（新固件未烧录） |
+| b | **OGM 占据栅格** | ⚠️ | `ogm.c`：80×80 / 5 cm / int8 对数几率（+0.85、−0.40、±4.0、p≥0.65），Bresenham + 回波时间戳去重，无回波、自遮挡、过期束跳过，PGM/ASCII 导出；90 项主机测试 + 与参考仿真同数据对照（1 格容差）。**已接进激光任务**（滤波后逐块更新、`[ogm] window`、1 Hz `MAP:`）；**上板耗时待实测**（新固件未烧录） |
 | b | **A\* on OGM** | ⚠️ | `astar.c`：10 cm 池化、4 邻域、二叉堆、free=1/unknown=3、150 mm 膨胀；113 项主机测试，**30 张随机图与独立 Dijkstra 最优代价完全一致**。**并行开关已接**：控制台 `p` 在 `flood_nav` 与 A\* 之间切换（默认 `flood_nav`），`a` = 只规划不驱动的探针；A\* 不可用时逐腿回退 `flood_nav`（maze 157 项） |
 | b | 局部避障（DWA 或等效） | ⚠️ | `lidar_guard` 安全门 + **否决→记墙→重规划**的闭环，论证见 [`Docs/DWA_EQUIVALENCE_CN.md`](Docs/DWA_EQUIVALENCE_CN.md)；主机 `test_return_leg` 证明"第二趟不再撞已知墙"；**走廊放箱子的实车对照待实测** |
 | b | 未知迷宫 Start→Exit→Start | ⚠️ | **Start→Exit 已实车 2/2**（约 70 s，手机秒表）；**返程已实现**：`maze.c` 自留一份边状态快照（32×32×4 边 × 2 bit = 1 KB），每次 `maze_begin()` 后 replay 回 `flood_nav`，所以换 goal 也能带上地图；面板 `PREV` = 回原点。**返程实车待测** |
@@ -79,15 +79,14 @@
 ### 3.1 三条命令通道，同一条管线
 
 ```
-蓝牙文本命令（G/M/S/Z/U）   ─┐
+蓝牙文本命令（M/S/Z/U）   ─┐
 面板四键（开始/急停/配置）  ─┼→ Q_Cmd → PathGen → Q_Path → PID+Motor → PWM
 控制台按键（s/g/f/b/l/r/x/c/e/i/d/k/m/h） ─┘
 ```
 
 | 命令 | 作用 | 例 |
 |---|---|---|
-| `G <x_mm> <y_mm>` | 轴对齐两段（先 y 后 x）到绝对坐标 | `G -700 700` |
-| `M [<列> <行>]` | 让 `flood_nav` 规划到某个格；**不带参数 = 用面板里存的地图参数** | `M 2 1` |
+| `M [<列> <行>]` | 用连续 A* 规划到某个格；**不带参数 = 用面板里存的地图参数** | `M 2 1` |
 | `S` / `Z` | 停车 / 停车 + 位姿清零（**同时丢掉内存里的迷宫地图**，见 §5.5） | `S` |
 | `U` | 切换碰撞旁路（**UNSAFE**，车不会为障碍停车）；和 USB 控制台 `u` 同一个开关 | `U` |
 | 面板 `OK` 短按 | 用存好的参数开始一趟（去 `exit` 格） | — |
@@ -95,7 +94,7 @@
 | 面板 `SEL` 短按 | 急停（等同 `S`） | — |
 | 面板长按 `OK` | 进入地图参数配置页 | — |
 
-**控制全走蓝牙（2026-12-06 起，已实测）**：`G/M/S/Z/U` 都在 COM10 上，场地跑可以**完全不插 USB**；
+**控制全走蓝牙（2026-12-06 起，已实测）**：`M/S/Z/U` 都在 COM10 上，场地跑可以**完全不插 USB**；
 USB 只用于烧录、1 Hz 日志和网页仪表盘的 COM8 时序卡片。`U` 与 USB 控制台 `u` 是同一个旁路开关，
 1 Hz `L:` 行会带 ` BP`，旁路位也在 20 Hz 遥测帧里（bit0），所以网页顶栏不插 USB 也会出现红色「旁路 ON」。
 实测：`bt_send "U"` 两次，遥测 flags `0→1→0`、COM8 `[guard] BYPASS ON` / `BP` / `bypass off`。
@@ -259,7 +258,7 @@ tools\host_tests\run_tests.cmd
 | **OGM** | **95** | 生命周期（同窗口保图/换窗口清图）、单束双向手性、饱和、无回波/自遮挡/过期策略、阈值与概率一致、合成 360 束方厅对解析真值（≤1 格）、PGM 方向与取值、ASCII 导出、clearance |
 | **A\*** | **113** | 直行/L 形/绕墙缺口、无路、越界/参数错误、截断、unknown 代价、**30 张随机图与独立 Dijkstra 完全一致**、OGM 池化/膨胀/空图仍可规划 |
 | **ICP** | **64** | 抽稀/手性/四策略、已知运动（5–10°、噪声、30% 缺失）、**播种必要性**、退化/无重叠拒绝、融合全部门限、±180 环绕、合成扫描闭环 |
-| **LiDAR 滤波** | **42** | 干净扫描、单格近/远尖峰、单格补洞（不级联）、距离/quality/过期/no-return、bin 0 环绕、幂等、中值、IIR 低通 |
+| **LiDAR 滤波** | 待复测 | 干净扫描、单格近/远尖峰、距离/quality/过期/no-return、bin 0 环绕、幂等、中值、IIR 低通 |
 | **安全** | **44** | 武装前后、四路 liveness、上升沿计数、逐轮堵转（40%/500 ms）、电池 1 s 门限、急停锁存、显式清除、看门狗放行 |
 | `flood_nav` 组件 | **55 895** | 100 张随机地图对照独立 BFS、21 趟在线揭墙、32×32 |
 | `lidar_guard` 组件 | **3 682** | 偏心车壳、转向扫掠、逐束缺测/过期、120 条刹车轨迹 |
@@ -291,41 +290,14 @@ tools\host_tests\run_tests.cmd
 
 | 组件 | 内容 | 验证 |
 |---|---|---|
-| `navigation/flood_nav` | 格网寻路：`init/observe/set_location/next`；外围墙、内部未知、前瞻目标、BFS 有界（最多 1024 次出队） | 自带 55 895 项；**代码一行未改** |
 | `navigation/lidar_guard` | 防撞判定：360 束、`ALLOW/STOP_OBSTACLE/STOP_COVERAGE/STOP_STALE/ERR_ARGUMENT`，含反应时间与刹车距离 | 自带 3 682 项；**代码一行未改** |
 
 两个组件当初是"能编译、能测、但不在构建里"的独立模块（见各自的 `README.md`，以及 git 历史里的
 `README_NEW.md`）。接入时只做了三件事：**加进构建**、**写适配层**、**把它们的语义讲给控制器听**。
 
-### 5.5 地图跨趟保留（返程的地基，2026-11-29）
+### 5.5 地图跨趟保留
 
-brief §5b 要"探索到 Exit，**再用那张地图**回 Start"。`flood_nav` 的 goal 在 `flood_nav_init()`
-里定死，换目标必须重新 init，而 init 会把整张图清成"外围墙、内部未知"。所以适配层自己留了一份。
-
-| 项 | 做法 |
-|---|---|
-| 存什么 | 每条格边 2 bit（UNKNOWN/OPEN/WALL），32×32×4 边 = **1 024 B**，`maze.c` 内部 |
-| 谁写 | 只有 `maze_map_observe()`：它调 `flood_nav_observe()`，成功后把同一条边（含镜像那侧）记进快照 |
-| 谁读 | `maze_begin()` 里 `flood_nav_init()` 之后 `maze_edge_replay()` 全量灌回去 |
-| 什么时候**不**保留 | 格数/格边/起点格/初始朝向任一改变，或 `maze_forget_map()`（`Z`、控制台 `c`、复位） |
-| 为什么带 `start/heading` | 地图锚在位姿原点上；原点一动，所有边都错位。**错墙比没墙更糟**（会绕开真实通行走廊） |
-| 顺带保留 | 穿越边标记（车确实开过去 = 最强证据）和每格被拒计数——否则返程一次噪声扫描就能把刚走过的走廊判成墙 |
-
-日志里能直接看出有没有接上：
-
-```
-[maze] map: 20 edges carried over from the previous run     ← 返程
-[maze] map: 54 edges starts empty (new field or pose zeroed) ← 第一趟
-[maze] summary: legs 8 this run / 49 total | obs 54 (9 wall) | ...
-```
-
-主机证据：`test_maze.c` 的 `test_return_leg()` 用一张固定的 5×5 墙图把
-`plan → 防撞门拒绝/腿完成 → 重规划` 整个闭环跑两趟——第一趟撞 2 面墙才学到它们，
-第二趟**一次都不撞**（`refused 0`）且总规划步数更少；对照组 `maze_forget_map()` 之后
-同样的返程又得重新撞墙。这不是"返程能跑"的证明，只是"地图真的被继承了"的证明——
-实车返程仍是**待实测**。
-
----
+返程复用同一张 5 cm OGM。改变场地尺寸、格长、起点或朝向会清图，Z 也会清图。去程日志应显示 [maze] OGM: starts empty，返程应显示 [maze] OGM: carried over。主机闭环覆盖 5×5 去程和返程。
 
 ## 6. 编译
 
@@ -396,48 +368,23 @@ tools\maze_trip.cmd         :: 往返一趟：Z → M <exit> → 等停 → M <s
 
 ```
 [drive] frame: REVERSED (drives wheels-first)      ← 摆车方向
-[ui] cfg CROSS3 3x3 700mm start 2,3 exit 2,1 heading 0 (preset)   ← 参数来源
+[ui] cfg MAZE5 5x5 700mm start 1,5 exit 5,1 heading 0 (preset)   ← 参数来源
 Block4.5 Part2 ready imu=0 oled=0 i2c=0 bt=0 log=0                ← 各驱动状态
 ```
 
 `(preset)` = 用编译期预设；`(flash)` = 用面板存过的参数。
 
-### 7.2 让车走
+### 7.2 运行 5×5 迷宫
+
+先把车放在起点 (1,5)，驱动轮一端朝北。
 
 ```cmd
-:: 一个窗口搞定（全程占住 COM10）
-demo\demo_ui.cmd
-
-:: 每趟双击一条（G 路线写死）
-demo\demo_1_straight.cmd      :: 清零 → G 0 1400
-demo\demo_2_left.cmd          :: 清零 → G -700 700
-demo\demo_3_right.cmd         :: 清零 → G 700 700
-
-:: 迷宫模式（路线由 flood_nav 规划，运动由 lidar_guard 放行）
-demo\demo_4_maze_north.cmd    :: 清零 → M 2 1
-demo\demo_5_maze_west.cmd     :: 清零 → M 1 2
-demo\demo_6_round_trip.cmd    :: 往返：5,1 去程 → 回 1,5，两程计时（5×5 MAZE5）
-
-:: 面板：OK 短按=开始、PREV 短按=回原点、SEL 短按=急停、长按 OK=配置页
+tools\maze_run.cmd "5 1"
+tools\maze_trip.cmd
+tools\bt_send.cmd "S"
 ```
 
-命令行等价物：
-
-```cmd
-tools\bt_run.cmd "0 1400"      :: 清零 + 走（负坐标要带引号）
-tools\maze_run.cmd "2 1"       :: 清零 + 迷宫模式去格子 (2,1)
-tools\maze_trip.cmd            :: 往返一趟并计时（默认 exit 5,1 / start 1,5）
-tools\maze_trip.cmd 2 1 2 3    :: 同上，3×3 十字：去北臂，再回十字中心
-tools\bt_send.cmd "M 3 2"      :: 单条命令（不先 Z 就接着当前位姿跑，地图保留）
-tools\bt_link_check.cmd        :: 证明链路通（打印字节率，0 B/s = 死了）
-```
-
-坐标约定：**+y = 前进方向（当前是驱动轮那一端），+x = 前进方向的右侧**，单位 mm，范围 ±5000。
-每条 `G`/`M` 前都会先发 `Z`（位姿 + 路径清零，**迷宫地图也一起丢**），所以发命令前车必须站在起点、
-且**驱动轮那端**朝北。`M` 的坐标是**格子号**（`M <列> <行>`，1 起），不是毫米。
-
-**返程不要 `Z`**：`Z` 会顺带丢掉地图（因为位姿原点动了，旧地图的每条边都错位）。
-需要"重新探索"时才 `Z`；需要"带着地图回去"时直接发第二条 `M`。
+单程脚本先清零再发送 M。往返脚本在两程之间保留位姿和 OGM。面板 OK 短按去出口，PREV 短按返程，SEL 短按停车。
 
 ### 7.3 三个常见现象
 
@@ -548,7 +495,7 @@ tools\bt_link_check.cmd        :: 证明链路通（打印字节率，0 B/s = �
 | **雷达零角（角度）** | 车头正前方放的箱子落在 **bin 0–9°** → 零角偏差 **≲10°**（不是卡尺级标定）。`MAZE_OBS_BAND_MM`/`MAZE_OBS_HALF_WIDTH` 的容差远大于 10°，够用 |
 | **雷达手性（左右）** | **已实测两次，`MAZE_LIDAR_CW = 1` 正确**（bin 号随顺时针增加）。两次独立验证：左转 62.6° → 场景偏移 +85°（median 48 mm）；右转 52.7° → 偏移 −57° |
 | **陀螺比例** | 慢转（~5 s 转 90°）陀螺与扫描互相关一致到 **8%**（残余由 80 mm 平移解释）；**快转（手一甩）会少读 26%**，那是 ±250 dps 量程削顶，`PATH_W_MAX_DPS` 远低于此，正常行驶不受影响 |
-| **无回波 = 2 m 空闲** | **假定**，不是测量。黑色/斜面/低矮障碍可能打不回来 |
+| **防撞门无回波 = 2 m 空闲** | 黑色、斜面或低矮障碍可能没有回波。OGM 跳过无回波束 |
 | **场地是胶带（Part 2）** | Part 2 是地面胶带，2D 雷达看不见；**项目场地（灰色面板迷宫）已于 2026-11-28 搭好**，墙才真正存在。面板高度/离地间隙 vs 雷达扫描面高度**待实测** |
 | **按键接线** | 假定是四个独立开关（另一端接 GND）；用 `k` 探测模式现场确认 |
 | **按键物理顺序与标签不一致** | 实测（从下往上）= `米`→NEXT、`#`→SEL、`↓`→OK、`↑`→**PREV**。标签是图标不是功能名，**`↑` 不是"确认"**。功能本身全对，所以没改代码，只在 `Docs/NEXT_SESSION.md` §2 Step 4 留了对照表 |
@@ -598,7 +545,7 @@ Core/Src/imu.c             MPU-6500 采样（任务上下文）
 Core/Src/i2c_bus.c         I2C1 唯一所有者（优先级继承互斥量）
 Core/Src/oled.c            SSD1306 驱动，16 字节分块
 Core/Src/lidar.c           RPLidar C1 解析 + 360 格图 + 每束时间戳 + quality 副本
-Core/Src/sensor_filter.c   LiDAR 尖峰/补洞/门限 + 一阶低通原语（无 HAL）
+Core/Src/sensor_filter.c   LiDAR 尖峰/门限 + 一阶低通原语（无 HAL）
 Core/Src/ogm.c             80×80 / 5 cm 对数几率占据栅格 + PGM/ASCII 导出（无 HAL）
 Core/Src/astar.c           10 cm 规划栅格上的 A*（4 邻域、二叉堆、膨胀；无 HAL）
 Core/Src/icp.c             点到点 ICP + 2D Kabsch + 融合门限（无 HAL，未接 Pose）

@@ -45,30 +45,9 @@ void ui_config_preset(ui_config_t *out, uint8_t preset)
     return;
   }
 
-  switch (preset)
-  {
-    case (uint8_t)UI_PRESET_MAZE5:
-      /* The benchmark: 5x5 cells of 70 cm.  The brief says the start and exit
-       * coordinates are predefined but does not print them, so these are the
-       * obvious diagonal pair and are meant to be edited on the car. */
-      ui_config_fill(out, 5U, 5U, 700U, 1U, 5U, 5U, 1U,
-                     (uint8_t)FLOOD_NAV_NORTH, (uint8_t)UI_PRESET_MAZE5);
-      break;
-
-    case (uint8_t)UI_PRESET_CROSS3:
-    default:
-      /* The teaching field this firmware was built on.  Its numbers come from
-       * maze.h, not from a second copy here: change the field there and the
-       * preset follows. */
-      ui_config_fill(out,
-                     (uint16_t)MAZE_DEFAULT_COLS, (uint16_t)MAZE_DEFAULT_ROWS,
-                     (uint16_t)MAZE_CELL_MM,
-                     (uint8_t)MAZE_START_COL, (uint8_t)MAZE_START_ROW,
-                     (uint8_t)MAZE_DEFAULT_GOAL_COL, (uint8_t)MAZE_DEFAULT_GOAL_ROW,
-                     (uint8_t)MAZE_INITIAL_HEADING,
-                     (uint8_t)UI_PRESET_CROSS3);
-      break;
-  }
+  (void)preset;
+  ui_config_fill(out, 5U, 5U, 700U, 1U, 5U, 5U, 1U,
+                 MAZE_NORTH, UI_PRESET_MAZE5);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -100,61 +79,51 @@ uint32_t ui_config_crc(const ui_config_t *cfg)
 
 int ui_config_validate(const ui_config_t *cfg)
 {
+  maze_field_t field;
+
   if (cfg == NULL)
   {
-    return (int)UI_CONFIG_ERR_NULL;
+    return UI_CONFIG_ERR_NULL;
   }
-  if ((cfg->cols == 0U) || (cfg->cols > UI_CONFIG_MAX_CELLS) ||
-      (cfg->rows == 0U) || (cfg->rows > UI_CONFIG_MAX_CELLS))
+  ui_config_to_field(cfg, &field);
+  switch (maze_field_validate(&field))
   {
-    return (int)UI_CONFIG_ERR_GRID;
+    case MAZE_FIELD_OK: break;
+    case MAZE_FIELD_SIZE: return UI_CONFIG_ERR_GRID;
+    case MAZE_FIELD_CELL_SIZE: return UI_CONFIG_ERR_CELL;
+    case MAZE_FIELD_CELL: return UI_CONFIG_ERR_CELLS;
+    case MAZE_FIELD_HEADING: return UI_CONFIG_ERR_HEADING;
+    default: return UI_CONFIG_ERR_NULL;
   }
-  if ((cfg->cell_mm < UI_CONFIG_CELL_MIN_MM) ||
-      (cfg->cell_mm > UI_CONFIG_CELL_MAX_MM))
+  if ((field.start.col == field.goal.col) && (field.start.row == field.goal.row))
   {
-    return (int)UI_CONFIG_ERR_CELL;
+    return UI_CONFIG_ERR_SAME;
   }
-  if ((cfg->start_col < 1U) || (cfg->start_col > cfg->cols) ||
-      (cfg->start_row < 1U) || (cfg->start_row > cfg->rows) ||
-      (cfg->goal_col < 1U) || (cfg->goal_col > cfg->cols) ||
-      (cfg->goal_row < 1U) || (cfg->goal_row > cfg->rows))
-  {
-    return (int)UI_CONFIG_ERR_CELLS;
-  }
-  if ((cfg->start_col == cfg->goal_col) && (cfg->start_row == cfg->goal_row))
-  {
-    return (int)UI_CONFIG_ERR_SAME;
-  }
-  if (cfg->heading > (uint8_t)FLOOD_NAV_WEST)
-  {
-    return (int)UI_CONFIG_ERR_HEADING;
-  }
-  if (cfg->crc != ui_config_crc(cfg))
-  {
-    return (int)UI_CONFIG_ERR_CRC;
-  }
-  return (int)UI_CONFIG_OK;
+  return (cfg->crc == ui_config_crc(cfg)) ? UI_CONFIG_OK : UI_CONFIG_ERR_CRC;
 }
 
-void ui_config_to_flood(const ui_config_t *cfg, flood_nav_config_t *out)
+void ui_config_to_field(const ui_config_t *cfg, maze_field_t *out)
 {
-  if ((cfg == NULL) || (out == NULL))
-  {
-    return;
-  }
+  *out = (maze_field_t){
+    .cols = cfg->cols,
+    .rows = cfg->rows,
+    .cell_mm = cfg->cell_mm,
+    .start = {cfg->start_col, cfg->start_row},
+    .goal = {cfg->goal_col, cfg->goal_row},
+    .initial_heading = cfg->heading
+  };
+}
 
-  memset(out, 0, sizeof(*out));
-  out->cols = (uint16_t)cfg->cols;
-  out->rows = (uint16_t)cfg->rows;
-  out->cell_mm = cfg->cell_mm;
-  /* One cell of lookahead: re-plan at every cell centre.  Tying it to the cell
-   * size means changing the cell size cannot leave a stale lookahead behind. */
-  out->lookahead_mm = cfg->cell_mm;
-  out->start.col = (uint16_t)cfg->start_col;
-  out->start.row = (uint16_t)cfg->start_row;
-  out->goal.col = (uint16_t)cfg->goal_col;
-  out->goal.row = (uint16_t)cfg->goal_row;
-  out->initial_heading = (flood_nav_direction_t)cfg->heading;
+void ui_config_load_record(ui_config_t *out, const ui_config_t *record)
+{
+  if (record->preset == 0U)  /* Legacy CROSS3 ID in the flash format. */
+  {
+    ui_config_preset(out, UI_PRESET_MAZE5);
+  }
+  else
+  {
+    *out = *record;
+  }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -181,7 +150,6 @@ const char *ui_config_preset_name(uint8_t preset)
 {
   switch (preset)
   {
-    case (uint8_t)UI_PRESET_CROSS3: return "CROSS3";
     case (uint8_t)UI_PRESET_MAZE5:  return "MAZE5";
     default:                        return "CUSTOM";
   }

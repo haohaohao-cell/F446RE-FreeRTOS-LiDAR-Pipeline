@@ -22,6 +22,7 @@
 #include "stm32f4xx_it.h"
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "app.h"
 #include "bt_rx.h"
 #include "log.h"
 #include "motor.h"   /* motor_emergency_off(): every fault handler kills the PWM first */
@@ -95,6 +96,7 @@ void HardFault_Handler(void)
   /* The CPU is about to spin here for ever; without this the last PWM duty
    * keeps the car driving (field safety, 2026-12-06). */
   motor_emergency_off();
+  app_record_hard_fault();
   /* USER CODE END HardFault_IRQn 0 */
   while (1)
   {

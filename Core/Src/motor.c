@@ -5,7 +5,7 @@
  * 这里每个控制周期（10 ms）把它变成两路 H 桥的 PWM 占空比。
  *
  * 三层结构，从外到内：
- *   1. motor_set_target_rpm()  收目标（带左右轮标定系数、限幅）
+ *   1. motor_set_target_rpm()  接收目标转速，左右轮采用相同的 RPM 限幅
  *   2. motor_update()          目标先过斜坡，再逐个轮子跑 PID
  *   3. apply_outputs()         把 PID 输出写成 TIM4/TIM2 的 CCR（占空比）
  *
@@ -57,8 +57,6 @@
 #define MOTOR_KD_DEFAULT          0.0f
 #define MOTOR_INTEGRAL_LIMIT      4000.0f
 #define MOTOR_TARGET_RAMP_STEP    4
-#define MOTOR_LEFT_SCALE          1.08f
-#define MOTOR_RIGHT_SCALE         1.0f
 
 static motor_handle_t s_motor;
 
@@ -201,7 +199,7 @@ static int16_t pid_step(motor_pid_t *pid, int16_t target, int16_t feedback,
   }
   derivative = error - pid->last_error;
   output = (pid->kp * error) + (pid->ki * pid->integral) + (pid->kd * derivative);
-  /* 输出限幅：PWM 最多打到 pwm_limit（840 * 标定系数），这是第二道闸；
+  /* 输出限幅：PWM 最多打到 pwm_limit，这是第二道闸；
    * 输出被削顶时积分器仍在累加，所以第一道闸（积分限幅）不能省。 */
   output = clamp_f(output, (float)(-pwm_limit), (float)pwm_limit);
 
@@ -369,14 +367,10 @@ void motor_init(void)
   /* ---- 4. state ---------------------------------------------------------- */
   s_motor.target_limit   = BOARD_MOTOR_TARGET_LIMIT;
   s_motor.ramp_step      = MOTOR_TARGET_RAMP_STEP;
-  s_motor.left_scale     = MOTOR_LEFT_SCALE;
-  s_motor.right_scale    = MOTOR_RIGHT_SCALE;
   s_motor.left_pwm_limit = clamp_s16(
-      round_f_to_s16((float)BOARD_MOTOR_PWM_MAX_LIMIT * MOTOR_LEFT_SCALE),
+      BOARD_MOTOR_PWM_MAX_LIMIT,
       0, (int16_t)BOARD_MOTOR_PWM_PERIOD);
-  s_motor.right_pwm_limit = clamp_s16(
-      round_f_to_s16((float)BOARD_MOTOR_PWM_MAX_LIMIT * MOTOR_RIGHT_SCALE),
-      0, (int16_t)BOARD_MOTOR_PWM_PERIOD);
+  s_motor.right_pwm_limit = s_motor.left_pwm_limit;
   s_motor.requested_l = 0;
   s_motor.requested_r = 0;
   s_motor.ramped_l    = 0;
@@ -447,22 +441,10 @@ void motor_set_duty_percent(int16_t left_percent, int16_t right_percent)
 
 void motor_set_target_rpm(int16_t left_rpm, int16_t right_rpm)
 {
-  /* 左右轮各自的限幅 = 目标上限 * 该轮标定系数，再受 PWM 上限约束。
-   * MOTOR_LEFT_SCALE=1.08 是左轮的经验标定：同样的逻辑转速，左轮多给 8%，
-   * 用来补偿左右电机/减速箱的个体差异。它只影响"下发"，不影响编码器读数。 */
-  int16_t l_lim = clamp_s16(
-      round_f_to_s16((float)s_motor.target_limit * s_motor.left_scale),
-      0, s_motor.left_pwm_limit);
-  int16_t r_lim = clamp_s16(
-      round_f_to_s16((float)s_motor.target_limit * s_motor.right_scale),
-      0, s_motor.right_pwm_limit);
+  int16_t limit = s_motor.target_limit;
 
-  s_motor.requested_l = clamp_s16(
-      round_f_to_s16((float)left_rpm * s_motor.left_scale),
-      (int16_t)(-l_lim), l_lim);
-  s_motor.requested_r = clamp_s16(
-      round_f_to_s16((float)right_rpm * s_motor.right_scale),
-      (int16_t)(-r_lim), r_lim);
+  s_motor.requested_l = clamp_s16(left_rpm, (int16_t)(-limit), limit);
+  s_motor.requested_r = clamp_s16(right_rpm, (int16_t)(-limit), limit);
 }
 
 void motor_update(int16_t left_rpm_feedback, int16_t right_rpm_feedback)

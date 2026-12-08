@@ -9,7 +9,7 @@
  *         编码器 QEP --> Pose 任务(pose.c) 每 10 ms 更新 (x,y,θ)
  *
  *   决策：蓝牙/按键 --> Q_Cmd --> PathGen 任务
- *         PathGen 里跑 maze_run(): 观测 -> flood_nav 规划 -> Q_Path
+ *         PathGen 里跑 maze_run(): OGM -> 连续 A* -> Q_Path
  *
  *   执行：PID+Motor 任务 每 10 ms 从 Q_Path 取航点 -> path.c 算 rpm
  *         -> motor.c 的 PID -> TIM4/TIM2 PWM
@@ -146,9 +146,6 @@ static uint8_t  qual_frame[LIDAR_BINS];
 static uint16_t guard_dist[LIDAR_BINS];
 static uint32_t guard_age[LIDAR_BINS];
 static uint8_t  guard_ret[LIDAR_BINS];
-static uint16_t obs_dist[LIDAR_BINS];
-static uint32_t obs_age[LIDAR_BINS];
-static uint8_t  obs_ret[LIDAR_BINS];
 
 /* ---- ICP tracker (brief 5b: odometry refined by ICP), 2026-12-06 ---------
  * Runs in the LiDAR task every APP_ICP_PERIOD_MS on the raw guard_* snapshot
@@ -165,7 +162,7 @@ static volatile uint32_t icp_us_max;
 
 /* ---- OGM feed ------------------------------------------------------------
  * The map does NOT get the raw scan: sensor_filter removes one-bin phantom
- * obstacles and fills one-bin dropouts, and the OGM integrates the result.
+ * obstacles, and the OGM integrates measured returns only.
  * The collision guard keeps guard_* (raw) on purpose - a safety gate must not
  * erase a real one-bin obstacle.  Owned by the LiDAR task, like guard_*. */
 static uint16_t map_dist[LIDAR_BINS];
@@ -198,7 +195,6 @@ static uint8_t guard_block_reported;
  * longer assume "guard armed" means "a maze run is in progress" - and it must
  * NOT disarm on going idle while a maze run is merely between two legs.
  * One owner (this variable) tells the two cases apart. */
-static volatile uint8_t guard_run_owner;
 
 /* FOR BENCH AND FIELD DEBUGGING ONLY: while this is set the collision guard is
  * not armed, which means the car will drive into walls.
@@ -426,6 +422,7 @@ static void guard_toggle_bypass(void)
   }
   else
   {
+    maze_guard_arm(nav_run_active);
     dbg_printf("[guard] bypass off - the collision gate is active again\r\n");
   }
 }
@@ -453,46 +450,19 @@ static int cmd_sink(const cmd_msg_t *msg)
     return BT_OK;
   }
 
-  /* Planner mode: one byte, read by PathGen at the start of the next run. */
-  if (msg->type == (uint8_t)CMD_TYPE_PLANNER)
+  if ((msg->type == (uint8_t)CMD_TYPE_STOP) || (msg->type == (uint8_t)CMD_TYPE_ZERO))
   {
-    maze_set_planner((uint8_t)msg->x_mm);
-    dbg_printf("[plan] %c (next run)\r\n", (char)maze_planner_letter());
+    /* Cancel any queued target before waking PathGen. */
+    taskENTER_CRITICAL();
+    (void)osMessageQueueReset(q_cmd);
+    (void)osMessageQueueReset(q_path);
+    nav_raise_stop();
+    (void)osMessageQueuePut(q_cmd, msg, 0U, 0U);
+    taskEXIT_CRITICAL();
     return BT_OK;
   }
 
-  /* ---- emergency shortcut for S / Z -------------------------------------
-   * Normally PathGen interprets a command, but a maze run parks PathGen inside
-   * a legitimate 5 s wait for the end of a leg.  Rather than let an emergency
-   * stop wait for that, STOP/ZERO are applied here as well: clear the waypoint
-   * queue, raise STOP (which wakes both the controller and the planner), and
-   * for Z ask the Pose task to zero.  The command still goes into Q_Cmd, so
-   * PathGen later performs the same, idempotent, bookkeeping and the operator
-   * still gets the "[nav] STOP: ..." line.
-   *
-   * This runs in the BT RX task, i.e. from a task, not from an ISR: the queue
-   * and the event-flag calls are legal here. */
-  if ((msg->type == (uint8_t)CMD_TYPE_STOP) || (msg->type == (uint8_t)CMD_TYPE_ZERO))
-  {
-    (void)osMessageQueueReset(q_path);
-    nav_raise_stop();
-
-    if (msg->type == (uint8_t)CMD_TYPE_ZERO)
-    {
-      g_pose_reset_req = 1U;
-      icp_reset_req = 1U;   /* the ICP reference is in the old frame */
-    }
-  }
-
-  /* A NEW TARGET during a maze run must cancel the run at once: PathGen is
-   * parked waiting for the end of a leg and cannot see the command until then.
-   * Setting STOP makes both the controller (already handles STOP) and the
-   * planner (maze_run waits on it) drop the old plan immediately; the new
-   * command is then executed from Q_Cmd as usual.  A plain 'G' -> 'G' retarget
-   * does NOT do this, because the existing behaviour (NEW_PATH only, the car
-   * keeps rolling) is deliberate and already documented. */
-  if (((msg->type == (uint8_t)CMD_TYPE_GO) || (msg->type == (uint8_t)CMD_TYPE_MAZE)) &&
-      (maze_guard_armed() != 0U))
+  if ((msg->type == (uint8_t)CMD_TYPE_MAZE) && (nav_run_active != 0U))
   {
     nav_raise_stop();
   }
@@ -834,10 +804,7 @@ static void pid_motor_task(void *argument)
         if (path_is_final(&wp) != 0U)
         {
           path_note_finished();
-          /* A maze run is planned one leg at a time: this is the wake-up the
-           * PathGen task is waiting for.  For a 'G' path nobody waits on it,
-           * and a flag nobody reads is harmless. */
-          (void)osEventFlagsSet(evt_nav, APP_NAV_EVT_LEG_DONE);
+          (void)osEventFlagsSet(evt_nav, APP_NAV_EVT_PATH_DONE);
           guard_req_v_mm_s = 0.0f;
           guard_req_w_dps = 0.0f;
         }
@@ -871,10 +838,7 @@ static void pid_motor_task(void *argument)
           if (path_is_final(&wp) != 0U)
           {
             path_note_finished();
-            /* Same notification as the normal arrival path: a leg whose final
-             * waypoint was already reached (a very short leg) must still wake
-             * the planner, otherwise the run sits there until its timeout. */
-            (void)osEventFlagsSet(evt_nav, APP_NAV_EVT_LEG_DONE);
+            (void)osEventFlagsSet(evt_nav, APP_NAV_EVT_PATH_DONE);
             guard_req_v_mm_s = 0.0f;
             guard_req_w_dps = 0.0f;
             break;
@@ -967,14 +931,6 @@ static void pid_motor_task(void *argument)
           guard_req_v_mm_s = 0.0f;
           guard_req_w_dps = 0.0f;
 
-          /* A veto ends a 'G' run for good, and the "ran out of waypoints"
-           * branch cannot release the guard from here (stopped is already 1),
-           * so do it now - otherwise the guard would stay armed with the car
-           * parked, which also keeps the panel's config page locked out. */
-          if (guard_run_owner == 0U)
-          {
-            maze_guard_arm(0U);
-          }
         }
       }
       else if (stopped == 0U)
@@ -985,14 +941,6 @@ static void pid_motor_task(void *argument)
         guard_req_v_mm_s = 0.0f;
         guard_req_w_dps = 0.0f;
 
-        /* A 'G' run ends exactly here (nothing consumes LEG_DONE in that mode),
-         * so this is the one place that can release a guard armed by 'G'.
-         * A maze run must stay armed between its legs, which is why the owner
-         * has to be asked instead of disarming unconditionally. */
-        if (guard_run_owner == 0U)
-        {
-          maze_guard_arm(0U);
-        }
       }
     }
 
@@ -1067,8 +1015,8 @@ static void pose_task(void *argument)
      * from another task could tear a 32-bit total that is being accumulated. */
     if (g_pose_reset_req != 0U)
     {
-      g_pose_reset_req = 0U;
       pose_reset();
+      g_pose_reset_req = 0U;
       dbg_printf("[enc] zeroed at this pose\r\n");
     }
 
@@ -1157,7 +1105,7 @@ static void lidar_task(void *argument)
         uint32_t t_guard = DWT->CYCCNT;
 
         pose_get(&p);
-        lidar_get_scan_aged(guard_dist, guard_age, guard_ret);
+        uint32_t scan_ms = lidar_get_scan_aged(guard_dist, guard_age, guard_ret);
 
         /* ---- map feed: filtered scan -> OGM ----------------------------
          * A maze run has configured the window (maze_ogm_window -> ogm_begin)
@@ -1172,7 +1120,7 @@ static void lidar_task(void *argument)
           scan_filter_apply(guard_dist, guard_age, guard_ret, map_qual,
                             map_dist, map_ret, &map_filter_stats);
           ogm_update_sliced(&p, map_dist, guard_age, map_ret,
-                            HAL_GetTick(), map_slice, 4U);
+                            scan_ms, map_slice, 4U);
           map_slice = (uint8_t)((map_slice + 1U) & 3U);
           ogm_note_update_us(cyc_to_us(DWT->CYCCNT - t_map));
         }
@@ -1238,53 +1186,6 @@ static void lidar_task(void *argument)
  * here and re-executed by the main loop, so the meaning of a command is
  * decided in exactly one place (this task) even though the run had to end
  * first. */
-static cmd_msg_t pending_cmd;
-static uint8_t   has_pending_cmd;
-
-/* Waypoints of one maze leg.  Static: 16 x 8 bytes must not go on the stack. */
-static path_point_t maze_pts[Q_PATH_CAPACITY];
-
-/* Push one leg into Q_Path.  Returns 0 when every point was accepted. */
-static uint8_t maze_emit_leg(const path_point_t *pts, int n)
-{
-  int i;
-
-  (void)osMessageQueueReset(q_path);
-  path_note_generated((uint32_t)n);
-
-  for (i = 0; i < n; i++)
-  {
-    if (osMessageQueuePut(q_path, &pts[i], 0U, APP_Q_PATH_PUT_TMO_MS) != osOK)
-    {
-      path_note_put_timeout();
-      rtos_stats.q_path_timeout++;
-      (void)osMessageQueueReset(q_path);
-      nav_raise_stop();
-      dbg_printf("[maze] Q_Path full after %d/%d points, leg abandoned\r\n", i, n);
-      return 1U;
-    }
-  }
-
-  /* Fill first, notify second: the controller outranks this task, so it could
-   * otherwise wake up to NEW_PATH and find the queue empty. */
-  (void)osEventFlagsSet(evt_nav, APP_NAV_EVT_NEW_PATH);
-  return 0U;
-}
-
-/* Non-blocking: is a command waiting?  Stashed, never interpreted here. */
-static uint8_t maze_take_command(void)
-{
-  cmd_msg_t cmd;
-
-  if (osMessageQueueGet(q_cmd, &cmd, NULL, 0U) != osOK)
-  {
-    return 0U;
-  }
-  pending_cmd = cmd;
-  has_pending_cmd = 1U;
-  return 1U;
-}
-
 /* ========================================================================== */
 /* Continuous run (maze.h section 7): A* + smoothing + receding horizon       */
 /* ========================================================================== */
@@ -1292,8 +1193,8 @@ static uint8_t maze_take_command(void)
 static volatile uint32_t cont_plan_us_last;
 static volatile uint32_t cont_plan_us_max;
 
-/* Replace Q_Path with a fresh horizon.  The scheduler is locked for the
- * reset + puts (16 non-blocking copies, a few tens of microseconds) so the
+/* Replace Q_Path with a fresh horizon in a short critical section. The
+ * reset and puts are indivisible to the command and motor tasks so the
  * PID task can never observe the half-filled queue and brake for one period
  * between two pieces of the same path.  Nothing in here may block: every put
  * has timeout 0, and the queue was just emptied, so none can fail. */
@@ -1302,7 +1203,12 @@ static uint8_t maze_emit_horizon(const path_point_t *pts, uint16_t n, uint8_t re
   uint16_t i;
   uint8_t  ok = 1U;
 
-  (void)osKernelLock();
+  taskENTER_CRITICAL();
+  if (nav_stopped_since(run_stop_snap) != 0U)
+  {
+    taskEXIT_CRITICAL();
+    return 0U;
+  }
   (void)osMessageQueueReset(q_path);
   for (i = 0U; i < n; i++)
   {
@@ -1312,19 +1218,21 @@ static uint8_t maze_emit_horizon(const path_point_t *pts, uint16_t n, uint8_t re
       break;
     }
   }
-  (void)osKernelUnlock();
+  if (ok == 0U)
+  {
+    (void)osMessageQueueReset(q_path);
+  }
+  if ((retarget != 0U) || (ok == 0U))
+  {
+    (void)osEventFlagsSet(evt_nav, APP_NAV_EVT_NEW_PATH);
+  }
+  taskEXIT_CRITICAL();
 
   path_note_generated((uint32_t)n);
   if (ok == 0U)
   {
     path_note_put_timeout();
     rtos_stats.q_path_timeout++;
-  }
-  /* Retarget only when the PATH changed: on a plain refill the controller's
-   * current carrot is still on the path and dropping it would gain nothing. */
-  if (retarget != 0U)
-  {
-    (void)osEventFlagsSet(evt_nav, APP_NAV_EVT_NEW_PATH);
   }
   return ok;
 }
@@ -1337,16 +1245,10 @@ static void maze_cont_halt(void)
   (void)osEventFlagsSet(evt_nav, APP_NAV_EVT_NEW_PATH);
 }
 
-/* 【中文】连续模式主循环，每 MAZE_CONT_PERIOD_MS 一圈：
- *   1. 有新命令 -> 结束本趟（和逐段模式同样的约定）
- *   2. 观测（只更新边图，给回退用）
- *   3. maze_plan_continuous()：A* + 平滑 + 迟滞 -> 前方 16 个点
- *   4. 路径变了就换（NEW_PATH），没变但队列快空了就续上
- *   5. 等 200 ms 或事件：STOP 结束；防撞门否决 -> 降速重规划；
- *      8 s 没走出 50 mm -> 当作否决处理
- * 返回 1 = 本趟已结束（任何原因）；0 = 交给逐段模式（flood_nav）接着跑。 */
-static uint8_t maze_run_continuous(uint32_t *abandoned)
+static void maze_run_continuous(void)
 {
+  static path_point_t maze_pts[MAZE_CONT_HORIZON];
+  uint32_t abandoned = 0U;
   uint32_t nopath = 0U;
   uint32_t progress_ms = HAL_GetTick();
   uint32_t calm_ms = HAL_GetTick();
@@ -1354,11 +1256,6 @@ static uint8_t maze_run_continuous(uint32_t *abandoned)
   float    anchor_x;
   float    anchor_y;
   uint32_t scale_pct = 100U;
-  uint8_t  last_oc = 0xFFU;
-  uint8_t  last_or = 0xFFU;
-  uint8_t  last_ow = 0xFFU;
-  uint8_t  last_oo = 0xFFU;
-
   {
     pose_t p0;
 
@@ -1384,48 +1281,20 @@ static uint8_t maze_run_continuous(uint32_t *abandoned)
     uint32_t           now;
     uint8_t            refused = 0U;
 
-    /* 1. Any command ends the run; path_task re-executes it from pending_cmd. */
-    if (maze_take_command() != 0U)
+    if (osMessageQueueGetCount(q_cmd) != 0U)
     {
       dbg_printf("[maze] interrupted by a new command, run ends\r\n");
       maze_stop(MAZE_STATE_IDLE);
-      return 1U;
+      return;
     }
     if (run_stop_requested() != 0U)
     {
-      maze_cont_halt();
       maze_stop(MAZE_STATE_IDLE);
       dbg_printf("[maze] run stopped on request\r\n");
-      return 1U;
+      return;
     }
 
-    /* 2. Edge map (only the fallback planner reads it).  Logged on change. */
     pose_get(&pose);
-    taskENTER_CRITICAL();
-    lidar_get_scan_aged(obs_dist, obs_age, obs_ret);
-    taskEXIT_CRITICAL();
-    (void)maze_observe_scan(&pose, obs_dist, obs_age, obs_ret);
-    {
-      uint8_t oc = 0U;
-      uint8_t orow = 0U;
-      uint8_t ow = 0U;
-      uint8_t oo = 0U;
-
-      if ((maze_observe_last(&oc, &orow, &ow, &oo) != 0U) && ((ow | oo) != 0U) &&
-          ((oc != last_oc) || (orow != last_or) || (ow != last_ow) || (oo != last_oo)))
-      {
-        last_oc = oc;
-        last_or = orow;
-        last_ow = ow;
-        last_oo = oo;
-        dbg_printf("[maze] obs @%u,%u wall=%s%s%s%s open=%s%s%s%s\r\n",
-                   (unsigned)oc, (unsigned)orow,
-                   ((ow & 1U) != 0U) ? "N" : "-", ((ow & 2U) != 0U) ? "E" : "-",
-                   ((ow & 4U) != 0U) ? "S" : "-", ((ow & 8U) != 0U) ? "W" : "-",
-                   ((oo & 1U) != 0U) ? "N" : "-", ((oo & 2U) != 0U) ? "E" : "-",
-                   ((oo & 4U) != 0U) ? "S" : "-", ((oo & 8U) != 0U) ? "W" : "-");
-      }
-    }
 
     /* 3. Plan, measured.  This is the number B7 asks for (A* < 20 ms). */
     t0 = DWT->CYCCNT;
@@ -1437,23 +1306,27 @@ static uint8_t maze_run_continuous(uint32_t *abandoned)
       cont_plan_us_max = us;
     }
 
+    if (run_stop_requested() != 0U)
+    {
+      maze_stop(MAZE_STATE_IDLE);
+      dbg_printf("[maze] run stopped on request\r\n");
+      return;
+    }
+    if (r != MAZE_CONT_NO_PATH)
+    {
+      nopath = 0U;
+    }
     switch (r)
     {
       case MAZE_CONT_FINISHED:
         maze_stop(MAZE_STATE_DONE);
         dbg_printf("[maze] goal reached and stopped (continuous)\r\n");
-        return 1U;
+        return;
 
       case MAZE_CONT_ERROR:
-        maze_cont_halt();
         maze_stop(MAZE_STATE_ERROR);
-        dbg_printf("[cont] planning failed: no map cell for this pose\r\n");
-        return 1U;
-
-      case MAZE_CONT_FALLBACK:
-        dbg_printf("[cont] OGM not usable (A* %ld) - leg planner takes over\r\n",
-                   (long)info.astar);
-        return 0U;
+        dbg_printf("[maze] run failed: position or target outside the planning area\r\n");
+        return;
 
       case MAZE_CONT_NO_PATH:
         maze_cont_halt();
@@ -1464,9 +1337,9 @@ static uint8_t maze_run_continuous(uint32_t *abandoned)
         }
         if (++nopath >= (uint32_t)MAZE_CONT_NO_PATH_LIMIT)
         {
-          dbg_printf("[cont] still no route after %lu plans - leg planner takes over\r\n",
-                     (unsigned long)nopath);
-          return 0U;
+          maze_stop(MAZE_STATE_NO_PATH);
+          dbg_printf("[maze] no route after %lu plans\r\n", (unsigned long)nopath);
+          return;
         }
         osDelay(MAZE_CONT_PERIOD_MS);
         continue;
@@ -1482,28 +1355,21 @@ static uint8_t maze_run_continuous(uint32_t *abandoned)
         continue;
 
       case MAZE_CONT_WAIT:
-        /* At the goal centre and still braking: bounded, like the leg mode. */
+        /* At the goal centre and still braking. */
+        maze_cont_halt();
         waited_ms += APP_PERIOD_SLOW_MS;
-        if (waited_ms > MAZE_LEG_TIMEOUT_MS)
+        if (waited_ms > MAZE_SETTLE_TIMEOUT_MS)
         {
-          maze_cont_halt();
           maze_stop(MAZE_STATE_TIMEOUT);
-          dbg_printf("[maze] never settled at the goal centre\r\n");
-          return 1U;
+          dbg_printf("[maze] run failed: never settled at the goal centre\r\n");
+          return;
         }
         osDelay(APP_PERIOD_SLOW_MS);
         continue;
 
       case MAZE_CONT_DRIVE:
       default:
-        nopath = 0U;
         waited_ms = 0U;
-        /* A STOP that arrived while A* was running must win over this plan
-         * (REFACTOR A3): never emit a horizon after it. */
-        if (nav_stopped_since(run_stop_snap) != 0U)
-        {
-          break;   /* the check after the wait below ends the run */
-        }
         if ((info.changed != 0U) ||
             (osMessageQueueGetCount(q_path) < (uint32_t)MAZE_CONT_REFILL_AT))
         {
@@ -1515,14 +1381,14 @@ static uint8_t maze_run_continuous(uint32_t *abandoned)
         }
         if (info.changed != 0U)
         {
-          dbg_printf("[cont] path %u pts, %lu mm left%s | cost kept %ld new %ld%s | %u arcs, %u expanded, %u walls, %lu us\r\n",
+          dbg_printf("[cont] path %u pts, %lu mm left%s | cost kept %ld new %ld%s | %u arcs, %u expanded, %lu us\r\n",
                      (unsigned)info.path_points, (unsigned long)info.remaining_mm,
                      (info.ends_at_goal != 0U) ? "" : " (truncated)",
                      (info.cost_kept == PSM_COST_BLOCKED) ? -1L : (long)info.cost_kept,
                      (info.cost_new == PSM_COST_BLOCKED) ? -1L : (long)info.cost_new,
                      (info.tabu != 0U) ? " tabu" : "",
                      (unsigned)info.arcs, (unsigned)info.expanded,
-                     (unsigned)info.walls_painted, (unsigned long)us);
+                     (unsigned long)us);
         }
         break;
     }
@@ -1551,7 +1417,7 @@ static uint8_t maze_run_continuous(uint32_t *abandoned)
     {
       flags = osEventFlagsWait(evt_nav,
                                (uint32_t)APP_NAV_EVT_STOP |
-                               (uint32_t)APP_NAV_EVT_LEG_DONE |
+                               (uint32_t)APP_NAV_EVT_PATH_DONE |
                                (uint32_t)APP_NAV_EVT_BLOCKED,
                                osFlagsWaitAny, MAZE_CONT_PERIOD_MS);
       if ((flags & 0x80000000U) != 0U)
@@ -1563,7 +1429,7 @@ static uint8_t maze_run_continuous(uint32_t *abandoned)
         maze_cont_halt();
         maze_stop(MAZE_STATE_IDLE);
         dbg_printf("[maze] run stopped on request\r\n");
-        return 1U;
+        return;
       }
       if ((flags & (uint32_t)APP_NAV_EVT_BLOCKED) != 0U)
       {
@@ -1590,22 +1456,14 @@ static uint8_t maze_run_continuous(uint32_t *abandoned)
       maze_cont_set_speed_scale((float)scale_pct / 100.0f);
       cont_scale_pct = scale_pct;
 
-      if (++(*abandoned) >= (uint32_t)MAZE_MAX_ABANDONS)
+      if (++abandoned >= (uint32_t)MAZE_MAX_ABANDONS)
       {
         maze_stop(MAZE_STATE_BLOCKED);
-        dbg_printf("[maze] giving up after %lu refusals\r\n", (unsigned long)*abandoned);
-        return 1U;
-      }
-      if (*abandoned >= (uint32_t)MAZE_CONT_REFUSE_HANDOVER)
-      {
-        dbg_printf("[cont] %lu refusals - leg planner takes over (pivots at cell centres)\r\n",
-                   (unsigned long)*abandoned);
-        maze_cont_set_speed_scale(1.0f);
-        cont_scale_pct = 100U;
-        return 0U;
+        dbg_printf("[maze] giving up after %lu refusals\r\n", (unsigned long)abandoned);
+        return;
       }
       dbg_printf("[cont] refused (%lu) - speed %lu%%, replanning\r\n",
-                 (unsigned long)*abandoned, (unsigned long)scale_pct);
+                 (unsigned long)abandoned, (unsigned long)scale_pct);
       osDelay(MAZE_CONT_REFUSE_WAIT_MS);
       progress_ms = HAL_GetTick();
       calm_ms = progress_ms;
@@ -1627,363 +1485,76 @@ static uint8_t maze_run_continuous(uint32_t *abandoned)
   }
 }
 
-/* ========================================================================== */
-/* Maze run - Task 5 owns the planner, so it owns the run                     */
-/* ========================================================================== */
-/*   observe -> plan -> Q_Path -> wait for LEG_DONE | STOP | BLOCKED -> repeat
- *
- * It stays inside this task instead of spawning a ninth thread because PathGen
- * is the documented seam for a planner (path.h 9.1): it already owns Q_Cmd and
- * Q_Path, and a second owner of either would be a protocol bug.  The price is
- * that a run blocks command handling - paid for by the two mechanisms below:
- *   - the planner polls Q_Cmd at every leg boundary, so 'M'/'G' are not lost;
- *   - 'S' and 'Z' ALSO raise STOP straight from the BT RX task (cmd_sink), so
- *     an emergency stop never waits for a leg to finish.
- * A run is one leg at a time on purpose: the guard's verdict and the map's
- * observations are then re-read between legs, which is what makes a wall
- * discovered mid-run change the next target instead of the next run. */
-/* 【中文】一趟迷宫任务的主循环。每一圈做四件事：
- *   1. 观测：拿最新一帧雷达 + 当前位姿，判定当前格的四条边（maze_observe_scan）
- *   2. 规划：flood_nav 给出"下一段路"（maze_plan_leg），一般只有 1~2 个点
- *   3. 下发：把这一段塞进 Q_Path，等 PID 任务走完
- *   4. 等待：LEG_DONE 继续下一段；BLOCKED 说明防撞门拒绝了，
- *      把这条边记成墙、重新规划；超时同理。这样"撞墙一次"只损失一段路，
- *      而不是整趟任务——这是实车探索迷宫的关键。
- * 控制在调用它的任务里，而不是单开第 9 个线程：PathGen 本来就独占
- * Q_Cmd/Q_Path，再开一个写者只会引入新的竞态。 */
-static void maze_run(const cmd_msg_t *start)
+/* PathGen owns the single run and releases its resources on every exit. */
+static void maze_run(const cmd_msg_t *start, uint32_t stop_snap)
 {
-  flood_nav_config_t cfg;
-  const ui_config_t *uc;
-  uint32_t waited_ms = 0U;
-  uint32_t abandoned = 0U;   /* legs the guard refused in this run */
-  uint8_t  run_over = 0U;    /* the continuous loop already ended the run */
+  ui_config_t config = *ui_config_get();
+  maze_field_t field;
+  ogm_config_t map;
+  uint8_t clipped = 0U;
+  float goal_x;
+  float goal_y;
+  uint16_t goal_col;
+  uint16_t goal_row;
 
-  /* The field geometry is a runtime parameter now: it comes from the OLED/keys
-   * editor (ui_config.c), with the compiled-in teaching cross as the fallback
-   * preset.  A bare 'M' therefore means "run with the stored configuration",
-   * and 'M <col> <row>' overrides only the exit cell. */
-  uc = ui_config_get();
-  ui_config_to_flood(uc, &cfg);
-
+  run_stop_snap = stop_snap;
+  (void)osEventFlagsClear(evt_nav, APP_NAV_EVT_BLOCKED | APP_NAV_EVT_PATH_DONE |
+                                   APP_NAV_EVT_STOP);
+  ui_config_to_field(&config, &field);
   if ((start->x_mm != 0) || (start->y_mm != 0))
   {
-    cfg.goal.col = (uint16_t)start->x_mm;
-    cfg.goal.row = (uint16_t)start->y_mm;
+    field.goal.col = (uint16_t)start->x_mm;
+    field.goal.row = (uint16_t)start->y_mm;
   }
 
-  if (maze_begin(&cfg) != 0)
+  if ((maze_begin(&field) != 0) || (maze_ogm_window(&map, &clipped) != 0) ||
+      (ogm_begin(&map) != 0) || (maze_goal_point(&goal_x, &goal_y) != 0) ||
+      (ogm_world_to_cell(goal_x, goal_y, &goal_col, &goal_row) == 0U))
   {
-    dbg_printf("[maze] rejected map %ux%u cell %lu mm, goal %lu,%lu\r\n",
-               (unsigned)cfg.cols, (unsigned)cfg.rows,
-               (unsigned long)cfg.cell_mm,
-               (unsigned long)cfg.goal.col, (unsigned long)cfg.goal.row);
-    return;
-  }
-
-  dbg_printf("[maze] run %ux%u cell %lu mm (%s): start %lu,%lu heading %u -> goal %lu,%lu\r\n",
-             (unsigned)cfg.cols, (unsigned)cfg.rows,
-             (unsigned long)cfg.cell_mm,
-             ui_config_preset_name(uc->preset),
-             (unsigned long)cfg.start.col, (unsigned long)cfg.start.row,
-             (unsigned)cfg.initial_heading,
-             (unsigned long)cfg.goal.col, (unsigned long)cfg.goal.row);
-
-  /* Say where the map came from.  The return leg (brief 5b) is exactly a second
-   * run over the map the first one built, so "carried over" vs "starts empty"
-   * is the line that tells an operator whether the two legs were joined up -
-   * and, on the field, whether a 'Z' or a power cycle broke the chain. */
-  {
-    maze_stats_t ms0;
-
-    maze_get_stats(&ms0);
-    dbg_printf("[maze] map: %lu edges %s\r\n",
-               (unsigned long)ms0.edges_known,
-               (ms0.map_carried != 0U) ? "carried over from the previous run" :
-                                         "starts empty (new field or pose zeroed)");
-  }
-
-  /* Configure the OGM window.  This MUST happen before the guard is armed: the
-   * LiDAR task only writes the grid while the guard is armed, so this is the
-   * quiescent moment.  A different field clears the grid; the same field keeps
-   * it, which is what makes the return leg plan on the outward leg's map. */
-  {
-    ogm_config_t oc;
-    uint8_t      clipped = 0U;
-
-    if (maze_ogm_window(&oc, &clipped) == 0)
-    {
-      if (ogm_begin(&oc) != 0)
-      {
-        dbg_printf("[ogm] window rejected (%ux%u)\r\n",
-                   (unsigned)oc.window.cols, (unsigned)oc.window.rows);
-      }
-      else
-      {
-        ogm_note_clipped(clipped);
-        dbg_printf("[ogm] window %ld,%ld %ux%u @%umm%s\r\n",
-                   (long)oc.window.min_x_mm, (long)oc.window.min_y_mm,
-                   (unsigned)oc.window.cols, (unsigned)oc.window.rows,
-                   (unsigned)OGM_RES_MM,
-                   (clipped != 0U) ? " (clipped to the start end)" : "");
-        /* The map stream is independent of the guard: with 'u' bypass the car
-         * still builds the OGM (that is the only way to demo it on the current
-         * self-occluding hardware). */
-        ogm_stream_arm(1U);
-      }
-    }
-  }
-
-  (void)osEventFlagsClear(evt_nav, APP_NAV_EVT_BLOCKED | APP_NAV_EVT_LEG_DONE |
-                                   APP_NAV_EVT_STOP);
-  run_stop_snap = nav_stop_snapshot();   /* STOPs from here on end this run */
-  guard_block_reported = 0U;
-  guard_run_owner = 1U;
-  nav_run_active = 1U;
-  if (guard_bypass == 0U)
-  {
-    maze_guard_arm(1U);
-    guard_wait_first_verdict("the first leg");
+    maze_stop(MAZE_STATE_ERROR);
+    dbg_printf("[maze] run failed: rejected field or goal %u,%u outside OGM\r\n",
+               (unsigned)field.goal.col, (unsigned)field.goal.row);
   }
   else
   {
-    dbg_printf("[guard] BYPASS: running with no collision gate\r\n");
-  }
-  guard_block_reported = 0U;
+    ogm_note_clipped(clipped);
+    dbg_printf("[maze] run %ux%u cell %u mm: start %u,%u heading %u -> goal %u,%u\r\n",
+               (unsigned)field.cols, (unsigned)field.rows, (unsigned)field.cell_mm,
+               (unsigned)field.start.col, (unsigned)field.start.row,
+               (unsigned)field.initial_heading, (unsigned)field.goal.col,
+               (unsigned)field.goal.row);
+    dbg_printf("[maze] OGM: %s\r\n",
+               (ogm_version() != 0U) ? "carried over" : "starts empty");
 
-  /* Continuous mode first (default since 2026-12-06).  It returns 0 only to
-   * hand over to the leg loop below (no OGM, or A* without a route for 2 s);
-   * the leg loop then runs flood_nav, because maze_plan_leg only uses A* in
-   * MAZE_PLANNER_ASTAR mode. */
-  if ((maze_planner() == (uint8_t)MAZE_PLANNER_CONT) &&
-      (maze_run_continuous(&abandoned) != 0U))
-  {
-    run_over = 1U;
-  }
-
-  while (run_over == 0U)
-  {
-    pose_t            pose;
-    maze_leg_result_t kind = MAZE_LEG_ERROR;
-    uint32_t          flags;
-    int               n;
-
-    /* 1. Any command ends the run; path_task re-executes it from pending_cmd. */
-    if (maze_take_command() != 0U)
-    {
-      dbg_printf("[maze] interrupted by a new command, run ends\r\n");
-      maze_stop(MAZE_STATE_IDLE);
-      break;
-    }
-    if (run_stop_requested() != 0U)
-    {
-      maze_stop(MAZE_STATE_IDLE);
-      dbg_printf("[maze] run stopped on request\r\n");
-      break;
-    }
-
-    /* 2. Fresh evidence, then plan.  The snapshot is copied under a critical
-     *    section because this task can be preempted by the LiDAR task that owns
-     *    the map (the same rule as the telemetry snapshot in bt_tx_task). */
-    pose_get(&pose);
     taskENTER_CRITICAL();
-    lidar_get_scan_aged(obs_dist, obs_age, obs_ret);
+    guard_block_reported = 0U;
+    nav_run_active = 1U;
+    ogm_stream_arm(1U);
+    maze_guard_arm((guard_bypass == 0U) ? 1U : 0U);
     taskEXIT_CRITICAL();
-    (void)maze_observe_scan(&pose, obs_dist, obs_age, obs_ret);
-
-    /* Say what the observation decided.  On 2026-11-28 the car drove one
-     * perfect leg and then stopped with "no route" because that run's own
-     * observations had walled four edges - and the log said nothing about
-     * which ones, so the next session could only guess.  Bits are N/E/S/W. */
+    if (guard_bypass == 0U)
     {
-      uint8_t oc = 0U;
-      uint8_t orow = 0U;
-      uint8_t ow = 0U;
-      uint8_t oo = 0U;
-
-      if ((maze_observe_last(&oc, &orow, &ow, &oo) != 0U) && ((ow | oo) != 0U))
-      {
-        dbg_printf("[maze] obs @%u,%u wall=%s%s%s%s open=%s%s%s%s\r\n",
-                   (unsigned)oc, (unsigned)orow,
-                   ((ow & 1U) != 0U) ? "N" : "-",
-                   ((ow & 2U) != 0U) ? "E" : "-",
-                   ((ow & 4U) != 0U) ? "S" : "-",
-                   ((ow & 8U) != 0U) ? "W" : "-",
-                   ((oo & 1U) != 0U) ? "N" : "-",
-                   ((oo & 2U) != 0U) ? "E" : "-",
-                   ((oo & 4U) != 0U) ? "S" : "-",
-                   ((oo & 8U) != 0U) ? "W" : "-");
-      }
+      guard_wait_first_verdict("the first path");
     }
-
-    n = maze_plan_leg(&pose, maze_pts, Q_PATH_CAPACITY, &kind);
-
-    if (n < 0)
+    else
     {
-      dbg_printf("[maze] planning failed: no map cell for this pose\r\n");
-      maze_stop(MAZE_STATE_ERROR);
-      break;
+      dbg_printf("[guard] BYPASS: running with no collision gate\r\n");
     }
-
-    if (kind == MAZE_LEG_FINISHED)
-    {
-      maze_stop(MAZE_STATE_DONE);
-      dbg_printf("[maze] goal %lu,%lu reached and stopped\r\n",
-                 (unsigned long)cfg.goal.col, (unsigned long)cfg.goal.row);
-      break;
-    }
-    if (kind == MAZE_LEG_NO_PATH)
-    {
-      maze_stop(MAZE_STATE_NO_PATH);
-      dbg_printf("[maze] no route to %lu,%lu in the map as it stands\r\n",
-                 (unsigned long)cfg.goal.col, (unsigned long)cfg.goal.row);
-      break;
-    }
-    if (kind == MAZE_LEG_NEED_LOCATION)
-    {
-      maze_stop(MAZE_STATE_ERROR);
-      dbg_printf("[maze] planner has no valid location\r\n");
-      break;
-    }
-    if (kind == MAZE_LEG_WAIT)
-    {
-      /* At the goal centre but still rolling: let it settle, bounded. */
-      waited_ms += APP_PERIOD_SLOW_MS;
-      if (waited_ms > MAZE_LEG_TIMEOUT_MS)
-      {
-        maze_stop(MAZE_STATE_TIMEOUT);
-        dbg_printf("[maze] never settled at the goal centre\r\n");
-        break;
-      }
-      osDelay(APP_PERIOD_SLOW_MS);
-      continue;
-    }
-
-    /* 3. Hand the leg to the controller.  Record the whole leg first: the queue
-     *    is consumed as the car drives, so the dashboard needs this snapshot,
-     *    not the shrinking queue. */
-    path_note_plan(maze_pts, (uint16_t)n);
-    if (nav_stopped_since(run_stop_snap) != 0U)
-    {
-      continue;   /* STOP arrived while planning: the loop top ends the run */
-    }
-    if (maze_emit_leg(maze_pts, n) != 0U)
-    {
-      maze_stop(MAZE_STATE_ERROR);
-      break;
-    }
-    dbg_printf("[maze] leg -> %d,%d (%d waypoints)\r\n",
-               (int)maze_pts[n - 1].x_mm, (int)maze_pts[n - 1].y_mm, n);
-
-    /* 4. Wait for this leg.  The timeout covers "stuck against something the
-     *    guard does not see", which the guard cannot report because it only
-     *    vetoes motion, it does not judge progress. */
-    flags = osEventFlagsWait(evt_nav,
-                             (uint32_t)APP_NAV_EVT_STOP |
-                             (uint32_t)APP_NAV_EVT_LEG_DONE |
-                             (uint32_t)APP_NAV_EVT_BLOCKED,
-                             osFlagsWaitAny, MAZE_LEG_TIMEOUT_MS);
-    if (run_stop_requested() != 0U)
-    {
-      maze_stop(MAZE_STATE_IDLE);
-      dbg_printf("[maze] run stopped on request\r\n");
-      break;
-    }
-
-    if ((flags & 0x80000000U) != 0U)
-    {
-      /* No event at all: this leg made no measurable progress.  Two causes,
-       * same response.  With the gate armed it is the car pressed against
-       * something the guard cannot see; with guard_bypass set (debug) it is
-       * the ONLY protection there is, and a car stalling against a wall must
-       * not sit there until the battery dies.  Either way: blame the edge the
-       * planner wanted and try a different one, bounded by MAZE_MAX_ABANDONS. */
-      dbg_printf("[maze] leg timeout after %lu ms - replanning\r\n",
-                 (unsigned long)MAZE_LEG_TIMEOUT_MS);
-
-      if (maze_abandon_leg() != 0U)
-      {
-        dbg_printf("[maze] cell sealed after %u refusals, rerouting\r\n",
-                   (unsigned)MAZE_FAIL_LIMIT);
-      }
-      (void)osEventFlagsClear(evt_nav, (uint32_t)APP_NAV_EVT_BLOCKED);
-      guard_block_reported = 0U;
-
-      if (++abandoned >= (uint32_t)MAZE_MAX_ABANDONS)
-      {
-        maze_stop(MAZE_STATE_TIMEOUT);
-        dbg_printf("[maze] giving up after %lu abandoned legs\r\n",
-                   (unsigned long)abandoned);
-        break;
-      }
-      osDelay(APP_PERIOD_SLOW_MS);
-      continue;
-    }
-    if ((flags & (uint32_t)APP_NAV_EVT_BLOCKED) != 0U)
-    {
-      /* The guard refused this leg's motion.  On an unknown map that is the
-       * NORMAL first contact with a wall: the planner is optimistic until it
-       * has evidence.  Ending the run here (the pre-2026-11-28 behaviour)
-       * meant one wall ended the whole attempt, so instead record the refused
-       * edge as a wall and plan again from where the car actually is.
-       *
-       * The flag MUST be cleared: leaving it set makes the next
-       * osEventFlagsWait return immediately with the same BLOCKED and the loop
-       * would spin without ever planning. */
-      if (maze_abandon_leg() != 0U)
-      {
-        dbg_printf("[maze] cell sealed after %u refusals, rerouting\r\n",
-                   (unsigned)MAZE_FAIL_LIMIT);
-      }
-      (void)osEventFlagsClear(evt_nav, (uint32_t)APP_NAV_EVT_BLOCKED);
-      guard_block_reported = 0U;
-
-      if (++abandoned >= (uint32_t)MAZE_MAX_ABANDONS)
-      {
-        maze_stop(MAZE_STATE_BLOCKED);
-        dbg_printf("[maze] giving up after %lu refused legs\r\n",
-                   (unsigned long)abandoned);
-        break;
-      }
-      dbg_printf("[maze] leg refused by the guard (%lu) - replanning\r\n",
-                 (unsigned long)abandoned);
-      osDelay(APP_PERIOD_SLOW_MS);
-      continue;
-    }
-
-    /* Nothing was refused and nothing stopped: LEG_DONE.  The car has just
-     * driven across the edge the planner asked for, so record that as proof
-     * it is open - before the next observation gets a chance to call it a
-     * wall, which is exactly what happened on the first field run. */
-    maze_note_traversed();
-
-    waited_ms = 0U;   /* LEG_DONE: plan the next one */
+    maze_run_continuous();
   }
 
-  /* Disarm before returning: from here on no mode is driving on a guard that
-   * belongs to a run which has already ended, and no scan is integrated into a
-   * map whose window may change on the next run. */
+  taskENTER_CRITICAL();
+  maze_cont_halt();
   ogm_stream_arm(0U);
-  guard_run_owner = 0U;
-  nav_run_active = 0U;
   maze_guard_arm(0U);
   guard_req_v_mm_s = 0.0f;
   guard_req_w_dps = 0.0f;
-
-  {
-    maze_stats_t ms;
-    maze_get_stats(&ms);
-    dbg_printf("[maze] summary: legs %lu this run / %lu total | obs %lu (%lu wall) | guard %lu veto / %lu checks, wc %lu us | blocked %lu\r\n",
-               (unsigned long)ms.run_legs, (unsigned long)ms.legs,
-               (unsigned long)ms.observations, (unsigned long)ms.walls_seen,
-               (unsigned long)ms.guard_stops, (unsigned long)ms.guard_checks,
-               (unsigned long)ms.guard_us_max, (unsigned long)ms.blocked);
-  }
+  nav_run_active = 0U;
+  taskEXIT_CRITICAL();
 }
 
 static void path_task(void *argument)
 {
-  static path_point_t pts[Q_PATH_CAPACITY];
   cmd_msg_t cmd;
   (void)argument;
 
@@ -1991,107 +1562,23 @@ static void path_task(void *argument)
 
   for (;;)
   {
-    if (has_pending_cmd != 0U)
-    {
-      has_pending_cmd = 0U;
-      cmd = pending_cmd;
-    }
-    else if (osMessageQueueGet(q_cmd, &cmd, NULL, osWaitForever) != osOK)
+    if (osMessageQueueGet(q_cmd, &cmd, NULL, osWaitForever) != osOK)
     {
       continue;
     }
 
-    if (cmd.type == (uint8_t)CMD_TYPE_GO)
+    if (cmd.type == (uint8_t)CMD_TYPE_MAZE)
     {
-      pose_t pose;
-      int n;
-      int i;
-      uint8_t put_failed = 0U;
+      uint32_t stop_before_reset = nav_stop_snapshot();
 
-      pose_get(&pose);
-
-      /* Axis-aligned path (Block 4.5 Part 2 slide 3): straight up the +y
-       * corridor first, then one 90 degree turn, then along the x corridor.
-       * A straight line would make the car turn first and drive diagonally,
-       * which is not the demonstrated path shape.  Until odometry is
-       * calibrated, pose is (0,0) at boot, so this is "where we think we are"
-       * to the commanded point.  No obstacle avoidance - that belongs to the
-       * final development block (CODING_STANDARDS 9.1). */
-      n = path_generate_manhattan((int16_t)lroundf(pose.x_mm),
-                                  (int16_t)lroundf(pose.y_mm),
-                                  cmd.x_mm, cmd.y_mm, pts, Q_PATH_CAPACITY);
-      if (n < 0)
+      while ((g_pose_reset_req != 0U) && (nav_stopped_since(stop_before_reset) == 0U))
       {
-        /* Does not fit in Q_Path: refuse rather than emit a partial path that
-         * would silently stop the car in the middle of the field. */
-        rtos_stats.q_path_timeout++;
-        dbg_printf("[nav] G %d %d: path does not fit in Q_Path (%d)\r\n",
-                   (int)cmd.x_mm, (int)cmd.y_mm, n);
-        continue;
+        osDelay(1U);
       }
-
-      /* 'G' is guarded from 2026-11-28 (it was not, and a 1.4 m run drove into
-       * a wall).  Arm first and wait for a verdict, exactly like a maze leg:
-       * arming without waiting would make the control task veto on its first
-       * cycle simply because no verdict exists yet.  Nothing is armed here if
-       * the path does not fit, because that case returned above. */
-      (void)osEventFlagsClear(evt_nav, APP_NAV_EVT_BLOCKED);
-      guard_block_reported = 0U;
-      if (guard_bypass == 0U)
+      if (nav_stopped_since(stop_before_reset) == 0U)
       {
-        maze_guard_arm(1U);
-        guard_wait_first_verdict("the 'G' run");
+        maze_run(&cmd, stop_before_reset);
       }
-      else
-      {
-        dbg_printf("[guard] BYPASS: 'G' run accepted with no collision gate\r\n");
-      }
-      guard_block_reported = 0U;
-
-      /* A new target replaces the old one entirely.  The queue is filled FIRST
-       * and the notification is raised afterwards, so the PID task can never
-       * wake up to "new path" and find Q_Path still empty (it is the higher
-       * priority of the two). */
-      (void)osMessageQueueReset(q_path);
-      path_note_generated((uint32_t)n);
-
-      for (i = 0; i < n; i++)
-      {
-        /* Producer blocks with a timeout: waypoints must not be dropped, but a
-         * stuck consumer must not hang PathGen either (CODING_STANDARDS 2.2). */
-        if (osMessageQueuePut(q_path, &pts[i], 0U, APP_Q_PATH_PUT_TMO_MS) != osOK)
-        {
-          path_note_put_timeout();
-          rtos_stats.q_path_timeout++;
-          put_failed = 1U;
-          break;
-        }
-      }
-
-      if (put_failed == 0U)
-      {
-        (void)osEventFlagsSet(evt_nav, APP_NAV_EVT_NEW_PATH);
-      }
-
-      if (put_failed != 0U)
-      {
-        dbg_printf("[nav] Q_Path full after %d/%d points, path abandoned\r\n", i, n);
-        (void)osMessageQueueReset(q_path);
-        nav_raise_stop();
-      }
-      else
-      {
-        dbg_printf("[nav] G %d %d accepted, %d waypoints\r\n",
-                   (int)cmd.x_mm, (int)cmd.y_mm, n);
-      }
-    }
-    else if (cmd.type == (uint8_t)CMD_TYPE_MAZE)
-    {
-      /* 'M' / 'M <col> <row>': let flood_nav plan the route and the LiDAR guard
-       * gate it.  maze_run() returns when the goal is reached, a command
-       * arrives, the guard vetoes or the leg times out - all of which leave the
-       * car stopped and the reason printed. */
-      maze_run(&cmd);
     }
     else if (cmd.type == (uint8_t)CMD_TYPE_STOP)
     {
@@ -2101,7 +1588,6 @@ static void path_task(void *argument)
       /* An explicit stop ends whatever owned the guard.  The control task also
        * disarms when it runs out of waypoints, but that branch does not run if
        * the car was already stopped, so a stop must release it here too. */
-      guard_run_owner = 0U;
       maze_guard_arm(0U);
       dbg_printf("[nav] STOP: Q_Path cleared, PWM to 0\r\n");
     }
@@ -2115,17 +1601,8 @@ static void path_task(void *argument)
       (void)osMessageQueueReset(q_path);
       nav_raise_stop();
       path_note_aborted();
-      guard_run_owner = 0U;
       maze_guard_arm(0U);
-      /* The pose origin is about to move to wherever the car is standing, so
-       * every edge in the kept map is suddenly in the wrong place.  Drop it
-       * here, in the planner's own task: maze_forget_map() must not be called
-       * from the command sink, which runs at a lower priority and could be
-       * preempted in the middle of the update. */
-      maze_forget_map();
-      /* The OGM is anchored to the same pose frame; the origin is moving, so
-       * its cells are wrong in exactly the same way.  Cleared here, before the
-       * Pose task publishes the new origin. */
+      /* The grid uses the old pose origin. */
       ogm_forget();
       g_pose_reset_req = 1U;
       icp_reset_req = 1U;   /* the ICP reference is in the old frame */
@@ -2292,23 +1769,6 @@ static void console_poll(void)
       }
     }
   }
-  else if ((ch == (uint8_t)'p') || (ch == (uint8_t)'P'))
-  {
-    /* Planner switch, cycles C(ontinuous, default) -> F(lood_nav legs) ->
-     * A(* legs) -> C.  It does not move the car by itself: the next run (or,
-     * for F/A, the next leg) uses the selected planner.  C and A fall back to
-     * flood_nav when the OGM is not ready. */
-    uint8_t cur = maze_planner();
-    uint8_t next = (cur == (uint8_t)MAZE_PLANNER_CONT) ? (uint8_t)MAZE_PLANNER_FLOOD :
-                   ((cur == (uint8_t)MAZE_PLANNER_FLOOD) ? (uint8_t)MAZE_PLANNER_ASTAR :
-                                                          (uint8_t)MAZE_PLANNER_CONT);
-
-    maze_set_planner(next);
-    dbg_printf("[plan] %s\r\n",
-               (next == (uint8_t)MAZE_PLANNER_CONT)  ? "C: continuous A* + smoothing (next run)" :
-               (next == (uint8_t)MAZE_PLANNER_FLOOD) ? "F: flood_nav legs (11-28 behaviour)" :
-                                                      "A: A* legs, stop-and-go");
-  }
   else if ((ch == (uint8_t)'c') || (ch == (uint8_t)'C'))
   {
     /* Zero the odometry - via the command queue, not by poking the Pose task's
@@ -2353,7 +1813,7 @@ static void console_poll(void)
   {
     dbg_printf("[cmd] s=stop lidar g=restart lidar f/b=both fwd/rev "
                "l/r=left/right only x=stop c=zero enc+map e=read enc i=prio demo d=i2c scan "
-               "m=maze run k=key probe a=A* probe p=planner C/F/A "
+               "m=maze run k=key probe a=A* probe "
                "w/q=brake test straight/pivot (floor, 1 m clear) j=ICP shadow/apply "
                "u=collision gate bypass (UNSAFE) h=help\r\n");
   }
@@ -2517,7 +1977,7 @@ static void bt_tx_task(void *argument)
       nv.pwm_l = a;
       nv.pwm_r = b;
       nv.maze_state = (uint8_t)maze_state_letter(mzs.state);
-      nv.planner = maze_planner_letter();
+      nv.planner = 'C';
       nv.flags = (uint8_t)(((guard_bypass != 0U) ? 0x01U : 0U) |
                            ((s.saturated != 0U) ? 0x02U : 0U) |
                            ((pp.heading_src != 0U) ? 0x04U : 0U) |
@@ -2685,7 +2145,7 @@ static void status_line_1hz(void)
 
   /* ---- line 2: pose, Q_Path, path progress, maze ----------------------- */
   h10 = (int32_t)lroundf(p.heading_deg * 10.0f);
-  dbg_printf("[1s] P: eh%ld.%ld ex%ld ey%ld | QP: %lu | PATH: g%lu r%lu | MZ: %c%c %lu,%lu l%lu e%lu pu%lu/%lu | MAP: %s k%lu/%u o%lu s%lu u%lu\r\n",
+  dbg_printf("[1s] P: eh%ld.%ld ex%ld ey%ld | QP: %lu | PATH: g%lu r%lu | MZ: %c%c %lu,%lu pu%lu/%lu | MAP: %s k%lu/%u o%lu s%lu u%lu\r\n",
              (long)(h10 / 10),
              (long)((h10 % 10 < 0) ? -(h10 % 10) : (h10 % 10)),
              (long)lroundf(p.x_mm),
@@ -2694,11 +2154,9 @@ static void status_line_1hz(void)
              (unsigned long)ps.generated,
              (unsigned long)ps.reached,
              maze_state_letter(mz.state),
-             (char)maze_planner_letter(),
+             (char)'C',
              (unsigned long)mz.goal_col,
              (unsigned long)mz.goal_row,
-             (unsigned long)mz.legs,
-             (unsigned long)mz.edges_known,
              (unsigned long)cont_plan_us_last,
              (unsigned long)cont_plan_us_max,
              (og.valid != 0U) ? "on" : "--",
@@ -2746,7 +2204,7 @@ static void status_line_1hz(void)
              (unsigned long)((hold_us % 1000U) / 100U),
              (unsigned long)rs.heap_free,
              (unsigned)rs.heap_total,
-             (unsigned)0U,   /* IWDG is not enabled yet - see HANDOVER section 7 */
+             (unsigned)(wdg_feeds() != 0U),
              (unsigned long)imu_hz);
 
   /* ---- line 4: stacks, in the documented order ------------------------- */
@@ -2787,7 +2245,7 @@ static void status_line_1hz(void)
   /* ---- line 7: the failure counters CODING_STANDARDS 5.5 requires ------ */
   /* Label note: the old label "imu2" printed as "imu20" when the value was 0,
    * which reads like the number 20.  Renamed to iw (IMU wait timeouts). */
-  dbg_printf("[1s] CNT: ql%lu qc%lu qpt%lu imu%lu bt(s%lu r%lu o%lu u%lu) log%lu iw%lu mz(b%lu s%lu o%lu nr%lu)\r\n",
+  dbg_printf("[1s] CNT: ql%lu qc%lu qpt%lu imu%lu bt(s%lu r%lu o%lu u%lu) log%lu iw%lu mz(b%lu s%lu nr%lu)\r\n",
              (unsigned long)rs.blocks_dropped,
              (unsigned long)rs.q_cmd_overwrite,
              (unsigned long)rs.q_path_timeout,
@@ -2800,7 +2258,6 @@ static void status_line_1hz(void)
              (unsigned long)rs.imu_wait_timeouts,
              (unsigned long)mz.blocked,
              (unsigned long)mz.guard_stops,
-             (unsigned long)mz.observations,
              (unsigned long)mz.no_return_bins);
 
   /* ---- line 8: supervision - decoupled (REFACTOR A2, 2026-12-07) -------- *
@@ -3534,10 +2991,10 @@ void app_rtos_get_stats(app_rtos_stats_t *out)
 void vApplicationStackOverflowHook(TaskHandle_t xTask, char *pcTaskName)
 {
   (void)xTask;
-  (void)pcTaskName;
 
   taskDISABLE_INTERRUPTS();
   motor_emergency_off();   /* the car must not keep driving on a dead system */
+  app_record_stack_overflow(pcTaskName);
   for (;;)
   {
   }

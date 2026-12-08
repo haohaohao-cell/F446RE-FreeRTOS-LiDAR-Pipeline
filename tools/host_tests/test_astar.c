@@ -602,6 +602,37 @@ static void test_from_ogm(void)
   }
 }
 
+static void test_relax_start(void)
+{
+  ogm_config_t cfg = {0};
+  pose_t p = {0};
+  uint16_t dist[360] = {800U};
+  uint32_t age[360] = {0};
+  uint8_t has[360] = {1U};
+
+  cfg.window.cols = OGM_MAX_COLS;
+  cfg.window.rows = OGM_MAX_ROWS;
+  p.valid = 1U;
+  p.x_mm = 500.0f;
+  p.y_mm = 500.0f;
+
+  ogm_init();
+  check(ogm_begin(&cfg) == 0, "near-wall test configures OGM");
+  ogm_update(&p, dist, age, has, 0U);
+  ogm_update(&p, dist, age, has, 0U);
+  p.y_mm = 550.0f;
+  ogm_update(&p, dist, age, has, 0U);
+  ogm_update(&p, dist, age, has, 0U);
+
+  check(astar_grid_from_ogm(&grid) == 0, "near-wall test builds the planning grid");
+  check(astar_grid_blocked(&grid, 11U, 5U) != 0U, "full inflation blocks the start");
+  check(astar_grid_relax_start(&grid, 1150, 550) != 0U, "known-free start passes the recovery check");
+  check(astar_grid_blocked(&grid, 11U, 5U) == 0U, "known-free start can exit its inflation ring");
+  check(astar_grid_blocked(&grid, 12U, 5U) != 0U, "clearance next to the wall is retained");
+  check(astar_grid_blocked(&grid, 13U, 5U) != 0U, "occupied wall remains blocked");
+  check(astar_grid_relax_start(&grid, 1300, 550) == 0U, "an occupied start cannot pass recovery");
+}
+
 /* The ORIGINAL astar_grid_from_ogm (8x8 scan per planning cell through
  * ogm_cell_state), kept here as the reference for the separable version. */
 static void ref_grid_from_ogm(astar_grid_t *g)
@@ -742,6 +773,7 @@ int main(void)
   test_unknown_cost();
   test_random_against_dijkstra();
   test_from_ogm();
+  test_relax_start();
   test_from_ogm_equivalence();
 
   printf("\nPASS: %d checks, %d failures\n", checks, failures);

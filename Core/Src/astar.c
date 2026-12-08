@@ -19,6 +19,7 @@
 #include "astar.h"
 
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "ogm.h"
@@ -428,6 +429,70 @@ static uint8_t astar_world_to_cell(const astar_grid_t *g, int32_t x_mm, int32_t 
   *col = (uint16_t)c;
   *row = (uint16_t)r;
   return 1U;
+}
+
+uint8_t astar_grid_relax_start(astar_grid_t *g, int32_t x_mm, int32_t y_mm)
+{
+  uint16_t sc;
+  uint16_t sr;
+  int32_t dc;
+  int32_t dr;
+  const ogm_window_t *w = ogm_get_window();
+  const int32_t clearance = (int32_t)ASTAR_INFLATE_OGM_CELLS - 1;
+
+  if ((g == NULL) || (ogm_valid() == 0U) ||
+      (astar_world_to_cell(g, x_mm, y_mm, &sc, &sr) == 0U))
+  {
+    return 0U;
+  }
+  if (astar_grid_blocked(g, sc, sr) == 0U)
+  {
+    return 1U;
+  }
+
+  /* Only a short exit from the start's inflation ring. Require a known
+   * free footprint and retain 100 mm of obstacle inflation in that area. */
+  for (dr = -2; dr <= 2; dr++)
+  {
+    for (dc = -2; dc <= 2; dc++)
+    {
+      int32_t col = (int32_t)sc + dc;
+      int32_t row = (int32_t)sr + dr;
+      int32_t c = 2 * col;
+      int32_t r = 2 * row;
+      int32_t x;
+      int32_t y;
+      uint8_t clear = 1U;
+
+      if ((abs(dc) + abs(dr) > 2) ||
+          (c < clearance) || (r < clearance) ||
+          (c + 1 + clearance >= (int32_t)w->cols) ||
+          (r + 1 + clearance >= (int32_t)w->rows) ||
+          (astar_grid_blocked(g, (uint16_t)col, (uint16_t)row) == 0U) ||
+          (astar_bit(s_free[r], c) == 0U) || (astar_bit(s_free[r], c + 1) == 0U) ||
+          (astar_bit(s_free[r + 1], c) == 0U) || (astar_bit(s_free[r + 1], c + 1) == 0U))
+      {
+        continue;
+      }
+
+      for (y = r - clearance; (y <= r + 1 + clearance) && clear; y++)
+      {
+        for (x = c - clearance; x <= c + 1 + clearance; x++)
+        {
+          if (ogm_cell_state((uint16_t)x, (uint16_t)y) == OGM_OCCUPIED)
+          {
+            clear = 0U;
+            break;
+          }
+        }
+      }
+      if (clear != 0U)
+      {
+        (void)astar_grid_set(g, (uint16_t)col, (uint16_t)row, 0U, 0U);
+      }
+    }
+  }
+  return (astar_grid_blocked(g, sc, sr) == 0U) ? 1U : 0U;
 }
 
 astar_result_t astar_plan(const astar_grid_t *g,

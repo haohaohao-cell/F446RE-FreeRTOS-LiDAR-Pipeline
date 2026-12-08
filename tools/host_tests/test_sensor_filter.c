@@ -2,11 +2,8 @@
  *
  * WHAT IS CHECKED
  *   - a clean scan passes through untouched;
- *   - a one-bin phantom obstacle (glossy panel / wheel arch) is removed and the
- *     hole it leaves is filled from the two neighbours;
- *   - a one-bin through-the-wall return is removed;
- *   - one-bin dropouts are filled, but only when the neighbours agree, and two
- *     consecutive holes never cascade;
+ *   - isolated phantom and through-the-wall returns are discarded;
+ *   - no-echo bins stay unmeasured;
  *   - the range, quality, stale and no-return policies and their counters;
  *   - the circular wrap at bin 0;
  *   - idempotence: filtering a filtered scan changes nothing;
@@ -76,8 +73,8 @@ static void test_clean(void)
   check(st.bins == 360U, "stats count 360 bins");
   check(st.in_valid == 360U, "stats count 360 valid returns");
   check(st.out_valid == 360U, "stats count 360 valid outputs");
-  check((st.near_spikes == 0U) && (st.far_spikes == 0U) && (st.filled == 0U),
-        "a clean scan has no spikes and no fills");
+  check((st.near_spikes == 0U) && (st.far_spikes == 0U),
+        "a clean scan has no spikes");
 }
 
 static void test_near_spike(void)
@@ -86,9 +83,7 @@ static void test_near_spike(void)
   dist[100] = 500U;   /* 500 mm closer than both neighbours */
   scan_filter_apply(dist, age, has, qual, out_dist, out_has, &st);
   check(st.near_spikes == 1U, "one near spike counted");
-  check(st.filled == 1U, "the hole left by the spike is filled");
-  check((out_has[100] == 1U) && (out_dist[100] == 1000U),
-        "the phantom is replaced by the wall behind it");
+  check(out_has[100] == SCAN_DISCARDED, "near spike adds no map evidence");
   check(out_has[99] && out_has[101], "the neighbours are untouched");
 }
 
@@ -98,38 +93,16 @@ static void test_far_spike(void)
   dist[200] = 3000U;   /* a ray through the wall */
   scan_filter_apply(dist, age, has, qual, out_dist, out_has, &st);
   check(st.far_spikes == 1U, "one far spike counted");
-  check((out_has[200] == 1U) && (out_dist[200] == 1000U),
-        "the through-the-wall return is replaced by the wall");
+  check(out_has[200] == SCAN_DISCARDED, "far spike adds no map evidence");
 }
 
 static void test_holes(void)
 {
-  /* One-bin hole between agreeing neighbours: filled. */
   clean_scan(1000U);
   has[50] = 0U;
   dist[50] = 0U;
   scan_filter_apply(dist, age, has, qual, out_dist, out_has, &st);
-  check(st.filled == 1U, "a single dropout is filled");
-  check((out_has[50] == 1U) && (out_dist[50] == 1000U), "the fill uses the neighbours");
-
-  /* One-bin hole between disagreeing neighbours: not filled. */
-  clean_scan(1000U);
-  has[50] = 0U;
-  dist[50] = 0U;
-  dist[49] = 500U;
-  dist[51] = 3000U;
-  scan_filter_apply(dist, age, has, qual, out_dist, out_has, &st);
-  check(out_has[50] == 0U, "a hole between disagreeing neighbours stays a hole");
-
-  /* Two consecutive holes: never cascade. */
-  clean_scan(1000U);
-  has[50] = 0U;
-  has[51] = 0U;
-  dist[50] = 0U;
-  dist[51] = 0U;
-  scan_filter_apply(dist, age, has, qual, out_dist, out_has, &st);
-  check((out_has[50] == 0U) && (out_has[51] == 0U),
-        "two consecutive holes are not invented");
+  check(out_has[50] == SCAN_NO_ECHO, "a dropout stays unmeasured");
 }
 
 static void test_gates(void)
@@ -150,18 +123,11 @@ static void test_gates(void)
   check(st.gated_quality == 1U, "quality 0 is gated");
   check(st.stale == 1U, "stale bins are gated");
   check(st.no_return == 1U, "no-return bins are counted, not gated");
-  /* A gated bin IS a hole, so the fill stage may put the wall behind it back:
-   * that is the point of the filter (the distance was not evidence, the
-   * neighbours' agreement is). */
-  check((out_has[10] == 1U) && (out_dist[10] == 1000U),
-        "own-body return is replaced by the wall behind it");
-  check((out_has[20] == 1U) && (out_dist[20] == 1000U),
-        "beyond-range return is replaced by the wall");
-  check((out_has[30] == 1U) && (out_dist[30] == 1000U),
-        "quality-0 return is replaced by the wall");
-  check((out_has[40] == 1U) && (out_dist[40] == 1000U),
-        "stale return is replaced by the fresh neighbours");
-  check(out_has[70] == 0U, "a gated bin between disagreeing neighbours stays a hole");
+  check(out_has[10] == SCAN_DISCARDED, "own-body return stays discarded");
+  check(out_has[20] == SCAN_DISCARDED, "beyond-range return stays discarded");
+  check(out_has[30] == SCAN_DISCARDED, "quality-0 return stays discarded");
+  check(out_has[40] == SCAN_DISCARDED, "stale return stays discarded");
+  check(out_has[70] == SCAN_DISCARDED, "a gated bin without a surface match cannot clear the map");
 
   /* The quality gate is optional: with a NULL quality array the same scan keeps
    * bin 30 (the caller may not have the quality bytes). */
@@ -178,7 +144,7 @@ static void test_wrap(void)
   dist[0] = 400U;
   scan_filter_apply(dist, age, has, qual, out_dist, out_has, &st);
   check(st.near_spikes == 1U, "a spike at bin 0 uses bin 359 as a neighbour");
-  check((out_has[0] == 1U) && (out_dist[0] == 1000U), "the wrap fill is the wall");
+  check(out_has[0] == SCAN_DISCARDED, "the wrap spike is discarded");
 }
 
 static void test_idempotent(void)
@@ -208,7 +174,6 @@ static void test_idempotent(void)
     }
   }
   check(same == 1, "filtering an already filtered scan changes nothing");
-  check(st.filled == 0U, "a filtered scan has no holes left to fill");
 }
 
 static void test_median(void)

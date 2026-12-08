@@ -1,6 +1,7 @@
 /* Host-side unit test for path.c: waypoint generation + the tracking law.
  * Checks the geometry and the kinematics sign conventions, not the tuning. */
 #include <math.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 

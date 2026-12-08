@@ -9,12 +9,12 @@ REM  does NOT zero between the legs - a 'Z' in the middle would drop the maze ma
 REM  and the way home would be a second exploration from scratch.
 REM
 REM  Put the car in the START cell (5x5 MAZE5 preset: cell 1,5) facing the maze,
-REM  then double-click.  Watch COM8 for the two "[maze] map:" lines: the second
-REM  must say "carried over from the previous run".
+REM  then double-click.  Watch COM8 for the two "[maze] OGM:" lines: the second
+REM  must say "carried over".
 setlocal
 set PS=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe
 "%PS%" -NoProfile -ExecutionPolicy Bypass -Command "& '%~dp0..\tools\maze_trip.ps1'"
 echo.
 echo   Round trip: Start (1,5) -> Exit (5,1) -> Start.  Both legs timed.
-echo   COM8 must show "map: ... carried over" for the second leg.
+echo   COM8 must show "[maze] OGM: carried over" for the second leg.
 pause

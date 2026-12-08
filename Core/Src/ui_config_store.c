@@ -99,7 +99,7 @@ int ui_config_store_load(ui_config_t *out)
   {
     return (int)UI_CONFIG_ERR_CRC;   /* nothing stored yet: caller uses a preset */
   }
-  *out = *ui_config_at(best_offset);
+  ui_config_load_record(out, ui_config_at(best_offset));
   return (int)UI_CONFIG_OK;
 }
 

@@ -1,16 +1,6 @@
 /* -----------------------------------------------------------------------------
  * astar.h - A* on the occupancy grid (brief section 5b), as a parallel option.
  *
- * WHY THIS FILE EXISTS
- * --------------------
- * The firmware already had a planner: flood_nav, a BFS distance field on a
- * cell-edge graph, with 55 895 checks and one field-proven run.  The brief,
- * however, names "A* global path planning on the OGM" specifically.  This
- * module is that planner, and it is deliberately NOT wired in as the default:
- * decision D3 keeps flood_nav in charge until A* wins both on the host (path
- * length / expanded nodes / time) and on the field.  The single Start->Exit
- * success is the project's only fragile asset; it is not the experiment.
- *
  * TWO LAYERS, SO THE PLANNER IS TESTABLE WITHOUT A SENSOR
  * -------------------------------------------------------
  *   astar_grid_t   a small 10 cm boolean grid (blocked / unknown), either built
@@ -125,6 +115,11 @@ uint8_t astar_grid_unknown(const astar_grid_t *g, uint16_t col, uint16_t row);
  * not, or if the pooled grid would be empty. */
 int astar_grid_from_ogm(astar_grid_t *g);
 
+/* Locally relax inflation around a blocked start. Call immediately after
+ * astar_grid_from_ogm(g), with that same grid. Returns 1 if the start is
+ * available, 0 if it remains blocked or lies outside the grid. */
+uint8_t astar_grid_relax_start(astar_grid_t *g, int32_t x_mm, int32_t y_mm);
+
 /* ========================================================================== */
 /* Search                                                                     */
 /* ========================================================================== */
@@ -135,13 +130,12 @@ int astar_grid_from_ogm(astar_grid_t *g);
  * goal, and intermediate points are the cell centres where the direction
  * changes.  If the path has more turns than max_points the first max_points are
  * written, stats->truncated is set and ASTAR_OK is returned - a receding-horizon
- * caller re-plans after the next leg, exactly like flood_nav's lookahead.
+ * caller re-plans on the next cycle.
  *
  * ASTAR_NO_PATH is a normal answer, not an error: the OGM may simply not know a
- * route yet.  The caller keeps flood_nav as the fallback.
+ * route yet.
  *
- * Not thread-safe: the work arrays are static.  PathGen task only (single
- * caller), like flood_nav. */
+ * Not thread-safe: the work arrays are static.  PathGen task only (single caller). */
 astar_result_t astar_plan(const astar_grid_t *g,
                           int32_t start_x_mm, int32_t start_y_mm,
                           int32_t goal_x_mm, int32_t goal_y_mm,

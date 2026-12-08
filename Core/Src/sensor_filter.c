@@ -11,7 +11,7 @@
 typedef struct
 {
   uint16_t dist;
-  uint8_t  valid;
+  uint8_t  state;
 } scan_cand_t;
 
 void scan_filter_apply(const uint16_t *dist, const uint32_t *age,
@@ -41,7 +41,7 @@ void scan_filter_apply(const uint16_t *dist, const uint32_t *age,
     uint16_t d = dist[b];
 
     st.bins++;
-    cand[b].valid = 0U;
+    cand[b].state = SCAN_DISCARDED;
     cand[b].dist = 0U;
 
     if (age[b] > SCAN_FILTER_STALE_MS)
@@ -49,9 +49,14 @@ void scan_filter_apply(const uint16_t *dist, const uint32_t *age,
       st.stale++;
       continue;
     }
-    if ((has[b] == 0U) || (d == 0U))
+    if (has[b] == SCAN_NO_ECHO)
     {
+      cand[b].state = SCAN_NO_ECHO;
       st.no_return++;
+      continue;
+    }
+    if (has[b] == SCAN_DISCARDED)
+    {
       continue;
     }
     if ((d < SCAN_FILTER_MIN_MM) || (d > SCAN_FILTER_MAX_MM))
@@ -64,7 +69,7 @@ void scan_filter_apply(const uint16_t *dist, const uint32_t *age,
       st.gated_quality++;
       continue;
     }
-    cand[b].valid = 1U;
+    cand[b].state = SCAN_RETURN;
     cand[b].dist = d;
     st.in_valid++;
   }
@@ -82,11 +87,11 @@ void scan_filter_apply(const uint16_t *dist, const uint32_t *age,
     uint16_t lo;
     uint16_t hi;
 
-    if (cand[b].valid == 0U)
+    if (cand[b].state != SCAN_RETURN)
     {
       continue;
     }
-    if ((cand[prev].valid == 0U) || (cand[next].valid == 0U))
+    if ((cand[prev].state != SCAN_RETURN) || (cand[next].state != SCAN_RETURN))
     {
       continue;
     }
@@ -109,52 +114,13 @@ void scan_filter_apply(const uint16_t *dist, const uint32_t *age,
   /* ---- write the survivors --------------------------------------------- */
   for (b = 0U; b < SENSOR_FILTER_BINS; b++)
   {
-    if ((cand[b].valid != 0U) && (spike[b] == 0U))
-    {
-      out_dist[b] = cand[b].dist;
-      out_has[b] = 1U;
-    }
-    else
-    {
-      out_dist[b] = 0U;
-      out_has[b] = 0U;
-    }
-  }
-
-  /* ---- stage 5: fill one-bin holes ------------------------------------- *
-   * A hole between two returns that agree within SCAN_FILTER_FILL_MM is almost
-   * always a dropout on the same surface.  The fill is written from the
-   * SURVIVOR array, so a run of two or more holes cannot cascade: each hole
-   * needs two real neighbours in the output. */
-  for (b = 0U; b < SENSOR_FILTER_BINS; b++)
-  {
-    uint16_t prev = (b == 0U) ? (uint16_t)(SENSOR_FILTER_BINS - 1U) : (uint16_t)(b - 1U);
-    uint16_t next = (b == (uint16_t)(SENSOR_FILTER_BINS - 1U)) ? 0U : (uint16_t)(b + 1U);
-    uint16_t a;
-    uint16_t c;
-
-    if (out_has[b] != 0U)
-    {
-      continue;
-    }
-    if ((out_has[prev] == 0U) || (out_has[next] == 0U))
-    {
-      continue;
-    }
-    a = out_dist[prev];
-    c = out_dist[next];
-    if (((a > c) ? (a - c) : (c - a)) > SCAN_FILTER_FILL_MM)
-    {
-      continue;
-    }
-    out_dist[b] = (uint16_t)((a + c) / 2U);
-    out_has[b] = 1U;
-    st.filled++;
+    out_has[b] = (spike[b] != 0U) ? SCAN_DISCARDED : cand[b].state;
+    out_dist[b] = (out_has[b] == SCAN_RETURN) ? cand[b].dist : 0U;
   }
 
   for (b = 0U; b < SENSOR_FILTER_BINS; b++)
   {
-    if (out_has[b] != 0U)
+    if (out_has[b] == SCAN_RETURN)
     {
       st.out_valid++;
     }

@@ -13,9 +13,9 @@
  * A fixed-window, 50 mm, int8 log-odds occupancy grid in the POSE frame
  * (pose.h: +x right, +y forward, origin = the axle/LiDAR origin at power-up).
  * One ray from one bearing:
- *   - every cell the ray crosses before its endpoint gets l_free,
- *   - the endpoint cell gets l_occ if the ray really stopped on something,
- *   - a no-echo ray frees the cells up to the assumed range and marks nothing.
+ *   - each valid return adds l_free before its one-cell endpoint margin,
+ *   - a hit in range adds l_occ to the endpoint cell,
+ *   - a no-echo or discarded beam leaves the grid untouched.
  * Values saturate, so a cell that is seen many times cannot overflow, and one
  * noisy scan cannot flip a wall that has been confirmed repeatedly.
  *
@@ -95,11 +95,8 @@
  * either, because the ray never left the body. */
 #define OGM_SELF_RANGE_MM      150
 
-/* Longest ray that can affect an 80 x 80 / 50 mm window from its centre.  A
- * no-echo ray is ASSUMED free to this distance (README "known limitations": no
- * echo is not proof of empty space).  A real return farther away is treated the
- * same way: free up to here, no endpoint, because the endpoint would be outside
- * the window anyway. */
+/* Cap the work for a valid return. A farther measured hit contributes free
+ * evidence up to the capped endpoint margin. */
 #define OGM_MAX_RANGE_MM       4000
 
 /* Evidence older than this is not integrated.  One LiDAR revolution is 100 ms
@@ -188,7 +185,8 @@ uint8_t ogm_stream_armed(void);
 /* 4. Mapping                                                                 */
 /* ========================================================================== */
 /* Integrate one 360-bin snapshot.  dist_mm/age_ms/has_return are exactly the
- * arrays lidar_get_scan_aged() fills (0 mm + has_return 0 = no echo).
+ * arrays lidar_get_scan_aged() fills (0 mm + has_return 0 = no echo),
+ * or the filtered arrays. SCAN_DISCARDED from sensor_filter.h skips the ray.
  *
  * `now_ms` is accepted for symmetry with the rest of the firmware; the age
  * array is already relative to "now", so it is not used to reject anything and
@@ -200,7 +198,8 @@ void ogm_update(const pose_t *pose, const uint16_t *dist_mm,
                 uint32_t now_ms);
 
 /* Same update, but only bearings [slice, slice+1) of `slices` (360/slices of
- * them).  The board measured 10-24 ms for a full 360-ray sweep at -O0, which
+ * them). Pass the exact snapshot tick used to compute age_ms; the same
+ * timestamp at a bearing contributes only once. The board measured 10-24 ms for a full 360-ray sweep at -O0, which
  * preempted the 50 ms tasks; the firmware now calls slice 0..3 on consecutive
  * blocks, so each block pays ~1/4 and a full sweep still finishes in four
  * blocks (~165 ms, 20 mm of travel at 120 mm/s).  Tests and any caller that

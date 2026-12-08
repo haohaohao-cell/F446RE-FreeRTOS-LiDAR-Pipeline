@@ -13,7 +13,7 @@
  * Parameters only: grid size, cell size, start cell, heading, exit cell.  NEVER
  * the walls.  The brief (section 7.2) says the map itself is unknown and must be
  * explored, so a hand-drawn wall layout would defeat the requirement; walls can
- * only come from the LiDAR at run time (maze_observe_scan()).
+ * come from LiDAR measurements in the OGM.
  *
  * TWO LAYERS, ON PURPOSE (same split as oled.c)
  *   ui_config.c        pure: presets, validation, CRC, conversion.  No HAL, so
@@ -26,28 +26,24 @@
 
 #include <stdint.h>
 
-#include "flood_nav.h"
+#include "maze.h"
 
 /* Flash persistence.  Set to 0 to fall back to RAM only (the parameter is then
  * lost on every power cycle).  Even when enabled, a broken flash write can only
  * lose the stored copy - the firmware always falls back to a preset. */
 #define UI_CONFIG_FLASH        1
 
-/* Cold-boot default when flash holds nothing: the teaching cross, i.e. exactly
- * what the compiled-in default used to be, so today's demos do not change.
- * Flip to UI_PRESET_MAZE5 once the 5x5 maze is the normal case. */
-#define UI_CONFIG_DEFAULT_PRESET  UI_PRESET_CROSS3
+/* Cold-boot default when flash contains no usable record. */
+#define UI_CONFIG_DEFAULT_PRESET  UI_PRESET_MAZE5
 
-/* Entered-cell limits.  The grid limit is flood_nav's own capacity; the cell
- * limit is a saner engineering bound than flood_nav's uint16 range. */
-#define UI_CONFIG_MAX_CELLS      32U
-#define UI_CONFIG_CELL_MIN_MM   300U
-#define UI_CONFIG_CELL_MAX_MM  1000U
+/* The editor uses the same limits as the field validator. */
+#define UI_CONFIG_MAX_CELLS      MAZE_FIELD_MAX_CELLS
+#define UI_CONFIG_CELL_MIN_MM   MAZE_FIELD_MIN_MM
+#define UI_CONFIG_CELL_MAX_MM   MAZE_FIELD_MAX_MM
 #define UI_CONFIG_CELL_STEP_MM  100U
 
 typedef enum
 {
-  UI_PRESET_CROSS3 = 0,   /* 3x3, 700 mm, start (2,3), exit north (2,1)   */
   UI_PRESET_MAZE5  = 1,   /* 5x5, 700 mm, start (1,5), exit (5,1)         */
   UI_PRESET_CUSTOM = 2,   /* anything edited by hand                     */
   UI_PRESET_COUNT  = 3
@@ -84,7 +80,7 @@ typedef struct
   uint8_t  start_row;
   uint8_t  goal_col;
   uint8_t  goal_row;
-  uint8_t  heading;     /* flood_nav_direction_t                            */
+  uint8_t  heading;     /* maze_heading_t                            */
   uint8_t  preset;      /* ui_preset_t                                      */
   uint16_t reserved;    /* 0 - replaces what would be padding               */
   uint32_t crc;         /* over the 20 bytes above                          */
@@ -96,7 +92,8 @@ _Static_assert(sizeof(ui_config_t) == 24U, "flash record must be 6 words");
 /* ---- pure API (host-testable) -------------------------------------------- */
 void ui_config_preset(ui_config_t *out, uint8_t preset);
 int  ui_config_validate(const ui_config_t *cfg);       /* ui_config_result_t */
-void ui_config_to_flood(const ui_config_t *cfg, flood_nav_config_t *out);
+void ui_config_to_field(const ui_config_t *cfg, maze_field_t *out);
+void ui_config_load_record(ui_config_t *out, const ui_config_t *record);
 uint32_t ui_config_crc(const ui_config_t *cfg);
 const char *ui_config_error_text(int code);
 const char *ui_config_preset_name(uint8_t preset);

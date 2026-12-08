@@ -314,7 +314,7 @@ Three boot lines must be checked:
 
 ```
 [drive] frame: REVERSED (drives wheels-first)      <- how the car is placed
-[ui] cfg CROSS3 3x3 700mm start 2,3 exit 2,1 heading 0 (preset)   <- where the parameters came from
+[ui] cfg MAZE5 5x5 700mm start 1,5 exit 5,1 heading 0 (preset)   <- where the parameters came from
 Block4.5 Part2 ready imu=0 oled=0 i2c=0 bt=0 log=0                <- driver status
 ```
 
@@ -322,36 +322,15 @@ Block4.5 Part2 ready imu=0 oled=0 i2c=0 bt=0 log=0                <- driver stat
 
 ### 7.2 Drive it
 
-```cmd
-:: one window for the whole session (holds COM10)
-demo\demo_ui.cmd
-
-:: one double-click per run (hard-coded G route)
-demo\demo_1_straight.cmd      :: zero, then G 0 1400
-demo\demo_2_left.cmd          :: zero, then G -700 700
-demo\demo_3_right.cmd         :: zero, then G 700 700
-
-:: maze mode (flood_nav plans, lidar_guard gates)
-demo\demo_4_maze_north.cmd    :: zero, then M 2 1
-demo\demo_5_maze_west.cmd     :: zero, then M 1 2
-
-:: panel: OK = start, SEL = emergency stop, hold OK = config page
-```
-
-Command line equivalents:
+Place the car in the default MAZE5 start cell (1,5), facing north.
 
 ```cmd
-tools\bt_run.cmd "0 1400"      :: zero + drive (quote negative targets)
-tools\maze_run.cmd "2 1"       :: zero + maze mode to cell (2,1)
-tools\bt_send.cmd "M 3 2"      :: single command (no Z: continues from the current pose)
-tools\bt_link_check.cmd        :: prove the link (prints bytes/s, 0 B/s = dead)
+tools\maze_run.cmd "5 1"
+tools\maze_trip.cmd
+tools\bt_send.cmd "S"
 ```
 
-Frame convention: **+y is forward (currently the driven-wheel end), +x is the
-car's right**, millimetres, ±5000. Every `G`/`M` is preceded by `Z` (pose and path
-zeroed), so the car must stand at the start point with its **driven-wheel end
-facing north**. `M` takes **cell numbers** (`M <col> <row>`, 1-based), not
-millimetres.
+The outbound run starts with Z. The return run sends M for the start cell and keeps the OGM. The panel OK button starts a run, PREV returns to the start, and SEL stops the car.
 
 ### 7.3 Three symptoms worth knowing
 

@@ -39,8 +39,7 @@
 | 开始 | `Z` `Z` `M <goal>`（同 `tools\maze_run.cmd`） |
 | 停车 | `S` |
 | 返程 | `M <start>` |
-| 设为起点 | `Z` `Z` |
-| 发送终点 | `M <goal>` |
+| 清零位姿 | `Z` `Z` |
 
 **正式评分/录像的自主跑不要开**：brief 要求 Sense→Think→Act 全在板上，PC 不参与控制环。
 

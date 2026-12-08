@@ -36,13 +36,13 @@ static void test_presets(void)
 {
   ui_config_t c;
 
-  ui_config_preset(&c, (uint8_t)UI_PRESET_CROSS3);
-  check((c.cols == 3U) && (c.rows == 3U), "CROSS3 is 3x3");
-  check(c.cell_mm == 700U, "CROSS3 cell is 700 mm");
-  check((c.start_col == 2U) && (c.start_row == 3U), "CROSS3 starts at the crossing");
-  check((c.goal_col == 2U) && (c.goal_row == 1U), "CROSS3 exit is the north arm");
-  check(c.heading == (uint8_t)FLOOD_NAV_NORTH, "CROSS3 heading is north");
-  check(ui_config_validate(&c) == (int)UI_CONFIG_OK, "CROSS3 validates");
+  ui_config_t legacy = {0};
+  legacy.preset = 0U;
+  legacy.cols = 3U;
+  legacy.rows = 3U;
+  ui_config_load_record(&c, &legacy);
+  check(c.preset == UI_PRESET_MAZE5 && c.cols == 5U, "legacy cross restores MAZE5");
+  check(ui_config_validate(&c) == UI_CONFIG_OK, "migrated preset has valid CRC");
 
   ui_config_preset(&c, (uint8_t)UI_PRESET_MAZE5);
   check((c.cols == 5U) && (c.rows == 5U), "MAZE5 is 5x5");
@@ -101,7 +101,7 @@ static void test_commit(void)
   check(ui_config_get()->cols == 5U, "the RAM copy took the committed value");
 
   /* A rejected edit must not disturb what is already live. */
-  ui_config_preset(&bad, (uint8_t)UI_PRESET_CROSS3);
+  ui_config_preset(&bad, (uint8_t)UI_PRESET_MAZE5);
   bad.cols = 0U;
   check(ui_config_commit(&bad) != (int)UI_CONFIG_OK, "invalid config refused");
   check(ui_config_get()->cols == 5U, "live config unchanged after a refused edit");
@@ -119,17 +119,17 @@ static void test_menu_basics(void)
   menu_t m;
   ui_config_t c;
 
-  ui_config_preset(&c, (uint8_t)UI_PRESET_CROSS3);
+  ui_config_preset(&c, (uint8_t)UI_PRESET_MAZE5);
   menu_init(&m, &c);
   menu_render(&m);
 
   printf("menu row0: [%s]\n", m.line[0]);
-  check(strstr(m.line[0], "CFG CROSS3 3x3") != NULL, "title shows preset and grid");
+  check(strstr(m.line[0], "CFG MAZE5 5x5") != NULL, "title shows preset and grid");
   check(strstr(m.line[1], ">PRESET") != NULL, "row 1 is the selected PRESET field");
   check(strcmp(m.line[7], "SEL  -/+  OK=GO") == 0, "legend row is fixed");
   check(menu_cursor_row(&m) == 1U, "cursor is on row 1");
 
-  /* PRESET toggles to MAZE5 and drags the whole form with it. */
+  /* PRESET restores MAZE5 and drags the whole form with it. */
   press(&m, BTN_NEXT);
   menu_render(&m);
   printf("menu after NEXT on PRESET: [%s] [%s]\n", m.line[0], m.line[1]);

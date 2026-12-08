@@ -9,22 +9,12 @@
  * 1 degree of quantisation at 4 m would be 70 mm, i.e. more than one cell, so
  * the table is interpolated to 0.01 degree instead of rounded.
  *
- * The update is the reference simulation's algorithm (Bresenham along the ray,
- * free cells before the endpoint, occupied endpoint, saturated log-odds) with
- * five deliberate changes, all forced by the embedded target or by what this
- * LiDAR actually reports:
- *   1. int8 log-odds in 0.05 units instead of a float grid (see ogm.h);
- *   2. a no-echo bin is not "max(range) of this scan": the C1 reports 0 mm, and
- *      an explicit assumed range is easier to defend than a per-scan maximum
- *      (README "no echo = 2 m free" is the same assumption);
- *   3. rays inside OGM_SELF_RANGE_MM are dropped, not integrated - the robot's
- *      own bracket is not an obstacle and must not become one;
- *   4. stale bins (age > OGM_STALE_MS) are dropped;
- *   5. the ray is clipped to the window by the bounds check instead of being
- *      walked to a far-away endpoint.
+ * Each measured return adds occupancy at its endpoint and free evidence
+ * before the endpoint margin. Empty and rejected beams add no evidence.
  * -------------------------------------------------------------------------- */
 
 #include "ogm.h"
+#include "sensor_filter.h"
 
 #include <math.h>
 #include <string.h>
@@ -38,6 +28,7 @@
 /* State                                                                      */
 /* ========================================================================== */
 static int8_t       s_grid[OGM_MAX_ROWS][OGM_MAX_COLS];
+static uint32_t     s_integrated_stamp[360];
 static ogm_window_t s_win;
 static ogm_stats_t  s_stats;      /* counters only; occupied/free are computed  */
 static uint8_t      s_cw;
@@ -165,6 +156,7 @@ static int32_t ogm_offset_mm(int32_t mm, int32_t sin_q15)
 void ogm_init(void)
 {
   (void)memset(s_grid, 0, sizeof(s_grid));
+  (void)memset(s_integrated_stamp, 0, sizeof(s_integrated_stamp));
   (void)memset(&s_win, 0, sizeof(s_win));
   (void)memset(&s_stats, 0, sizeof(s_stats));
   s_cw = 1U;
@@ -200,6 +192,7 @@ int ogm_begin(const ogm_config_t *cfg)
       (cfg->window.rows != s_win.rows))
   {
     (void)memset(s_grid, 0, sizeof(s_grid));
+    (void)memset(s_integrated_stamp, 0, sizeof(s_integrated_stamp));
     s_stats.rays = 0U;
     s_stats.updates = 0U;
     s_stats.skipped_stale = 0U;
@@ -221,6 +214,7 @@ int ogm_begin(const ogm_config_t *cfg)
 void ogm_forget(void)
 {
   (void)memset(s_grid, 0, sizeof(s_grid));
+  (void)memset(s_integrated_stamp, 0, sizeof(s_integrated_stamp));
   s_stats.rays = 0U;
   s_stats.updates = 0U;
   s_stats.skipped_stale = 0U;
@@ -268,7 +262,7 @@ uint8_t ogm_stream_armed(void)
 
 static void ogm_update_range(const pose_t *pose, const uint16_t *dist_mm,
                              const uint32_t *age_ms, const uint8_t *has_return,
-                             uint32_t now_ms, uint16_t first, uint16_t count)
+                             const uint32_t *scan_ms, uint16_t first, uint16_t count)
 {
   int32_t  x0_mm;
   int32_t  y0_mm;
@@ -278,8 +272,6 @@ static void ogm_update_range(const pose_t *pose, const uint16_t *dist_mm,
   int32_t  cos_h;
   uint16_t b;
   uint32_t integrated = 0U;
-
-  (void)now_ms;   /* ages are already relative to "now"; kept for the signature */
 
   if ((s_stats.valid == 0U) || (pose == NULL) || (dist_mm == NULL) ||
       (age_ms == NULL) || (has_return == NULL) || (pose->valid == 0U))
@@ -341,36 +333,31 @@ static void ogm_update_range(const pose_t *pose, const uint16_t *dist_mm,
       continue;
     }
 
-    if (has_return[b] == 0U)
+    if (has_return[b] != SCAN_RETURN || dist_mm[b] == 0U)
     {
-      hit = 0U;
-      range_mm = OGM_MAX_RANGE_MM;
+      if (has_return[b] != SCAN_NO_ECHO)
+      {
+        s_stats.skipped_invalid++;
+      }
+      continue;
     }
-    else
+    if (dist_mm[b] < OGM_SELF_RANGE_MM)
     {
-      int32_t d = (int32_t)dist_mm[b];
+      s_stats.skipped_self++;
+      continue;
+    }
+    if (scan_ms != NULL)
+    {
+      uint32_t stamp = *scan_ms - age_ms[b];
 
-      if (d <= 0)
+      if ((stamp == 0U) || (stamp == s_integrated_stamp[b]))
       {
-        hit = 0U;                 /* defensive: "a return" with no distance */
-        range_mm = OGM_MAX_RANGE_MM;
+        continue;
       }
-      else if (d < OGM_SELF_RANGE_MM)
-      {
-        s_stats.skipped_self++;
-        continue;                 /* the robot's own structure */
-      }
-      else if (d >= OGM_MAX_RANGE_MM)
-      {
-        hit = 0U;                 /* farther than the window can hold */
-        range_mm = OGM_MAX_RANGE_MM;
-      }
-      else
-      {
-        hit = 1U;
-        range_mm = d;
-      }
+      s_integrated_stamp[b] = stamp;
     }
+    hit = (dist_mm[b] <= OGM_MAX_RANGE_MM) ? 1U : 0U;
+    range_mm = hit ? (int32_t)dist_mm[b] : OGM_MAX_RANGE_MM;
 
     /* Beam 0 looks along the car's forward axis (`heading_deg`, CCW from +x in
      * the pose frame).  Bin b is b degrees CW or CCW from there, and the
@@ -393,9 +380,7 @@ static void ogm_update_range(const pose_t *pose, const uint16_t *dist_mm,
     c1 = ogm_floor_cell(x1_mm, s_win.min_x_mm);
     r1 = ogm_floor_cell(y1_mm, s_win.min_y_mm);
 
-    /* Bresenham from the origin cell to the endpoint cell.  The endpoint is
-     * free as well when the ray did not stop on anything (no echo / beyond the
-     * range), which is exactly the reference simulation's `traversed` list. */
+    /* Leave a one-cell band before the return for pose and range error. */
     c = c0;
     r = r0;
     dx = (c1 > c0) ? (c1 - c0) : (c0 - c1);
@@ -413,7 +398,8 @@ static void ogm_update_range(const pose_t *pose, const uint16_t *dist_mm,
       {
         OGM_LOGODDS_AT(c, r, OGM_L_OCC);
       }
-      else
+      else if ((c < c1 - 1) || (c > c1 + 1) ||
+               (r < r1 - 1) || (r > r1 + 1))
       {
         OGM_LOGODDS_AT(c, r, OGM_L_FREE);
       }
@@ -458,7 +444,8 @@ void ogm_update(const pose_t *pose, const uint16_t *dist_mm,
                 const uint32_t *age_ms, const uint8_t *has_return,
                 uint32_t now_ms)
 {
-  ogm_update_range(pose, dist_mm, age_ms, has_return, now_ms, 0U, 360U);
+  (void)now_ms;
+  ogm_update_range(pose, dist_mm, age_ms, has_return, NULL, 0U, 360U);
 }
 
 void ogm_update_sliced(const pose_t *pose, const uint16_t *dist_mm,
@@ -475,7 +462,7 @@ void ogm_update_sliced(const pose_t *pose, const uint16_t *dist_mm,
   slice = (uint8_t)(slice % slices);
   first = (uint16_t)((360U * (uint16_t)slice) / (uint16_t)slices);
   count = (uint16_t)((360U * (uint16_t)(slice + 1U)) / (uint16_t)slices) - first;
-  ogm_update_range(pose, dist_mm, age_ms, has_return, now_ms, first, count);
+  ogm_update_range(pose, dist_mm, age_ms, has_return, &now_ms, first, count);
 }
 
 void ogm_note_update_us(uint32_t us)

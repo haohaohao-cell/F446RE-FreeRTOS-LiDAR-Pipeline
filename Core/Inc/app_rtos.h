@@ -132,7 +132,7 @@ enum
 #define APP_NAV_EVT_NEW_PATH  0x0002U
 /* The final waypoint of the current leg has been reached: PathGen may plan the
  * next one (maze runs are planned one leg at a time, see maze.h). */
-#define APP_NAV_EVT_LEG_DONE  0x0004U
+#define APP_NAV_EVT_PATH_DONE  0x0004U
 /* The LiDAR guard refused the commanded motion and the car is stopped.  The
  * planner must not keep pushing the same leg: it ends the run. */
 #define APP_NAV_EVT_BLOCKED   0x0008U
