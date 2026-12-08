@@ -92,6 +92,39 @@
     </section>
 
     <section class="card">
+      <div class="card-head">
+        <h2>命令</h2>
+        <span class="muted"><span class="kbd">Esc</span> 任何时候都是急停</span>
+      </div>
+      <div class="cmdrow">
+        <input id="cmd-in" placeholder="例如 M 5 1 · S · Z · U 0" autocomplete="off" spellcheck="false" maxlength="31">
+        <button class="btn primary" id="cmd-send">发送</button>
+      </div>
+      <div class="quick" id="quick">
+        <button class="btn sm danger" data-cmd="S" title="停车（始终可用）">S 停车</button>
+        <button class="btn sm" data-cmd="Z" title="清零位姿，同时清掉地图">Z 清零</button>
+        <button class="btn sm" data-cmd="M" title="去板子里保存的出口格">M 去出口</button>
+        <button class="btn sm" data-cmd="M_GOAL" id="q-goal" title="去设置卡里的终点格">M 5 1</button>
+        <button class="btn sm" data-cmd="U 0" title="启用防撞门">U 0 防撞</button>
+        <button class="btn sm warn" data-cmd="U 1" title="旁路防撞门（危险）">U 1 旁路</button>
+      </div>
+      <div class="hint" id="cmd-hint">输入后回车发送，↑↓ 翻历史。除 S 外都要先打开台架控制。</div>
+      <ul class="cmdlist" id="cmdlist"><li class="muted">还没发过命令</li></ul>
+      <details class="cmdhelp">
+        <summary>小车认识的命令</summary>
+        <table>
+          <tr><td>S</td><td>停车，清空路径（不清地图和位姿）</td></tr>
+          <tr><td>Z</td><td>停车 + 位姿清零 + 清掉地图</td></tr>
+          <tr><td>M</td><td>迷宫跑到板子里保存的出口格</td></tr>
+          <tr><td>M 列 行</td><td>迷宫跑到指定格（从 1 开始，行号向南增大），如 M 5 1；返程用 M 1 5</td></tr>
+          <tr><td>U / U 0 / U 1</td><td>切换 / 启用 / 旁路防撞门</td></tr>
+          <tr><td>P、?</td><td>查询（当前固件不回复）</td></tr>
+        </table>
+        <div class="hint">回执：S→[nav] STOP，Z→[nav] ZERO，M→[maze] run，U→[guard]。3 秒内没看到会标黄。G 命令已随逐段导航删除。</div>
+      </details>
+    </section>
+
+    <section class="card">
       <div class="card-head"><h2>诊断（蓝牙 NAV 帧）</h2><span class="pill" id="navpill">无 NAV</span></div>
       <div class="diag">
         <div><span>状态 / 规划器</span><b id="d-state">—</b></div>
@@ -142,7 +175,6 @@
       <label class="layers"><input type="checkbox" id="log-follow" checked>自动滚动</label>
     </div>
     <pre id="btlog">等待 NAV 帧…</pre>
-    <pre id="cmdlog" class="cmdlog">—</pre>
   </section>
 </main>
 

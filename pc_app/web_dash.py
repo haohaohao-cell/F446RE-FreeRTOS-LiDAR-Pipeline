@@ -197,6 +197,7 @@ class State:
                 self.rec_txt = open(d / "bt_log.txt", "a", encoding="utf-8")
                 self.rec_csv = open(d / "bt_nav.csv", "a", encoding="utf-8")
                 self.rec_csv.write("pc_time," + ",".join(NAV_CSV_KEYS) + "\n")
+                self.rec_csv.flush()
                 self.rec_runs = open(d / "runs.csv", "a", encoding="utf-8")
                 self.rec_runs.write("start,end,duration_s,goal,result\n")
                 self.rec_runs.flush()
@@ -737,19 +738,18 @@ class Handler(BaseHTTPRequestHandler):
             if err:
                 self._json(400, {"error": f"{text}: {err}"})
                 return
-        if action == "start" or (raw_line or "").startswith("M "):
-            with s.lock:   # only a started task changes what the map shows
-                if action == "start" and body.get("mode", "maze") == "maze":
-                    s.goal_cell, s.start_cell = goal, start
-                elif action == "start":
-                    s.goal_cell = start
-                else:
-                    p = raw_line.split(" ")
-                    s.goal_cell = (int(p[1]), int(p[2]))
         res = s.run_seq(seq)
         if res.get("busy"):
             self._json(409, {"error": "上一组命令还在发送（开始序列约 1 秒），STOP 不受影响"})
             return
+        # Only an M that actually went out changes what the map shows.
+        sent_m = [t for t in res.get("sent", []) if t.startswith("M ")]
+        if sent_m:
+            p = sent_m[-1].split(" ")
+            with s.lock:
+                s.goal_cell = (int(p[1]), int(p[2]))
+                if action == "start" and body.get("mode", "maze") == "maze":
+                    s.start_cell = start
         self._json(200 if res.get("ok") or res.get("aborted") else 503, res)
 
 

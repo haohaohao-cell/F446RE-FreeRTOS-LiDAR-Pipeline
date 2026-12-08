@@ -247,16 +247,26 @@ function updateDom() {
     : "<li>—</li>";
 
   $("bench").checked = !!S.bench;
-  document.querySelectorAll(".ctrl-grid .btn, .seg-btn").forEach((b) => { b.disabled = !S.bench; });
+  document.querySelectorAll(".ctrl-grid .btn, .seg-btn, #quick .btn").forEach((b) => { b.disabled = !S.bench; });
   $("btn-stop").disabled = false;           // stop always works
+  document.querySelector('#quick [data-cmd="S"]').disabled = false;
+  {
+    const t = readTask();
+    $("q-goal").textContent = t.err ? "M 终点" : `M ${t.goal[0]} ${t.goal[1]}`;
+  }
   $("bypass").hidden = !S.bypass;
   $("btn-guard-on").classList.toggle("on", !S.bypass);
   $("btn-guard-off").classList.toggle("on", !!S.bypass);
   const hint = $("benchhint");
-  hint.textContent = S.bench
-    ? "台架控制开启 · PC 会发 Z/M/S/U（正式计时跑请关闭）"
-    : "台架控制关闭 · 只读遥测（停车按钮始终可用）";
-  hint.className = "hint" + (S.bench ? " on" : "");
+  if (!S.link_up) {
+    hint.textContent = "蓝牙未连接 · 命令（包括停车）都发不出去，需要时直接按车上的键";
+    hint.className = "hint on";
+  } else {
+    hint.textContent = S.bench
+      ? "台架控制开启 · PC 会发 Z/M/S/U（正式计时跑请关闭）"
+      : "台架控制关闭 · 只读遥测（停车按钮和 Esc 始终可用）";
+    hint.className = "hint" + (S.bench ? " on" : "");
+  }
 }
 
 const STATE_NAME = { I: "待命", R: "运行", D: "到达", B: "被拦", N: "无路", T: "超时", E: "错误", "-": "—" };
@@ -287,7 +297,7 @@ let lastLogLen = -1, lastLogTail = "";
 function updateLog() {
   const lines = S.btlog || [];
   const tail = lines.length ? lines[lines.length - 1] : "";
-  $("recname").textContent = S.rec ? `记录到 ${S.rec}.txt / .csv` : (S.sim ? "仿真不记录" : "—");
+  $("recname").textContent = S.rec ? `本次测试记录到 ${S.rec}` : (S.sim ? "仿真不记录" : "—");
   if (lines.length !== lastLogLen || tail !== lastLogTail) {
     lastLogLen = lines.length; lastLogTail = tail;
     const esc = (t) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;");
@@ -299,7 +309,20 @@ function updateLog() {
       : (S.nav_frames ? "（NAV 帧在收，暂无日志行）" : "等待 NAV 帧…");
     if ($("log-follow").checked) el.scrollTop = el.scrollHeight;
   }
-  $("cmdlog").textContent = (S.cmdlog || []).slice().reverse().join("\n") || "—";
+  $("cmdlist").innerHTML = renderCmdLog(S.cmdlog || []);
+}
+
+const CMD_ST = { sent: "等回执", ok: "已执行", noack: "无回执", fail: "发送失败", abort: "已取消", info: "记录" };
+let lastCmdKey = "";
+function renderCmdLog(list) {
+  const key = list.map((e) => e.id + e.st).join(",");
+  if (key === lastCmdKey) return $("cmdlist").innerHTML;
+  lastCmdKey = key;
+  if (!list.length) return '<li class="muted">还没发过命令</li>';
+  const esc = (t) => String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
+  return list.slice().reverse().map((e) =>
+    `<li class="${e.st}"><span class="ct">${e.t}</span><span class="cx">${esc(e.text)}</span>` +
+    `<span class="cs" title="${esc(e.note)}"><b>${CMD_ST[e.st] || e.st}</b>${esc(e.note)}</span></li>`).join("");
 }
 
 function onSnapshot(data) {
@@ -329,12 +352,18 @@ function onSnapshot(data) {
 
 // ---------------------------------------------------------------- controls
 async function post(url, body) {
-  const r = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  return r.ok;
+  try {
+    const r = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    let data = {};
+    try { data = await r.json(); } catch (e) { /* non-JSON error page */ }
+    return { ok: r.ok, status: r.status, data };
+  } catch (e) {
+    return { ok: false, status: 0, data: { error: "仪表盘服务没响应（黑色窗口关了？）" } };
+  }
 }
 
 $("bench").addEventListener("change", async (e) => {
@@ -361,17 +390,29 @@ function refreshTask() {
   if (S) { updateDom(); draw(); }   // pending goal: task card + map, at once
 }
 
-async function cmd(action, extra) {
-  const ok = await post("/api/cmd", Object.assign({ action }, extra || {}));
-  if (!ok) $("benchhint").textContent = "命令被拒绝：先打开台架控制（或蓝牙未连接）";
+function say(msg, bad) {
+  const h = $("cmd-hint");
+  h.textContent = msg;
+  h.className = "hint" + (bad ? " on" : "");
+  if (bad) { h.classList.remove("flash"); void h.offsetWidth; h.classList.add("flash"); }
 }
+
+async function cmd(action, extra) {
+  const r = await post("/api/cmd", Object.assign({ action }, extra || {}));
+  if (r.ok && r.data.aborted) say("STOP 打断了这组命令，剩下的没有发", true);
+  else if (r.ok) say(`已发送：${(r.data.sent || []).join(" → ")}`, false);
+  else say(`没发出去：${r.data.error || "HTTP " + r.status}`, true);
+  return r.ok;
+}
+
+function stopNow() { return cmd("stop"); }
 
 $("btn-start").addEventListener("click", () => {
   const t = readTask();
   if (t.err) { alert(t.err); return; }
   cmd("start", { mode: t.mode, goal: t.goal, start: t.start });
 });
-$("btn-stop").addEventListener("click", () => cmd("stop"));
+$("btn-stop").addEventListener("click", stopNow);
 $("btn-return").addEventListener("click", () => {
   const t = readTask("return");
   if (t.err) { alert(t.err); return; }
@@ -387,6 +428,93 @@ $("btn-guard-on").addEventListener("click", () => cmd("bypass_off"));
 $("btn-guard-off").addEventListener("click", () => {
   if (!confirm("旁路防撞门？旁路时车不会为障碍停车。")) return;
   cmd("bypass_on");
+});
+
+// ---- command line ------------------------------------------------------------
+// Same grammar as the firmware (Core/Src/bt_protocol.c); the server checks again.
+function checkCmd(text) {
+  const t = text.trim().split(/\s+/).filter(Boolean).join(" ").toUpperCase();
+  if (!t) return { err: "空命令" };
+  if (t.length > 31) return { err: "超过 31 个字符，小车会整行丢掉" };
+  const p = t.split(" ");
+  const k = p[0];
+  if (["S", "Z", "P", "?"].includes(k)) return p.length === 1 ? { line: k } : { err: `${k} 后面不能带参数` };
+  if (k === "M") {
+    if (p.length === 1) return { line: "M" };
+    if (p.length === 3 && /^\d+$/.test(p[1]) && /^\d+$/.test(p[2])) {
+      const c = +p[1], r = +p[2];
+      if (c >= 1 && c <= 32 && r >= 1 && r <= 32) return { line: `M ${c} ${r}` };
+      return { err: "M 的格号从 1 开始（5×5 场地是 1..5）" };
+    }
+    return { err: "M 的写法：M 或 M 列 行，例如 M 5 1" };
+  }
+  if (k === "U") {
+    if (p.length === 1) return { line: "U" };
+    if (p.length === 2 && (p[1] === "0" || p[1] === "1")) return { line: `U ${p[1]}` };
+    return { err: "U 的写法：U、U 0 或 U 1" };
+  }
+  if (k === "G") return { err: "G 已随逐段导航删除，请用 M 列 行" };
+  return { err: `小车不认识 ${k}，可用：S Z M U P ?` };
+}
+
+const HIST_KEY = "amr_cmd_hist";
+let hist = [];
+try { hist = JSON.parse(localStorage.getItem(HIST_KEY) || "[]"); } catch (e) { hist = []; }
+let histPos = hist.length;
+
+async function sendLine(text) {
+  const c = checkCmd(text);
+  if (c.err) { say(c.err, true); $("cmd-in").classList.add("bad"); return false; }
+  if (c.line !== "S" && S && !S.bench) { say("先打开右上角的台架控制开关（S 停车不需要）", true); return false; }
+  if (c.line === "U 1" || c.line === "U") {
+    if (!confirm(`${c.line}：可能会旁路防撞门，车不会为障碍停车。继续？`)) return false;
+  }
+  if (c.line === "Z" && !confirm("Z 会清零位姿并清掉地图。继续？")) return false;
+  if (hist[hist.length - 1] !== c.line) {
+    hist.push(c.line);
+    hist = hist.slice(-50);
+    try { localStorage.setItem(HIST_KEY, JSON.stringify(hist)); } catch (e) { /* ignore */ }
+  }
+  histPos = hist.length;
+  return c.line === "S" ? stopNow() : cmd("raw", { text: c.line });
+}
+
+const cmdIn = $("cmd-in");
+cmdIn.addEventListener("input", () => {
+  const v = cmdIn.value;
+  const c = v.trim() ? checkCmd(v) : { line: "" };
+  cmdIn.classList.toggle("bad", !!c.err);
+  if (c.err) say(c.err, false); else if (c.line) say(`将发送：${c.line}`, false);
+});
+cmdIn.addEventListener("keydown", async (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    if (await sendLine(cmdIn.value)) cmdIn.value = "";
+  } else if (e.key === "ArrowUp" && hist.length) {
+    e.preventDefault();
+    histPos = Math.max(0, histPos - 1);
+    cmdIn.value = hist[histPos];
+  } else if (e.key === "ArrowDown") {
+    e.preventDefault();
+    histPos = Math.min(hist.length, histPos + 1);
+    cmdIn.value = histPos < hist.length ? hist[histPos] : "";
+  }
+});
+$("cmd-send").addEventListener("click", async () => {
+  if (await sendLine(cmdIn.value)) cmdIn.value = "";
+});
+document.querySelectorAll("#quick .btn").forEach((b) => b.addEventListener("click", () => {
+  let line = b.dataset.cmd;
+  if (line === "M_GOAL") {
+    const t = readTask();
+    if (t.err) { say(t.err, true); return; }
+    line = `M ${t.goal[0]} ${t.goal[1]}`;
+  }
+  sendLine(line);
+}));
+// Esc = emergency stop, from anywhere on the page (also inside the input box).
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") { e.preventDefault(); stopNow(); say("Esc → 已发 S", false); }
 });
 ["ly-ogm", "ly-scan", "ly-trail", "ly-plan", "ly-robot"].forEach((id) =>
   $(id).addEventListener("change", draw));

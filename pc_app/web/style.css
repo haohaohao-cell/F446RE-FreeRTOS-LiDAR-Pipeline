@@ -180,6 +180,37 @@ pre{
 #btlog .w{color:#fca5a5} #btlog .g{color:#86efac} #btlog .c{color:#93c5fd}
 .cmdlog{margin-top:8px; max-height:70px; overflow:auto; color:#64748b}
 
+/* command card */
+.kbd{display:inline-block; padding:0 6px; border:1px solid var(--line); border-bottom-width:2px;
+  border-radius:6px; font:600 11px/18px ui-monospace,Consolas,monospace; color:var(--ink); background:#f8fafc}
+.cmdrow{display:flex; gap:8px}
+.cmdrow input{flex:1; min-width:0; padding:9px 12px; border:1px solid var(--line); border-radius:10px;
+  font:600 14px ui-monospace,Consolas,monospace; color:var(--ink); background:#f8fafc; text-transform:uppercase}
+.cmdrow input:focus{outline:none; border-color:var(--blue); background:#fff; box-shadow:0 0 0 3px var(--blue-weak)}
+.cmdrow input.bad{border-color:var(--red); box-shadow:0 0 0 3px #fee2e2}
+.quick{display:flex; flex-wrap:wrap; gap:6px; margin-top:10px}
+.cmdlist{list-style:none; margin:10px 0 0; padding:0; max-height:168px; overflow:auto;
+  border-top:1px solid var(--line)}
+.cmdlist li{display:grid; grid-template-columns:62px 92px 1fr; gap:8px; align-items:baseline;
+  padding:5px 2px; border-bottom:1px dashed var(--line); font-size:12px}
+.cmdlist li.muted{display:block; color:var(--muted)}
+.cmdlist .ct{color:var(--muted); font-variant-numeric:tabular-nums}
+.cmdlist .cx{font:650 12px ui-monospace,Consolas,monospace; color:var(--ink)}
+.cmdlist .cs{color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.cmdlist .cs b{font-weight:650; margin-right:6px}
+.cmdlist li.sent .cs b{color:var(--blue)}
+.cmdlist li.ok .cs b{color:var(--green)}
+.cmdlist li.noack .cs b{color:var(--amber)}
+.cmdlist li.fail .cs b, .cmdlist li.abort .cs b{color:var(--red)}
+.cmdlist li.info .cs b{color:var(--muted)}
+.cmdhelp{margin-top:10px; font-size:12px}
+.cmdhelp summary{cursor:pointer; color:var(--blue); font-weight:600}
+.cmdhelp table{width:100%; border-collapse:collapse; margin-top:6px}
+.cmdhelp td{padding:4px 6px; border-bottom:1px solid var(--line); vertical-align:top}
+.cmdhelp td:first-child{font:650 12px ui-monospace,Consolas,monospace; white-space:nowrap; width:96px}
+.flash{animation:flash .6s ease}
+@keyframes flash{from{background:#fee2e2}to{background:transparent}}
+
 @media (max-width:1100px){
   .grid{grid-template-columns:1fr}
   .bottom{grid-template-columns:1fr 1fr}
