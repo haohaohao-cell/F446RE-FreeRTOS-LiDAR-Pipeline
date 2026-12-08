@@ -1073,7 +1073,13 @@ static void imu_task(void *argument)
      * task context so the bus mutex can be held across the transfer. */
     if (osSemaphoreAcquire(sem_imu, APP_IMU_WAIT_MS) == osOK)
     {
-      (void)imu_sample_once();   /* failures are counted inside imu.c */
+      uint32_t began = osKernelGetTickCount();
+      int result = imu_sample_once();
+      uint32_t elapsed = osKernelGetTickCount() - began;
+      if ((result != 0) || (elapsed >= APP_PERIOD_FAST_MS))
+      {
+        osDelay(APP_PERIOD_FAST_MS); /* yield even when TIM6 credits are pending */
+      }
     }
     else
     {
