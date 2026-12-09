@@ -22,6 +22,8 @@ static uint8_t clears_on_recovery;
 static uint8_t sensor_absent;
 static uint8_t data_fault;
 static uint8_t clears_on_reset;
+static unsigned imu_triggers;
+static int trigger_result;
 static unsigned checks;
 static unsigned failures;
 
@@ -36,6 +38,12 @@ void HAL_Delay(uint32_t ms)
   host_dwt.CYCCNT += ms * (SystemCoreClock / 1000U);
 }
 int HAL_TIM_Base_Start_IT(TIM_HandleTypeDef *timer) { return timer == &htim6 ? 0 : -1; }
+
+int app_rtos_imu_tick(void)
+{
+  imu_triggers++;
+  return trigger_result;
+}
 
 int i2c_bus_recover(void)
 {
@@ -138,10 +146,27 @@ static void check_heading(const pose_t *before)
   check(after.x_mm == before->x_mm && after.y_mm == before->y_mm, "position is retained");
 }
 
+static void check_tim6_trigger(void)
+{
+  TIM_HandleTypeDef other_timer = {0};
+  imu_stats_t stats;
+
+  htim6.Instance = TIM6;
+  HAL_TIM_PeriodElapsedCallback(&other_timer);
+  check(imu_triggers == 0U, "other timers do not trigger IMU");
+  HAL_TIM_PeriodElapsedCallback(&htim6);
+  trigger_result = -1;
+  HAL_TIM_PeriodElapsedCallback(&htim6);
+  imu_get_stats(&stats);
+  check(imu_triggers == 2U && stats.ticks == 2U, "each TIM6 callback signals the acquisition task");
+  check(stats.skipped == 1U && stats.samples == 0U, "full semaphore counts a skip without sampling in the ISR");
+}
+
 int main(void)
 {
   pose_t stopped;
 
+  check_tim6_trigger();
   check(imu_init() == 0, "boot init");
   pose_init();
   for (unsigned i = 0; i < 3U; i++) sample(0);
@@ -155,6 +180,11 @@ int main(void)
   check(!imu_stale(), "99 ms is still fresh");
   HAL_Delay(1U);
   check(imu_stale() && !imu_ready(), "100 ms is stale");
+  check(!imu_nav_stop_due(), "100 ms still allows wheel heading for navigation");
+  HAL_Delay(49U);
+  check(!imu_nav_stop_due(), "149 ms allows navigation to continue");
+  HAL_Delay(1U);
+  check(imu_nav_stop_due(), "150 ms requires navigation to stop");
 
   for (unsigned run = 0; run < 1000U; run++)
   {

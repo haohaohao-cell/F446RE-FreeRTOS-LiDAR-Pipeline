@@ -340,7 +340,7 @@ _Static_assert(BOARD_TIM_MICROS_PSC <= 65535U, "TIM5 prescaler does not fit");
 #define BOARD_PRIO_LIDAR           5U   /* USART3 + DMA1_Stream1: post Q_Lidar     */
 #define BOARD_PRIO_FAST_TICK       5U   /* TIM6: osSemaphoreRelease                */
 #define BOARD_PRIO_BT_RX           5U   /* UART5 + DMA1_Stream0: signal BT RX task */
-#define BOARD_PRIO_I2C             6U   /* I2C1 EV/ER: no RTOS call, kept below 5  */
+#define BOARD_PRIO_I2C             6U   /* I2C1 EV/ER releases the transfer semaphore */
 #define BOARD_PRIO_BT_TX_DMA       6U   /* DMA1_Stream7: no RTOS call              */
 #define BOARD_PRIO_CONSOLE         7U   /* USART2: polled only                     */
 #define BOARD_PRIO_KERNEL          15U  /* SysTick / PendSV                        */

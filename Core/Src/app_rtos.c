@@ -864,7 +864,7 @@ static void pid_motor_task(void *argument)
       pose_t pose;
 
       pose_get(&pose);
-      if (nav_run_active != 0U && imu_stale() != 0U && nav_stopped_since(run_stop_snap) == 0U)
+      if (nav_run_active != 0U && imu_nav_stop_due() != 0U && nav_stopped_since(run_stop_snap) == 0U)
       {
         motor_stop();
         have_wp = 0U;
@@ -1148,7 +1148,9 @@ static void imu_task(void *argument)
       }
       if ((result != 0) || (elapsed >= APP_PERIOD_FAST_MS))
       {
-        osDelay(APP_PERIOD_FAST_MS); /* yield even when TIM6 credits are pending */
+        /* Drop a pending trigger after a failed or overdue sample. The next
+         * iteration waits for TIM6 instead of replaying the missed period. */
+        (void)osSemaphoreAcquire(sem_imu, 0U);
       }
     }
     else
