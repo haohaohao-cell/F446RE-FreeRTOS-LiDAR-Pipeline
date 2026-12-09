@@ -72,6 +72,7 @@ BT_SPEED_MIN = 60         # BT_SPEED_MIN/MAX_MM_S in bt_protocol.h
 BT_SPEED_MAX = 360
 SPEED_BOOT = 288          # PATH_V_MAX_MM_S: what the car uses after a reset
 ACK_WAIT_S = 3.0
+RE_RUN = re.compile(r"^\[maze\] run (\d+)x(\d+) cell (\d+) mm: start (\d+),(\d+) heading (\d+) -> goal (\d+),(\d+)$")
 RE_CRUISE = re.compile(r"^\[speed\] cruise (?:\d+ -> )?(\d+) mm/s|^\[cont\] continuous: .*cruise (\d+) mm/s")
 
 
@@ -97,6 +98,12 @@ def parse_cmd(text: str) -> tuple[str | None, str | None]:
                 return f"M {c} {r}", None
             return None, "M 的格号从 1 开始（5×5 场地是 1..5）"
         return None, "M 的写法：M（去出口）或 M 列 行，例如 M 5 1"
+    if k == "F":
+        if len(parts) == 5 and all(p.isascii() and p.isdigit() for p in parts[1:]):
+            vals = [int(p) for p in parts[1:]]
+            if all(1 <= v <= BT_MAZE_MAX_CELL for v in vals):
+                return "F " + " ".join(str(v) for v in vals), None
+        return None, "F 的写法：F 起点列 起点行 终点列 终点行"
     if k == "U":
         if len(parts) == 1:
             return "U", None
@@ -120,7 +127,7 @@ def parse_cmd(text: str) -> tuple[str | None, str | None]:
 def ack_prefix(line: str) -> str | None:
     """The firmware log line that proves the car acted on a command."""
     k = line.split(" ")[0]
-    return {"S": "[nav] STOP", "Z": "[nav] ZERO", "M": "[maze] run",
+    return {"S": "[nav] STOP", "Z": "[nav] ZERO", "F": "[maze] run", "M": "[maze] run",
             "U": "[guard]", "V": "[speed]"}.get(k)
 
 
@@ -167,6 +174,10 @@ class State:
         self.maze = {"state": "-", "goal": "5,1"}
         self.goal_cell = (5, 1)
         self.start_cell = (1, 5)
+        self.pending_origin = None
+        self.origin_known = False
+        self.sim_origin = (1, 5)
+        self.field = {"cols": 5, "rows": 5, "cell": 700, "heading": 0}
         self.bench = False
         self.run_start: float | None = None
         self.run_done: float | None = None
@@ -293,6 +304,10 @@ class State:
         with self.write_lock:
             if gen is not None and gen != self.stop_gen:
                 return "abort"
+            if text.startswith("F "):
+                with self.lock:
+                    self.pending_origin = tuple(map(int, text.split()[1:]))
+                    self.origin_known = False
             if self.sim:
                 threading.Timer(0.15, self._sim_echo, args=(text,)).start()
                 return "ok"
@@ -342,7 +357,19 @@ class State:
         """--sim: answer like the firmware so the page can be tried without a car."""
         k = text.split(" ")[0]
         now = time.time()
-        if k == "V":
+        if k in ("F", "M"):
+            coords = tuple(map(int, text.split()[1:]))
+            if k == "F":
+                if any(v > 5 for v in coords) or coords[:2] == coords[2:]:
+                    lines = ["[maze] run failed: invalid start or goal for onboard field"]
+                    with self.lock:
+                        self.on_event_line(lines[0])
+                    return
+                self.sim_origin = coords[:2]
+            sc, sr = self.sim_origin
+            gc, gr = coords[-2:] if coords else (5, 1)
+            lines = [f"[maze] run 5x5 cell 700 mm: start {sc},{sr} heading 0 -> goal {gc},{gr}"]
+        elif k == "V":
             with self.lock:
                 old = self.cruise if self.cruise is not None else SPEED_BOOT
                 self._sim_cruise = int(text[2:]) if len(text) > 1 else getattr(self, "_sim_cruise", old)
@@ -391,17 +418,36 @@ class State:
         """Run timing + event list + command replies, from either the USB or
         the Bluetooth log.  Caller holds self.lock."""
         now = time.time()
+        if line.startswith("[maze] run failed:"):
+            for entry in self.cmd_log:
+                if entry["st"] == "sent" and entry["text"].startswith("F "):
+                    entry["st"], entry["note"] = "fail", line
+                    break
         for e in self.cmd_log:          # oldest first: the first waiting match
             if (e["st"] == "sent" and e["ack"] and line.startswith(e["ack"])
+                    and not line.startswith(("[maze] run failed:", "[maze] run stopped"))
                     and now - e["ts"] < ACK_WAIT_S + 2.0):
                 e["st"] = "ok"
                 e["note"] = line[:90]
                 break
+        run = RE_RUN.match(line)
+        if run:
+            cols, rows, cell_mm, sc, sr, heading, gc, gr = map(int, run.groups())
+            self.field = {"cols": cols, "rows": rows, "cell": cell_mm, "heading": heading}
+            if self.pending_origin == (sc, sr, gc, gr):
+                self.ogm = LocalOGM()
+                self.trail.clear()
+                self.prev = None
+                self.pending_origin = None
+            self.start_cell, self.goal_cell = (sc, sr), (gc, gr)
+            self.origin_known = True
         m = RE_CRUISE.match(line)
         if m:
             self.cruise = int(m.group(1) or m.group(2))
             self.cruise_t = now
         elif line.startswith("[reset]"):
+            self.origin_known = False
+            self.pending_origin = None
             self.cruise = None    # the car rebooted: back to its boot value
         if line.startswith("[maze] run ") and not line.startswith(("[maze] run stopped", "[maze] run failed")):
             if self.cur_run is not None:
@@ -478,6 +524,7 @@ class State:
                 "ogm": {"png": self.ogm_uri, "known": occ + free, "occ": occ, "free": free},
                 "goal": {"col": self.goal_cell[0], "row": self.goal_cell[1]},
                 "start": {"col": self.start_cell[0], "row": self.start_cell[1]},
+                "origin_known": self.origin_known, "field": self.field,
                 "link": {"frames": self.tel.frames, "data": self.tel.data_frames,
                          "crc": self.tel.crc_errors,
                          "bps": self.tel.stats.get("bytes_per_s", 0),
@@ -736,26 +783,33 @@ class Handler(BaseHTTPRequestHandler):
             self._json(403, {"error": "先打开右上角的台架控制开关"})
             return
 
-        def cell(v, dflt):
-            try:
-                c, r = int(v[0]), int(v[1])
-            except (TypeError, ValueError, IndexError):
-                c, r = dflt
-            return c, r
+        def cell(value):
+            if (isinstance(value, list) and len(value) == 2
+                    and all(type(v) is int and 1 <= v <= BT_MAZE_MAX_CELL for v in value)):
+                return tuple(value)
+            return None
 
-        goal = cell(body.get("goal"), (5, 1))
-        start = cell(body.get("start"), (1, 5))
         if action == "raw":
             seq = [(raw_line, 0.0)]
         elif action == "start":
             mode = str(body.get("mode", "maze"))
             if mode == "maze":
-                # Z twice with a gap (the first write after the SPP port opens
-                # is sometimes swallowed, see tools/bt_run.ps1), then a settle
-                # before M so the pose reset has run.
-                seq = [("Z", 0.25), ("Z", 0.7), (f"M {goal[0]} {goal[1]}", 0.0)]
+                start, goal = cell(body.get("start")), cell(body.get("goal"))
+                if start is None or goal is None:
+                    self._json(400, {"error": "起点和终点必须是有效格号"})
+                    return
+                if start == goal:
+                    self._json(400, {"error": "起点和终点必须是不同的格子"})
+                    return
+                seq = [(f"F {start[0]} {start[1]} {goal[0]} {goal[1]}", 0.0)]
             elif mode == "return":
-                seq = [(f"M {start[0]} {start[1]}", 0.0)]
+                with s.lock:
+                    origin_known = s.origin_known
+                    col, row = s.start_cell
+                if not origin_known:
+                    self._json(409, {"error": "还未收到小车确认的起点，无法发起返程"})
+                    return
+                seq = [(f"M {col} {row}", 0.0)]
             else:
                 self._json(400, {"error": "mode 只能是 maze / return"})
                 return
@@ -782,7 +836,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
         res = s.run_seq(seq)
         if res.get("busy"):
-            self._json(409, {"error": "上一组命令还在发送（开始序列约 1 秒），STOP 不受影响"})
+            self._json(409, {"error": "上一组命令还在发送，STOP 仍可用"})
             return
         # Only an M that actually went out changes what the map shows.
         sent_m = [t for t in res.get("sent", []) if t.startswith("M ")]
@@ -790,8 +844,6 @@ class Handler(BaseHTTPRequestHandler):
             p = sent_m[-1].split(" ")
             with s.lock:
                 s.goal_cell = (int(p[1]), int(p[2]))
-                if action == "start" and body.get("mode", "maze") == "maze":
-                    s.start_cell = start
         self._json(200 if res.get("ok") or res.get("aborted") else 503, res)
 
 

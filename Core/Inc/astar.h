@@ -46,6 +46,7 @@
 #define ASTAR_PLAN_MM              100
 #define ASTAR_MAX_SIDE             40U
 #define ASTAR_MAX_CELLS            (ASTAR_MAX_SIDE * ASTAR_MAX_SIDE)
+#define ASTAR_MAX_FIXED_WALLS       512U
 
 /* Inflation radius, in 50 mm OGM cells: 3 cells = 150 mm. */
 #define ASTAR_INFLATE_OGM_CELLS    3U
@@ -72,6 +73,8 @@ typedef struct
   uint16_t cols;       /* 1..ASTAR_MAX_SIDE */
   uint16_t rows;
   uint8_t  from_ogm;   /* use the underlying map for path clearance */
+  uint16_t fixed_wall_count;
+  struct { int16_t x0, y0, x1, y1; } fixed_walls[ASTAR_MAX_FIXED_WALLS];
   /* Bitmaps, one bit per cell, row-major.  blocked wins over unknown. */
   uint8_t  blocked[(ASTAR_MAX_CELLS + 7U) / 8U];
   uint8_t  unknown[(ASTAR_MAX_CELLS + 7U) / 8U];
@@ -115,6 +118,8 @@ uint8_t astar_grid_unknown(const astar_grid_t *g, uint16_t col, uint16_t row);
  * unknown.  Needs ogm_begin() to have been called; returns ASTAR_ERR_GRID if
  * not, or if the pooled grid would be empty. */
 int astar_grid_from_ogm(astar_grid_t *g);
+void astar_grid_add_wall(astar_grid_t *g, float x0, float y0, float x1, float y1);
+uint8_t astar_fixed_clear(const astar_grid_t *g, float x, float y);
 
 /* Locally relax inflation around a blocked start. Call immediately after
  * astar_grid_from_ogm(g), with that same grid. Returns 1 if the start is

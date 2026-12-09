@@ -197,6 +197,23 @@ int maze_ogm_window(ogm_config_t *out, uint8_t *clipped);
  * field is configured. */
 int maze_goal_point(float *x_mm, float *y_mm);
 
+/* Fixed maze-edge wall evidence. A scan id must identify one complete fresh
+ * revolution so duplicate processing cannot cast a second vote. */
+void maze_walls_clear(void);
+void maze_wall_map_scan(const pose_t *pose, const uint16_t *dist, const uint32_t *age,
+                        uint8_t *returns, const uint16_t *turns, uint16_t completed,
+                        uint32_t now, uint32_t map_start, uint8_t slice, uint8_t slices,
+                        uint8_t motion_valid);
+uint16_t maze_walls_observe(const pose_t *pose, const uint16_t *dist_mm,
+                            const uint32_t *age_ms, const uint8_t *has_return,
+                            uint32_t scan_id, uint8_t stationary);
+uint8_t maze_wall_count(void);
+uint8_t maze_wall_segment(uint8_t index, float *x0, float *y0,
+                          float *x1, float *y1);
+void maze_walls_apply_grid(astar_grid_t *grid);
+uint8_t maze_walls_filter_scan(const pose_t *pose, const uint16_t *dist_mm,
+                               uint32_t scan_id, uint8_t *include);
+
 void maze_stop(maze_state_t reason);
 
 /* Conversion the guard needs and path.c does not expose: the controller emits

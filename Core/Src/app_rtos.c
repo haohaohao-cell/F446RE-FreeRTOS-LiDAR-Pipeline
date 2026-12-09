@@ -176,6 +176,7 @@ static scan_filter_stats_t map_filter_stats;
  * four 90-ray slices, one per block: each block pays ~1/4, a full sweep still
  * finishes in ~165 ms (20 mm of travel at 120 mm/s). */
 static uint8_t map_slice;
+static uint32_t map_start_ms;
 
 /* Motion the PID task is asking for, in the units the guard speaks.  Written by
  * PID+Motor, read by the LiDAR task.  Two aligned 32-bit stores: a mismatched
@@ -523,7 +524,8 @@ static int cmd_sink(const cmd_msg_t *msg)
     return BT_OK;
   }
 
-  if ((msg->type == (uint8_t)CMD_TYPE_STOP) || (msg->type == (uint8_t)CMD_TYPE_ZERO))
+  if ((msg->type == (uint8_t)CMD_TYPE_STOP) || (msg->type == (uint8_t)CMD_TYPE_ZERO) ||
+      (msg->type == (uint8_t)CMD_TYPE_FIELD))
   {
     /* Cancel any queued target before waking PathGen. */
     taskENTER_CRITICAL();
@@ -1275,25 +1277,6 @@ static void lidar_task(void *argument)
         pose_get(&p);
         uint32_t scan_ms = lidar_get_scan_aged(guard_dist, guard_age, guard_ret);
 
-        /* ---- map feed: filtered scan -> OGM ----------------------------
-         * A maze run has configured the window (maze_ogm_window -> ogm_begin)
-         * before arming the stream, so the frame matches the pose.  The cost is
-         * measured into the 1 Hz MAP field; the plan budgets 150 us per block
-         * and the first board session must confirm it. */
-        if (map_on != 0U && imu_ready() != 0U && p.heading_src == 0U)
-        {
-          uint32_t t_map = DWT->CYCCNT;
-
-          lidar_get_quality(map_qual);
-          scan_filter_apply(guard_dist, guard_age, guard_ret, map_qual,
-                            map_dist, map_ret, &map_filter_stats);
-          ogm_update_sliced(&p, map_dist, guard_age, map_ret,
-                            scan_ms, map_slice, 4U);
-          map_slice = (uint8_t)((map_slice + 1U) & 3U);
-          ogm_note_update_us(cyc_to_us(DWT->CYCCNT - t_map));
-          if (nav_run_active && !recovering && imu_stale() == 0U) resume_save(&p, scan_ms);
-        }
-
         if (guard_on != 0U)
         {
           float v=guard_req_v_mm_s, w=guard_req_w_dps;
@@ -1303,6 +1286,28 @@ static void lidar_task(void *argument)
           int32_t verdict=maze_guard_evaluate(&p,v,w,guard_dist,guard_age,guard_ret,stamp);
           if (probe) { first_result=verdict; first_stamp=stamp; first_ready=1; }
           maze_note_guard_us(cyc_to_us(DWT->CYCCNT - t_guard));
+        }
+
+        /* ---- map feed: filtered scan -> OGM ----------------------------
+         * A maze run has configured the window (maze_ogm_window -> ogm_begin)
+         * before arming the stream, so the frame matches the pose.  The cost is
+         * measured into the 1 Hz MAP field; the plan budgets 150 us per block
+         * and the first board session must confirm it. */
+        if (map_on != 0U)
+        {
+          uint32_t t_map = DWT->CYCCNT;
+
+          lidar_get_quality(map_qual);
+          scan_filter_apply(guard_dist, guard_age, guard_ret, map_qual,
+                            map_dist, map_ret, &map_filter_stats);
+          pose_t mapping_pose = p;
+          if (!imu_ready() || imu_stale()) { mapping_pose.heading_src = 1U; }
+          maze_wall_map_scan(&mapping_pose, map_dist, guard_age, map_ret, lidar_scan_turns(),
+                             lidar_completed_turn(), scan_ms, map_start_ms,
+                             map_slice, 4U, !recovering && imu_ready() && !imu_stale());
+          map_slice = (uint8_t)((map_slice + 1U) & 3U);
+          ogm_note_update_us(cyc_to_us(DWT->CYCCNT - t_map));
+          if (nav_run_active && !recovering && imu_stale() == 0U) resume_save(&p, scan_ms);
         }
 
         /* Left / right / front wall distance for the field log, from the same
@@ -1777,6 +1782,18 @@ static int recover_pose(const resume_image_t *im,const ogm_config_t *map)
   return 0;
 }
 
+/* PathGen owns the field and runs this with the map stream disabled. */
+static void nav_reset_origin(void)
+{
+  (void)osMessageQueueReset(q_path);
+  path_note_aborted();
+  maze_guard_arm(0U);
+  maze_walls_clear();
+  ogm_forget();
+  icp_reset_req = 1U;
+  g_pose_reset_req = 1U;
+}
+
 static void maze_run(const cmd_msg_t *start, uint32_t stop_snap,const resume_image_t *im)
 {
   ui_config_t config = *ui_config_get();
@@ -1787,12 +1804,33 @@ static void maze_run(const cmd_msg_t *start, uint32_t stop_snap,const resume_ima
   float goal_y;
   uint16_t goal_col;
   uint16_t goal_row;
+  uint8_t new_origin = start->type == CMD_TYPE_FIELD;
 
   run_stop_snap = stop_snap;
   (void)osEventFlagsClear(evt_nav, APP_NAV_EVT_BLOCKED | APP_NAV_EVT_PATH_DONE |
                                    APP_NAV_EVT_STOP);
+  if (new_origin)
+  {
+    config.start_col = (uint8_t)start->x_mm;
+    config.start_row = (uint8_t)start->y_mm;
+    config.goal_col = (uint8_t)start->reserved2;
+    config.goal_row = (uint8_t)(start->reserved2 >> 8);
+    config.crc = ui_config_crc(&config);
+    if (ui_config_validate(&config) != UI_CONFIG_OK)
+    {
+      dbg_printf("[maze] run failed: invalid start or goal for onboard field\r\n");
+      return;
+    }
+    nav_reset_origin();
+    while (g_pose_reset_req != 0U && !nav_stopped_since(stop_snap))
+    {
+      osDelay(1U);
+    }
+    if (nav_stopped_since(stop_snap)) { return; }
+
+  }
   ui_config_to_field(&config, &field);
-  if ((start->x_mm != 0) || (start->y_mm != 0))
+  if (!new_origin && ((start->x_mm != 0) || (start->y_mm != 0)))
   {
     field.goal.col = (uint16_t)start->x_mm;
     field.goal.row = (uint16_t)start->y_mm;
@@ -1810,6 +1848,23 @@ static void maze_run(const cmd_msg_t *start, uint32_t stop_snap,const resume_ima
   {
     if (im && !recover_pose(im,&map)) {ogm_forget(); maze_stop(MAZE_STATE_ERROR); goto done;}
     ogm_note_clipped(clipped);
+
+    taskENTER_CRITICAL();
+    if (nav_stopped_since(stop_snap)) { taskEXIT_CRITICAL(); goto done; }
+    if (new_origin)
+    {
+      /* The same live field is used by ordinary M and the panel return. */
+      (void)ui_config_commit(&config);
+      config = *ui_config_get();
+    }
+    if (!im) resume_arm(&config,field.goal);
+    guard_block_reported = 0U;
+    nav_run_active = 1U;
+    map_start_ms = HAL_GetTick();
+    map_slice = 0U;
+    ogm_stream_arm(1U);
+    maze_guard_arm((guard_bypass == 0U) ? 1U : 0U);
+    taskEXIT_CRITICAL();
     dbg_printf("[maze] run %ux%u cell %u mm: start %u,%u heading %u -> goal %u,%u\r\n",
                (unsigned)field.cols, (unsigned)field.rows, (unsigned)field.cell_mm,
                (unsigned)field.start.col, (unsigned)field.start.row,
@@ -1817,15 +1872,6 @@ static void maze_run(const cmd_msg_t *start, uint32_t stop_snap,const resume_ima
                (unsigned)field.goal.row);
     dbg_printf("[maze] OGM: %s\r\n",
                (ogm_version() != 0U) ? "carried over" : "starts empty");
-
-    taskENTER_CRITICAL();
-    if (nav_stopped_since(stop_snap)) { taskEXIT_CRITICAL(); goto done; }
-    if (!im) resume_arm(&config,field.goal);
-    guard_block_reported = 0U;
-    nav_run_active = 1U;
-    ogm_stream_arm(1U);
-    maze_guard_arm((guard_bypass == 0U) ? 1U : 0U);
-    taskEXIT_CRITICAL();
     if (guard_bypass == 0U)
     {
       guard_wait_first_verdict("the first path");
@@ -1833,6 +1879,15 @@ static void maze_run(const cmd_msg_t *start, uint32_t stop_snap,const resume_ima
     else
     {
       dbg_printf("[guard] BYPASS: running with no collision gate\r\n");
+    }
+    /* Let two independent revolutions qualify while the car is parked. A
+     * carried map or watchdog recovery can proceed with its existing evidence. */
+    if (!im && ogm_version() == 0U)
+    {
+      while (HAL_GetTick() - map_start_ms < 420U && !nav_stopped_since(stop_snap))
+      {
+        osDelay(APP_PERIOD_FAST_MS);
+      }
     }
     maze_run_continuous();
   }
@@ -1875,7 +1930,7 @@ static void path_task(void *argument)
       continue;
     }
 
-    if (cmd.type == (uint8_t)CMD_TYPE_MAZE)
+    if (cmd.type == (uint8_t)CMD_TYPE_MAZE || cmd.type == (uint8_t)CMD_TYPE_FIELD)
     {
       uint32_t stop_before_reset = nav_stop_snapshot();
 
@@ -1893,7 +1948,7 @@ static void path_task(void *argument)
         }
         else
         {
-          dbg_printf("[imu] start refused: waiting for fresh samples\r\n");
+          dbg_printf("[maze] run failed: waiting for fresh IMU samples\r\n");
         }
       }
     }
@@ -1915,14 +1970,8 @@ static void path_task(void *argument)
        * a Bluetooth re-pair in front of the examiner).  Same order as 'c':
        * stop first, then ask the Pose task - the only owner of the encoder
        * totals - to zero, so a torn 32-bit total cannot happen. */
-      (void)osMessageQueueReset(q_path);
       nav_raise_stop();
-      path_note_aborted();
-      maze_guard_arm(0U);
-      /* The grid uses the old pose origin. */
-      ogm_forget();
-      g_pose_reset_req = 1U;
-      icp_reset_req = 1U;   /* the ICP reference is in the old frame */
+      nav_reset_origin();
       dbg_printf("[nav] ZERO: Q_Path cleared, pose + encoders will zero, maze map dropped\r\n");
     }
     else

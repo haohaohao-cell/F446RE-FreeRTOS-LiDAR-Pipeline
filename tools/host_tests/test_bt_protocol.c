@@ -18,6 +18,7 @@ static const char *type_name(uint8_t t)
     case CMD_TYPE_MAZE:  return "MAZE";
     case CMD_TYPE_BYPASS: return "BYPASS";
     case CMD_TYPE_SPEED: return "SPEED";
+    case CMD_TYPE_FIELD: return "FIELD";
     default:             return "?";
   }
 }
@@ -52,7 +53,7 @@ static void expect_ok(const char *line, cmd_type_t type, int x, int y)
     failures++;
     return;
   }
-  if ((m.reserved != 0U) || (m.reserved2 != 0U))
+  if ((m.reserved != 0U) || ((type != CMD_TYPE_FIELD) && (m.reserved2 != 0U)))
   {
     printf("FAIL  %-28s reserved fields not zeroed\n", line);
     failures++;
@@ -116,6 +117,21 @@ int main(void)
   expect_ok("M   3   2  \r\n", CMD_TYPE_MAZE, 3, 2);
   expect_ok("M 1 1", CMD_TYPE_MAZE, 1, 1);              /* corner cell: legal */
   expect_ok("M 32 32", CMD_TYPE_MAZE, 32, 32);          /* capacity boundary */
+  {
+    cmd_msg_t f;
+    checks++;
+    if (bt_parse_line("F 3 4 2 1", &f) != BT_OK || f.type != CMD_TYPE_FIELD ||
+        f.x_mm != 3 || f.y_mm != 4 || (f.reserved2 & 0xFFU) != 2U ||
+        (f.reserved2 >> 8) != 1U)
+    {
+      printf("FAIL F carries start and goal cells\n");
+      failures++;
+    }
+  }
+  expect_err("F 1 5 2", BT_ERR_SYNTAX);
+  expect_err("F 0 5 2 3", BT_ERR_RANGE);
+  expect_err("F 1 5 2 33", BT_ERR_RANGE);
+  expect_err("F 1 5 2 3 4", BT_ERR_SYNTAX);
   /* 'U' toggles the collision-gate bypass over Bluetooth; until 2026-12-06
    * this was USB-console only, so every field run needed the cable. */
   expect_ok("U\n", CMD_TYPE_BYPASS, 0, 0);

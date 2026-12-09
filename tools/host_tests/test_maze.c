@@ -86,6 +86,148 @@ static void test_motion(void)
   check(w < -29.9f, "the other differential direction gives the other sign");
 }
 
+static void wall_scan(const pose_t *p, float wall_x, float ymin, float ymax)
+{
+  fill_scan(0U, 0U, 0U);
+  for (unsigned b = 0; b < LIDAR_GUARD_BINS; b++)
+  {
+    float a = (p->heading_deg - b) * 0.01745329252f;
+    float range = (wall_x - p->x_mm) / cosf(a);
+    float y = p->y_mm + range * sinf(a);
+    if (range >= 150.0f && range < 4000.0f && y >= ymin && y <= ymax)
+    {
+      scan_dist[b] = (uint16_t)lroundf(range);
+      scan_ret[b] = 1U;
+    }
+  }
+}
+
+static void test_fixed_walls(void)
+{
+  maze_field_t cfg;
+  ogm_config_t oc;
+  pose_t p = make_pose(0, 1400, 110, 0, 0);
+  pose_t start = make_pose(0, 0, 90, 0, 0);
+  uint16_t turns[LIDAR_GUARD_BINS];
+  uint16_t c, r, unrelated_c, unrelated_r;
+  path_point_t path[Q_PATH_CAPACITY];
+  uint16_t count;
+  maze_cont_info_t info;
+  float x0, y0, x1, y1;
+
+  five_by_five_cfg(&cfg);
+  cfg.goal = (maze_cell_t){2, 3};
+  maze_init();
+  ogm_init();
+  check(maze_begin(&cfg) == 0 && maze_ogm_window(&oc, NULL) == 0 &&
+        ogm_begin(&oc) == 0, "fixed walls: MAZE5 (1,5) to (2,3)");
+
+  /* First pass sees a shifted return before its line qualifies for a vote.
+   * The wall ends on both sides of the target's open southern approach. */
+  wall_scan(&p, 401, 1100, 1700);
+  memset(turns, 0, sizeof(turns));
+  p.stamp_ms = 1000U;
+  maze_wall_map_scan(&p, scan_dist, scan_age, scan_ret, turns, 0U, 1000U, 1U, 0U, 1U, 1U);
+  check(ogm_world_to_cell(401, 1400, &c, &r) && ogm_cell_state(c, r) == OGM_OCCUPIED,
+        "fixed walls: pre-confirmation shifted endpoint enters local OGM");
+  fill_scan(0, 0, 0);
+  scan_dist[90] = 2250;
+  scan_ret[90] = 1U;
+  ogm_update(&start, scan_dist, scan_age, scan_ret, 0);
+  check(ogm_world_to_cell(2250, 0, &unrelated_c, &unrelated_r) &&
+        ogm_cell_state(unrelated_c, unrelated_r) == OGM_OCCUPIED, "unrelated obstacle recorded");
+
+  for (uint16_t turn = 1; turn <= 2; turn++)
+  {
+    p.heading_deg = turn == 1 ? 110.0f : 65.0f;
+    wall_scan(&p, 350, 1054, 1746);
+    for (unsigned b = 0; b < LIDAR_GUARD_BINS; b++) { turns[b] = turn; }
+    p.stamp_ms = 1000U + turn * 100U;
+    maze_wall_map_scan(&p, scan_dist, scan_age, scan_ret, turns, turn, p.stamp_ms, 1, 0, 1, 1);
+    if (turn == 1)
+    {
+      wall_scan(&p, 350, 1054, 1746);
+      p.stamp_ms++;
+      maze_wall_map_scan(&p, scan_dist, scan_age, scan_ret, turns, turn, p.stamp_ms, 1, 0, 1, 1);
+      check(maze_wall_count() == 0U, "fixed walls: repeated DMA snapshot cannot lock");
+    }
+  }
+  check(maze_wall_count() == 1 && maze_wall_segment(0, &x0, &y0, &x1, &y1) &&
+        x0 == 350 && x1 == 350 && y0 == 1750 && y1 == 1050,
+        "fixed walls: same target-side edge after turning");
+  check(ogm_cell_state(c, r) != OGM_OCCUPIED, "fixed walls: attributable shifted obstacle retired");
+  check(ogm_cell_state(unrelated_c, unrelated_r) == OGM_OCCUPIED, "unrelated obstacle survives retirement");
+  check(maze_plan_continuous(&start, path, Q_PATH_CAPACITY, &count, &info) == MAZE_CONT_DRIVE &&
+        count && !info.goal_blocked, "fixed walls: (2,3) reachable beside the locked wall");
+
+  astar_grid_t grid;
+  astar_point_t raw[128];
+  psm_point_t smooth[PSM_MAX_POINTS];
+  astar_stats_t stats;
+  uint16_t n;
+  check(astar_grid_from_ogm(&grid) == 0, "fixed walls: planning grid ready");
+  maze_walls_apply_grid(&grid);
+  check(grid.fixed_wall_count == 1U && !psm_clear(&grid, 350, 1400, 1, 0),
+        "fixed walls: smoother rejects wall crossing");
+  check(astar_plan(&grid, 0, 0, 700, 1400, raw, 128, &n, &stats) == ASTAR_OK,
+        "fixed walls: A* reaches target centre");
+  int length = psm_build(&grid, raw, n, smooth, PSM_MAX_POINTS, NULL);
+  check(length > 1 && psm_cost(&grid, smooth, (uint16_t)length, 0, 0, 0) != PSM_COST_BLOCKED,
+        "fixed walls: full smoothed route preserves clearance");
+
+  if (length > 1)
+  {
+    int entered = 0;
+    for (int i = 1; i < length; i++)
+    {
+      if (smooth[i].x_mm >= 350 && smooth[i].x_mm <= 1050 &&
+          smooth[i].y_mm >= 1050 && smooth[i].y_mm <= 1750)
+      {
+        entered = smooth[i - 1].x_mm >= 350 || smooth[i - 1].y_mm < 1050;
+        break;
+      }
+    }
+    check(entered, "fixed walls: route enters the goal through an open side");
+  }
+  pose_t cross = make_pose(0, 1500, 0, 0, 0);
+  cross.stamp_ms = p.stamp_ms + 20U;
+  fill_scan(0, 0, 0);
+  scan_dist[0] = 900;
+  scan_ret[0] = 1U;
+  maze_wall_map_scan(&cross, scan_dist, scan_age, scan_ret, turns, 0,
+                    cross.stamp_ms, 1, 0, 1, 1);
+  check(scan_ret[0] != 1U, "fixed walls: ray beyond locked wall is discarded");
+  fill_scan(0, 0, 0);
+  p.stamp_ms += 100U;
+  maze_wall_map_scan(&p, scan_dist, scan_age, scan_ret, turns, 0, p.stamp_ms, 1, 0, 1, 0);
+  cfg.goal = cfg.start;
+  check(maze_begin(&cfg) == 0 && maze_wall_count() == 1, "fixed walls: loss and return retain lock");
+  maze_walls_clear();
+  check(maze_wall_count() == 0, "fixed walls: origin reset clears lock");
+  for (uint16_t turn = 3; turn <= 7; turn++)
+  {
+    p.heading_deg = 110.0f;
+    p.w_dps = turn <= 4 ? 60.0f : 0.0f;
+    p.v_mm_s = turn >= 5 ? 50.0f : 0.0f;
+    wall_scan(&p, turn <= 4 ? 350.0f : 700.0f, 1050, 1750);
+    for (unsigned b = 0; b < LIDAR_GUARD_BINS; b++) { turns[b] = turn; }
+    p.stamp_ms += 100U;
+    maze_wall_map_scan(&p, scan_dist, scan_age, scan_ret, turns, turn, p.stamp_ms, 1, 0, 1, 1);
+  }
+  check(maze_wall_count() == 0, "fixed walls: rapid yaw and between-edge parallel returns cannot lock");
+  for (uint16_t turn = 8; turn <= 9; turn++)
+  {
+    wall_scan(&p, 350, 1054, 1746);
+    for (unsigned b = 0; b < LIDAR_GUARD_BINS; b++) { turns[b] = turn; }
+    p.stamp_ms += 100U;
+    maze_wall_map_scan(&p, scan_dist, scan_age, scan_ret, turns, turn, p.stamp_ms, 1, 0, 1, 1);
+  }
+  check(maze_wall_count() == 1, "fixed walls: qualified gentle motion can lock");
+  cfg.start.col++;
+  check(maze_begin(&cfg) == 0 && maze_wall_count() == 0 && ogm_version() == 0,
+        "fixed walls: changed configured origin clears both layers");
+}
+
 /* ------------------------------------------------------------------------- */
 /* 6. the guard mapping                                                     */
 /* ------------------------------------------------------------------------- */
@@ -1087,6 +1229,7 @@ static void test_guard_diag(void)
 int main(void)
 {
   test_motion();
+  test_fixed_walls();
   test_guard();
   test_guard_diag();
   test_ogm_window();

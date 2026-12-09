@@ -28,4 +28,8 @@ extern uint32_t SystemCoreClock;
 void HAL_Delay(uint32_t ms);
 int HAL_TIM_Base_Start_IT(TIM_HandleTypeDef *timer);
 
+/* LiDAR origin relative to the pose frame origin used by OGM. */
+#define BOARD_LIDAR_FORWARD_MM 0.0f
+#define BOARD_LIDAR_RIGHT_MM   0.0f
+
 #endif

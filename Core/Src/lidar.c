@@ -64,6 +64,10 @@ static uint8_t  scan_qual[LIDAR_BINS];
  * actually measured, and did it end with an echo" has to be tracked apart. */
 static uint32_t scan_stamp_ms[LIDAR_BINS];
 static uint8_t  scan_has_return[LIDAR_BINS];
+static uint16_t scan_turn[LIDAR_BINS];
+static uint16_t turn_id, completed_turn, previous_angle;
+static uint8_t angle_valid, turn_started, block_valid;
+static uint16_t previous_block;
 static uint32_t scan_epoch_ms;   /* HAL tick of the block being parsed */
 
 /* ---- cumulative diagnostics --------------------------------------------- */
@@ -138,6 +142,9 @@ void lidar_init(void)
   memset(scan_qual, 0, sizeof(scan_qual));
   memset(scan_stamp_ms, 0, sizeof(scan_stamp_ms));   /* 0 = never seen */
   memset(scan_has_return, 0, sizeof(scan_has_return));
+  memset(scan_turn, 0, sizeof(scan_turn));
+  turn_id = completed_turn = 0U;
+  angle_valid = turn_started = block_valid = 0U;
   scan_epoch_ms = 0U;
   pend_n = 0U;
   desc_n = 0U;
@@ -169,6 +176,8 @@ void lidar_restart(void)
   pend_n = 0U;
   desc_n = 0U;
   in_scan = 0U;
+  angle_valid = turn_started = block_valid = 0U;
+  completed_turn = 0U;
   sync_wait_blocks = 0U;
   stream_lost = 1U;
   last_block_ms = HAL_GetTick();
@@ -279,6 +288,17 @@ static void decode_packet(const uint8_t *p)
     stats.invalid++;
     return;
   }
+  /* Revolution IDs follow the angular wrap in the C1 legacy stream. */
+  if (angle_valid && previous_angle >= 270U * 64U && angle_q6 < 90U * 64U)
+  {
+    completed_turn = turn_started ? turn_id : 0U;
+    if (++turn_id == 0U) { turn_id++; }
+    turn_started = 1U;
+  }
+  previous_angle = angle_q6;
+  angle_valid = 1U;
+  scan_turn[angle_q6 >> 6] = turn_started ? turn_id : 0U;
+
   if (dist_q2 == 0U)
   {
     /* 这个方向没有回波（吸光/超量程）。地图里保留旧距离（点云要连续），
@@ -423,6 +443,14 @@ void lidar_parser_process(const lidar_block_desc_t *desc_in, lidar_result_t *out
 
   if (desc_in->kind == (uint8_t)LIDAR_BLOCK_DATA)
   {
+    if (block_valid && (uint16_t)(previous_block + 1U) != desc_in->block_id)
+    {
+      pend_n = 0U;
+      angle_valid = turn_started = 0U;
+      completed_turn = 0U;
+    }
+    previous_block = desc_in->block_id;
+    block_valid = 1U;
     process_block(&lidar_dma_buf[desc_in->offset], desc_in->length);
   }
 
@@ -573,6 +601,16 @@ uint32_t lidar_get_scan_aged(uint16_t *dist_mm, uint32_t *age_ms, uint8_t *have_
     age_ms[i] = (stamp == 0U) ? 0xFFFFFFFFU : (uint32_t)(now - stamp);
   }
   return now;
+}
+
+uint16_t lidar_completed_turn(void)
+{
+  return completed_turn;
+}
+
+const uint16_t *lidar_scan_turns(void)
+{
+  return scan_turn;
 }
 
 /* Quality is a separate, optional copy: the collision guard has no use for it,

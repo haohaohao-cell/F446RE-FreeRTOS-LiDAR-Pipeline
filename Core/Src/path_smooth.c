@@ -96,6 +96,10 @@ static float psm_dist_poly(const astar_point_t *sub, uint16_t n, float x, float 
 /* A round body, tested at its centre against occupied OGM cell rectangles. */
 uint8_t psm_clear(const astar_grid_t *g, float x, float y, float ux, float uy)
 {
+  const float clearance = PSM_WALL_MM;
+  float cx = x + PSM_BODY_FORWARD_MM * ux;
+  float cy = y + PSM_BODY_FORWARD_MM * uy;
+  if (!astar_fixed_clear(g, cx, cy)) { return 0U; }
   if (g->from_ogm == 0U)
   {
     int32_t col;
@@ -105,9 +109,8 @@ uint8_t psm_clear(const astar_grid_t *g, float x, float y, float ux, float uy)
   }
 
   const ogm_window_t *win = ogm_get_window();
-  const float clearance = PSM_WALL_MM;
-  x += PSM_BODY_FORWARD_MM * ux - (float)win->min_x_mm;
-  y += PSM_BODY_FORWARD_MM * uy - (float)win->min_y_mm;
+  x = cx - (float)win->min_x_mm;
+  y = cy - (float)win->min_y_mm;
   int32_t c0 = (int32_t)floorf((x - clearance) / OGM_RES_MM);
   int32_t r0 = (int32_t)floorf((y - clearance) / OGM_RES_MM);
   int32_t c1 = (int32_t)floorf((x + clearance) / OGM_RES_MM);
@@ -128,7 +131,7 @@ uint8_t psm_clear(const astar_grid_t *g, float x, float y, float ux, float uy)
                      OGM_RES_MM * 0.5f, 0.0f);
     for (int32_t c = c0; c <= c1; c++)
     {
-      if (cells[c] >= OGM_OCC_LOGODDS)
+      if (ogm_logodds((uint16_t)c, (uint16_t)r) >= OGM_OCC_LOGODDS)
       {
         float dx = fmaxf(fabsf(x - ((float)c + 0.5f) * OGM_RES_MM) -
                          OGM_RES_MM * 0.5f, 0.0f);

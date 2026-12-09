@@ -408,4 +408,8 @@ _Static_assert((BOARD_KEY_PREV_PIN != BOARD_KEY_NEXT_PIN) &&
  * NOTE: the encoder pins are PA8/PA9 (TIM1) while the IMU bus is PB8/PB9
  * (I2C1).  Same numbers, different ports - a swap here is silent and total. */
 
+/* LiDAR origin relative to the pose frame origin used by OGM. */
+#define BOARD_LIDAR_FORWARD_MM 0.0f
+#define BOARD_LIDAR_RIGHT_MM   0.0f
+
 #endif /* BOARD_PINS_H */

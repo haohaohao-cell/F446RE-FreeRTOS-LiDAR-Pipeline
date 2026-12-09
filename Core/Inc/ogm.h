@@ -170,6 +170,8 @@ int ogm_begin(const ogm_config_t *cfg);
  * maze_forget_map(): 'Z', console 'c', power-up, or a field reconfiguration.
  * The window stays configured, the cells go back to OGM_UNKNOWN. */
 void ogm_forget(void);
+uint16_t ogm_clear_near_segment(float x0_mm, float y0_mm, float x1_mm,
+                                float y1_mm, float radius_mm);
 /* Single-writer snapshot: export in the lidar task, restore with stream off. */
 typedef struct {
   ogm_config_t cfg;
@@ -215,6 +217,17 @@ void ogm_update(const pose_t *pose, const uint16_t *dist_mm,
 void ogm_update_sliced(const pose_t *pose, const uint16_t *dist_mm,
                        const uint32_t *age_ms, const uint8_t *has_return,
                        uint32_t now_ms, uint8_t slice, uint8_t slices);
+void ogm_update_sliced_filtered(const pose_t *pose, const uint16_t *dist_mm,
+                                const uint32_t *age_ms, const uint8_t *has_return,
+                                uint32_t now_ms, uint8_t slice, uint8_t slices,
+                                const uint8_t *skip_return);
+
+void ogm_update_sliced_owned(const pose_t *pose, const uint16_t *dist_mm,
+                             const uint32_t *age_ms, const uint8_t *has_return,
+                             uint32_t now_ms, uint8_t slice, uint8_t slices,
+                             const uint16_t *owners);
+void ogm_retire_wall_hits(uint16_t owner);
+void ogm_note_wall_update(void);
 
 /* Caller-measured cost of the last update (DWT on the board), for the 1 Hz
  * line.  Kept out of ogm_update() so the module stays free of cycle counters. */

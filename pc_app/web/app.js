@@ -35,6 +35,14 @@ function resize() {
   drawCurve();
 }
 
+function cellPosition(col, row) {
+  const field = S?.field ?? {cell: CELL, heading: 0};
+  const start = S?.start ?? {col: 1, row: ROWS};
+  const east = (col - start.col) * field.cell;
+  const north = (start.row - row) * field.cell;
+  return [[east, north], [-north, east], [-east, -north], [north, -east]][field.heading];
+}
+
 function layer(id) { return $(id).checked; }
 
 function draw() {
@@ -47,30 +55,24 @@ function draw() {
     ctx.drawImage(ogmImg, 0, 0, W, H);
   }
 
-  // ---- grid, 700 mm cell boundaries -------------------------------------
+  const field = S?.field ?? {cols: 5, rows: ROWS};
   ctx.lineWidth = 1;
   ctx.strokeStyle = "#e6eaf2";
-  for (let i = 0; i <= 5; i++) {
-    const v = -350 + i * CELL;
-    ctx.beginPath(); ctx.moveTo(X(v), 0); ctx.lineTo(X(v), H); ctx.stroke();
-    ctx.beginPath(); ctx.moveTo(0, Y(v)); ctx.lineTo(W, Y(v)); ctx.stroke();
+  function gridLine(c0, r0, c1, r1) {
+    const [x0, y0] = cellPosition(c0, r0);
+    const [x1, y1] = cellPosition(c1, r1);
+    ctx.beginPath(); ctx.moveTo(X(x0), Y(y0)); ctx.lineTo(X(x1), Y(y1)); ctx.stroke();
   }
-  // field boundary
-  ctx.strokeStyle = "#cbd5e1";
-  ctx.strokeRect(X(-350), Y(3150), 5 * CELL / SPAN * W, 5 * CELL / SPAN * H);
-
-  // ---- cell numbers ------------------------------------------------------
-  ctx.fillStyle = "#94a3b8";
-  ctx.font = "600 11px 'Segoe UI', sans-serif";
-  ctx.textAlign = "center"; ctx.textBaseline = "middle";
-  for (let i = 0; i < 5; i++) {
-    ctx.fillText(String(i + 1), X(i * CELL), Y(-470));
-    ctx.fillText(String(5 - i), X(-480), Y(i * CELL));
+  for (let col = 0; col <= field.cols; col++) {
+    gridLine(col + 0.5, 0.5, col + 0.5, field.rows + 0.5);
+  }
+  for (let row = 0; row <= field.rows; row++) {
+    gridLine(0.5, row + 0.5, field.cols + 0.5, row + 0.5);
   }
 
   // ---- start / goal ------------------------------------------------------
   if (S) {
-    const gx = (S.goal.col - 1) * CELL, gy = (5 - S.goal.row) * CELL;
+    const [gx, gy] = cellPosition(S.goal.col, S.goal.row);
     ctx.beginPath(); ctx.arc(X(gx), Y(gy), 8, 0, Math.PI * 2);
     ctx.strokeStyle = "#dc2626"; ctx.lineWidth = 2.5; ctx.stroke();
     ctx.beginPath(); ctx.arc(X(gx), Y(gy), 2.5, 0, Math.PI * 2);
@@ -82,7 +84,7 @@ function draw() {
     // Pending goal from the settings card (not sent yet): dashed orange ring.
     const t = readTask();
     if (!t.err && t.mode === "maze" && (t.goal[0] !== S.goal.col || t.goal[1] !== S.goal.row)) {
-      const px = (t.goal[0] - 1) * CELL, py = (5 - t.goal[1]) * CELL;
+      const [px, py] = cellPosition(...t.goal);
       ctx.save();
       ctx.setLineDash([4, 3]);
       ctx.beginPath(); ctx.arc(X(px), Y(py), 10, 0, Math.PI * 2);
@@ -248,6 +250,7 @@ function updateDom() {
 
   $("bench").checked = !!S.bench;
   document.querySelectorAll(".ctrl-grid .btn, .seg-btn, #quick .btn").forEach((b) => { b.disabled = !S.bench; });
+  $("btn-return").disabled = !S.bench || !S.origin_known;
   $("btn-stop").disabled = false;           // stop always works
   document.querySelector('#quick [data-cmd="S"]').disabled = false;
   {
@@ -264,7 +267,7 @@ function updateDom() {
     hint.className = "hint on";
   } else {
     hint.textContent = S.bench
-      ? "台架控制开启 · PC 会发 Z/M/S/U（正式计时跑请关闭）"
+      ? "台架控制开启 · PC 会发 F/Z/M/S/U（正式计时跑请关闭）"
       : "台架控制关闭 · 只读遥测（停车按钮和 Esc 始终可用）";
     hint.className = "hint" + (S.bench ? " on" : "");
   }
@@ -386,12 +389,16 @@ $("bench").addEventListener("change", async (e) => {
 function readTask(mode = "maze") {
   const goal = [Number($("gc").value), Number($("gr").value)];
   const start = [Number($("sc").value), Number($("sr").value)];
-  const cellOk = (c) => c.every((v) => Number.isInteger(v) && v >= 1 && v <= 5);
-  if (!cellOk(goal) || !cellOk(start)) return { err: "格号必须是 1..5 的整数" };
+  const {cols, rows} = S?.field ?? {cols: 5, rows: 5};
+  const cellOk = ([c, r]) => Number.isInteger(c) && Number.isInteger(r) &&
+                              c >= 1 && c <= cols && r >= 1 && r <= rows;
   if (mode === "return") {
-    return { mode, goal, start, text: `返程 → 起点 (${start[0]},${start[1]})，保留地图` };
+    if (!S?.origin_known) return {err: "等待小车确认起点"};
+    const confirmed = [S.start.col, S.start.row];
+    return {mode, goal, start: confirmed, text: `返程 → 起点 (${confirmed.join(",")})，保留地图`};
   }
-  return { mode, goal, start, text: `清零位姿 + 迷宫 → 终点 (${goal[0]},${goal[1]})` };
+  if (!cellOk(goal) || !cellOk(start)) return { err: "格号必须是场地内的整数" };
+  return { mode, goal, start, text: `起点 (${start.join(",")}) → 终点 (${goal.join(",")})，清零发车` };
 }
 
 function refreshTask() {
