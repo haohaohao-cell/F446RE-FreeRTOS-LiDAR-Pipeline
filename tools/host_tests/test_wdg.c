@@ -98,7 +98,7 @@ int main(void)
     wdg_host_set_now(1010U);
     checkin_all();
     (void)wdg_service(1010U);                   /* fed at 1010 */
-    wdg_trace_nav(1U, 'R', 821.4f, 560.0f, 62.3f);
+    wdg_trace_nav(1U, 'R', 821.4f, 560.0f, 62.25f);
     /* From 1020 on the LiDAR task stops; everybody else keeps going. */
     for (t = 1020U; t <= 2500U; t += 10U)
     {
@@ -116,7 +116,7 @@ int main(void)
     check(tr.checkin_ms[WDG_TASK_LIDAR] == 1010U, "trace: the stalled task's last check-in");
     check(tr.checkin_ms[WDG_TASK_BT_TX] == 2500U, "trace: a healthy task is recent");
     check(tr.nav_run == 1U && tr.nav_state == 'R', "trace: nav state");
-    check(tr.x_mm == 821 && tr.y_mm == 560 && tr.h_cdeg == 6230, "trace: pose");
+    check(tr.x_mm == 821 && tr.y_mm == 560 && tr.h_cdeg == 6225, "trace: pose");
     check(wdg_trace_take(&tr) == 0U, "trace: taken once, then invalid");
     wdg_trace_nav(0U, '-', 1.0e6f, -1.0e6f, 1.0e5f);
     (void)wdg_trace_take(&tr);

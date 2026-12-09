@@ -42,6 +42,11 @@ echo === test_pose ===
 %CC% %FLAGS% %INC% test_pose.c ..\..\Core\Src\pose.c -o test_pose.exe -lm || goto :fail
 test_pose.exe || set FAILED=1
 
+echo === test_imu_fault (I2C faults, restart, heading continuity) ===
+%CC% %FLAGS% %INC% test_imu_fault.c ..\..\Core\Src\imu.c ..\..\Core\Src\pose.c ^
+  ..\..\Core\Src\sensor_filter.c -o test_imu_fault.exe -lm || goto :fail
+test_imu_fault.exe || set FAILED=1
+
 echo === test_maze (adapter: pose<->map, continuous A*, OGM, guard) ===
 %CC% %FLAGS% %INC% test_maze.c ..\..\Core\Src\maze.c ..\..\Core\Src\path.c ^
   ..\..\Core\Src\path_smooth.c ..\..\Core\Src\ogm.c ..\..\Core\Src\astar.c ^

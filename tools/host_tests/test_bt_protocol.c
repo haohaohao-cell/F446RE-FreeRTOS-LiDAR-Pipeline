@@ -129,9 +129,9 @@ int main(void)
   expect_ok("v \r\n", CMD_TYPE_SPEED, 0, 0);
   expect_ok("V 180", CMD_TYPE_SPEED, 180, 1);
   expect_ok("v  60\n", CMD_TYPE_SPEED, 60, 1);          /* lower bound */
-  expect_ok("V 300", CMD_TYPE_SPEED, 300, 1);           /* upper bound */
+  expect_ok("V 360", CMD_TYPE_SPEED, 360, 1);           /* upper bound */
   expect_err("V 59", BT_ERR_RANGE);
-  expect_err("V 301", BT_ERR_RANGE);
+  expect_err("V 361", BT_ERR_RANGE);
   expect_err("V 2400", BT_ERR_RANGE);                   /* typo is refused, not clamped */
   expect_err("V -100", BT_ERR_RANGE);
   expect_err("V x", BT_ERR_SYNTAX);

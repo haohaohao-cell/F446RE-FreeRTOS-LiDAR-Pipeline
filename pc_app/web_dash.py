@@ -69,8 +69,8 @@ ROWS = 5
 BT_LINE_MAX = 31          # BT_LINE_MAX 32 incl. NUL; longer lines are dropped
 BT_MAZE_MAX_CELL = 32
 BT_SPEED_MIN = 60         # BT_SPEED_MIN/MAX_MM_S in bt_protocol.h
-BT_SPEED_MAX = 300
-SPEED_BOOT = 240          # PATH_V_MAX_MM_S: what the car uses after a reset
+BT_SPEED_MAX = 360
+SPEED_BOOT = 288          # PATH_V_MAX_MM_S: what the car uses after a reset
 ACK_WAIT_S = 3.0
 RE_CRUISE = re.compile(r"^\[speed\] cruise (?:\d+ -> )?(\d+) mm/s|^\[cont\] continuous: .*cruise (\d+) mm/s")
 

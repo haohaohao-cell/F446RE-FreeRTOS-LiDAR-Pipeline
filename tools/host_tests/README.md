@@ -77,3 +77,11 @@ run here means **the logic is self-consistent**, not that the car works.
 counts-per-rev constants, with the same unverified values) plus no-op
 `FreeRTOS.h` / `task.h`.  The `-I hostinc` comes first so the real headers are never
 pulled in.  Nothing in this directory is compiled into the firmware.
+
+
+The path-smoothing suite also checks the 120 mm body-centre clearance against the underlying OGM, including the forward offset of the body centre. Pose regressions check that wheel-bridged heading stays continuous when fresh gyro readings resume. Sensor restart and motor-stop timing require the actual board.
+
+
+### IMU fault injection
+
+The runner also executes test_imu_fault.c against the production IMU, pose and filter code. It injects 1000 intermittent, stuck-bus, no-device and reset-required recovery cycles using mocked time, encoders and I2C registers. It checks freshness, three consecutive samples, and continuity of the map-frame pose. The test does not execute FreeRTOS or drive PWM.

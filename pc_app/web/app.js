@@ -470,8 +470,8 @@ function checkCmd(text) {
     if (p.length === 1) return { line: "V" };
     if (p.length === 2 && /^\d+$/.test(p[1])) {
       const v = +p[1];
-      if (v >= 60 && v <= 300) return { line: `V ${v}` };
-      return { err: "速度范围 60..300 mm/s" };
+      if (v >= 60 && v <= 360) return { line: `V ${v}` };
+      return { err: "速度范围 60..360 mm/s" };
     }
     return { err: "V 的写法：V（查询）或 V 速度，例如 V 180" };
   }
@@ -545,7 +545,7 @@ let spdTouched = false;            // the user is editing: do not overwrite with
 let spdPending = null;             // value sent, waiting for the car's [speed] line
 function spdValue() {
   const v = Number(spdIn.value.trim());
-  return (Number.isInteger(v) && v >= 60 && v <= 300) ? v : null;
+  return (Number.isInteger(v) && v >= 60 && v <= 360) ? v : null;
 }
 function spdRefresh() {
   const v = spdValue();
@@ -559,7 +559,7 @@ function updateSpeed() {
   const sp = S.speed || {};
   const now = $("spd-now");
   if (sp.cruise === null || sp.cruise === undefined) {
-    now.textContent = `未知（重启后默认 ${sp.boot || 240}）`;
+    now.textContent = `未知（重启后默认 ${sp.boot || 288}）`;
     now.className = "stale";
   } else {
     const v = spdValue();
@@ -575,7 +575,7 @@ function updateSpeed() {
   spdRefresh();
 }
 async function applySpeed(v) {
-  if (v === null) { say("速度范围 60..300 mm/s", true); return; }
+  if (v === null) { say("速度范围 60..360 mm/s", true); return; }
   if (S && !S.bench) { say("先打开右上角的台架控制开关", true); return; }
   spdIn.value = v; spdRange.value = v;
   const ok = await cmd("speed", { value: v });

@@ -56,7 +56,7 @@
 
 static pose_t      s_pose;
 static pose_stats_t s_stats;
-static uint8_t     s_resync_pending;   /* wheels bridged a clipped gyro stretch */
+static uint8_t     s_resync_pending;   /* align on return from wheel heading */
 
 /* ICP correction (pose_correct): requested by the LiDAR task, applied by the
  * Pose task at the start of its next update, under the same lock. */
@@ -186,30 +186,12 @@ void pose_update(uint32_t period_ms)
   imu_get(&imu);
   if ((imu.valid != 0U) && (imu.saturated == 0U) && (s_resync_pending != 0U))
   {
-    /* The gyro is back in range after a clipped stretch that pose bridged with
-     * the wheels: hand the bridged heading to the IMU so the two agree.  The
-     * IMU applies it on ITS next sample, so keep bridging until the gyro
-     * heading actually matches (or 5 periods, whichever first) - otherwise the
-     * pose would snap back to the under-counted value for one period. */
-    float want = s_pose.heading_deg;
-    float diff = angle_wrap180_cc((imu.heading_deg + POSE_IMU_TO_NAV_DEG + s_head_off_deg) - want);
-
     dtheta_deg = ((dr_mm - dl_mm) / BOARD_TRACK_WIDTH_MM) * POSE_DEG_PER_RAD;
     s_pose.heading_deg += dtheta_deg;
-    s_pose.heading_src = 1U;
-    if ((s_resync_pending == 1U) || ((diff > 2.0f) || (diff < -2.0f)))
-    {
-      imu_set_heading(s_pose.heading_deg - POSE_IMU_TO_NAV_DEG - s_head_off_deg);
-    }
-    if (((diff <= 2.0f) && (diff >= -2.0f) && (s_resync_pending > 1U)) ||
-        (s_resync_pending >= 6U))
-    {
-      s_resync_pending = 0U;
-    }
-    else
-    {
-      s_resync_pending++;
-    }
+    s_head_off_deg = angle_wrap180_cc(s_pose.heading_deg - POSE_IMU_TO_NAV_DEG -
+                                      imu.heading_deg);
+    s_pose.heading_src = 0U;
+    s_resync_pending = 0U;
   }
   else if ((imu.valid != 0U) && (imu.saturated == 0U))
   {
@@ -239,10 +221,10 @@ void pose_update(uint32_t period_ms)
     dtheta_deg = ((dr_mm - dl_mm) / BOARD_TRACK_WIDTH_MM) * POSE_DEG_PER_RAD;
     s_pose.heading_deg += dtheta_deg;
     s_pose.heading_src = 1U;
+    s_resync_pending = 1U;
     if ((imu.valid != 0U) && (imu.saturated != 0U))
     {
       /* Gyro clipped: the wheels carry the heading until it is back. */
-      s_resync_pending = 1U;
       s_stats.gyro_saturated++;
     }
     else

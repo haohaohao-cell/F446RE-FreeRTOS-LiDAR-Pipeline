@@ -6,6 +6,7 @@
  * -------------------------------------------------------------------------- */
 
 #include "path_smooth.h"
+#include "ogm.h"
 
 #include <math.h>
 #include <stddef.h>
@@ -92,19 +93,56 @@ static float psm_dist_poly(const astar_point_t *sub, uint16_t n, float x, float 
   return best;
 }
 
-static uint8_t psm_blocked_at(const astar_grid_t *g, float x, float y)
+/* A round body, tested at its centre against occupied OGM cell rectangles. */
+uint8_t psm_clear(const astar_grid_t *g, float x, float y, float ux, float uy)
 {
-  int32_t col;
-  int32_t row;
-
-  if (psm_cell_of(g, x, y, &col, &row) == 0U)
+  if (g->from_ogm == 0U)
   {
-    return 1U;
+    int32_t col;
+    int32_t row;
+    return psm_cell_of(g, x, y, &col, &row) &&
+           astar_grid_blocked(g, (uint16_t)col, (uint16_t)row) == 0U;
   }
-  return astar_grid_blocked(g, (uint16_t)col, (uint16_t)row);
+
+  const ogm_window_t *win = ogm_get_window();
+  const float clearance = PSM_WALL_MM;
+  x += PSM_BODY_FORWARD_MM * ux - (float)win->min_x_mm;
+  y += PSM_BODY_FORWARD_MM * uy - (float)win->min_y_mm;
+  int32_t c0 = (int32_t)floorf((x - clearance) / OGM_RES_MM);
+  int32_t r0 = (int32_t)floorf((y - clearance) / OGM_RES_MM);
+  int32_t c1 = (int32_t)floorf((x + clearance) / OGM_RES_MM);
+  int32_t r1 = (int32_t)floorf((y + clearance) / OGM_RES_MM);
+
+  if (c0 < 0 || r0 < 0 || c1 >= win->cols || r1 >= win->rows)
+  {
+    return 0U;
+  }
+  for (int32_t r = r0; r <= r1; r++)
+  {
+    const int8_t *cells = ogm_row((uint16_t)r);
+    if (cells == NULL)
+    {
+      return 0U;
+    }
+    float dy = fmaxf(fabsf(y - ((float)r + 0.5f) * OGM_RES_MM) -
+                     OGM_RES_MM * 0.5f, 0.0f);
+    for (int32_t c = c0; c <= c1; c++)
+    {
+      if (cells[c] >= OGM_OCC_LOGODDS)
+      {
+        float dx = fmaxf(fabsf(x - ((float)c + 0.5f) * OGM_RES_MM) -
+                         OGM_RES_MM * 0.5f, 0.0f);
+        if (dx * dx + dy * dy < clearance * clearance)
+        {
+          return 0U;
+        }
+      }
+    }
+  }
+  return 1U;
 }
 
-static uint8_t psm_sample_ok(const psm_ctx_t *c, float x, float y)
+static uint8_t psm_sample_ok(const psm_ctx_t *c, float x, float y, float ux, float uy)
 {
   int32_t col;
   int32_t row;
@@ -113,20 +151,15 @@ static uint8_t psm_sample_ok(const psm_ctx_t *c, float x, float y)
   {
     return 0U;
   }
+  if (psm_clear(c->g, x, y, ux, uy) == 0U)
+  {
+    return 0U;
+  }
   if (((col == c->sc) && (row == c->sr)) || ((col == c->gc) && (row == c->gr)))
   {
     return 1U;
   }
   if (astar_grid_blocked(c->g, (uint16_t)col, (uint16_t)row) != 0U)
-  {
-    return 0U;
-  }
-  /* Extra clearance beyond A*'s inflation: a shortcut or an arc must not get
-   * closer than PSM_CLEAR_MM to an inflated cell (see path_smooth.h). */
-  if ((psm_blocked_at(c->g, x + PSM_CLEAR_MM, y) != 0U) ||
-      (psm_blocked_at(c->g, x - PSM_CLEAR_MM, y) != 0U) ||
-      (psm_blocked_at(c->g, x, y + PSM_CLEAR_MM) != 0U) ||
-      (psm_blocked_at(c->g, x, y - PSM_CLEAR_MM) != 0U))
   {
     return 0U;
   }
@@ -153,7 +186,9 @@ static uint8_t psm_segment_ok(const psm_ctx_t *c, float x0, float y0, float x1, 
   {
     float t = (float)i / (float)k;
 
-    if (psm_sample_ok(c, x0 + (dx * t), y0 + (dy * t)) == 0U)
+    if (psm_sample_ok(c, x0 + dx * t, y0 + dy * t,
+                      (len > 0.0f) ? dx / len : 0.0f,
+                      (len > 0.0f) ? dy / len : 0.0f) == 0U)
     {
       return 0U;
     }
@@ -352,7 +387,9 @@ static uint8_t psm_arc_ok(const psm_ctx_t *c, const psm_arc_t *a)
     float y;
 
     psm_arc_point(a, i, &x, &y);
-    if (psm_sample_ok(c, x, y) == 0U)
+    float angle = a->phi0 + a->sweep * (float)i / (float)a->k;
+    float sign = (a->sweep > 0.0f) ? 1.0f : -1.0f;
+    if (psm_sample_ok(c, x, y, -sign * sinf(angle), sign * cosf(angle)) == 0U)
     {
       return 0U;
     }
@@ -360,8 +397,9 @@ static uint8_t psm_arc_ok(const psm_ctx_t *c, const psm_arc_t *a)
   return 1U;
 }
 
-int psm_build(const astar_grid_t *g, const astar_point_t *poly, uint16_t n,
-              psm_point_t *out, uint16_t cap, psm_stats_t *stats)
+static int psm_build_path(const astar_grid_t *g, const astar_point_t *poly, uint16_t n,
+                          psm_point_t *out, uint16_t cap, psm_stats_t *stats,
+                          uint8_t shortcut)
 {
   static astar_point_t q[ASTAR_MAX_CELLS / 8U];   /* 200 vertices, static */
   psm_stats_t st;
@@ -394,7 +432,15 @@ int psm_build(const astar_grid_t *g, const astar_point_t *poly, uint16_t n,
     return 1;
   }
 
-  m = psm_simplify(g, poly, n, q, (uint16_t)(sizeof(q) / sizeof(q[0])));
+  if (shortcut != 0U)
+  {
+    m = psm_simplify(g, poly, n, q, (uint16_t)(sizeof(q) / sizeof(q[0])));
+  }
+  else
+  {
+    m = n < (sizeof(q) / sizeof(q[0])) ? n : (uint16_t)(sizeof(q) / sizeof(q[0]));
+    memcpy(q, poly, (size_t)m * sizeof(q[0]));
+  }
   if (m < 2U)
   {
     return -1;
@@ -460,15 +506,12 @@ int psm_build(const astar_grid_t *g, const astar_point_t *poly, uint16_t n,
         t_max = t_out;
       }
     }
-    r = PSM_CORNER_R_MM;
-    if ((r * tanf(theta * 0.5f)) > t_max)
-    {
-      r = t_max / tanf(theta * 0.5f);
-    }
+    r = t_max / tanf(theta * 0.5f);
 
     {
       const astar_point_t tri[3] = { q[k - 1U], q[k], q[k + 1U] };
 
+      float max_r = r;
       c.sub = tri;
       c.sub_n = 3U;
       while (r >= PSM_CORNER_R_MIN_MM)
@@ -490,14 +533,14 @@ int psm_build(const astar_grid_t *g, const astar_point_t *poly, uint16_t n,
             psm_rs_line(&rs, x, y);
           }
           st.arcs++;
-          if (r < (PSM_CORNER_R_MM - 0.5f))
+          if (r < (max_r - 0.5f))
           {
             st.arcs_shrunk++;
           }
           done = 1U;
           break;
         }
-        r *= 0.5f;
+        r *= 0.75f;
       }
       c.sub = NULL;
       c.sub_n = 0U;
@@ -523,6 +566,20 @@ int psm_build(const astar_grid_t *g, const astar_point_t *poly, uint16_t n,
   }
   return (int)rs.n;
 }
+
+int psm_build(const astar_grid_t *g, const astar_point_t *poly, uint16_t n,
+              psm_point_t *out, uint16_t cap, psm_stats_t *stats)
+{
+  return psm_build_path(g, poly, n, out, cap, stats, 1U);
+}
+
+int psm_build_without_shortcuts(const astar_grid_t *g, const astar_point_t *poly,
+                                uint16_t n, psm_point_t *out, uint16_t cap,
+                                psm_stats_t *stats)
+{
+  return psm_build_path(g, poly, n, out, cap, stats, 0U);
+}
+
 
 /* ========================================================================== */
 /* receding-horizon helpers                                                   */
@@ -620,13 +677,18 @@ uint32_t psm_cost(const astar_grid_t *g, const psm_point_t *p, uint16_t n,
       int32_t row;
       float w = (float)ASTAR_COST_FREE;
 
+      if (g->from_ogm != 0U && len > 0.0f &&
+          psm_clear(g, x, y, dx / len, dy / len) == 0U)
+      {
+        return PSM_COST_BLOCKED;
+      }
       if ((de > PSM_EXEMPT_MM) && (dg > PSM_EXEMPT_MM))
       {
         if (psm_cell_of(g, x, y, &col, &row) == 0U)
         {
           return PSM_COST_BLOCKED;
         }
-        if (astar_grid_blocked(g, (uint16_t)col, (uint16_t)row) != 0U)
+        if (g->from_ogm == 0U && astar_grid_blocked(g, (uint16_t)col, (uint16_t)row) != 0U)
         {
           return PSM_COST_BLOCKED;
         }

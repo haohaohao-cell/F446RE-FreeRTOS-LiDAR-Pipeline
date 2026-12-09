@@ -864,6 +864,18 @@ static void pid_motor_task(void *argument)
       pose_t pose;
 
       pose_get(&pose);
+      if (nav_run_active != 0U && imu_stale() != 0U && nav_stopped_since(run_stop_snap) == 0U)
+      {
+        motor_stop();
+        have_wp = 0U;
+        stopped = 1U;
+        guard_req_v_mm_s = 0.0f;
+        guard_req_w_dps = 0.0f;
+        (void)osMessageQueueReset(q_path);
+        ogm_stream_arm(0U);
+        nav_raise_stop();
+        dbg_printf("[imu] sample stale: stopped, OGM paused\r\n");
+      }
       dbg_cycles++;
       /* Reset trace (wdg.h): where the car was and what it was doing, for the
        * boot report if the watchdog fires.  A few stores (state: a 40-byte copy). */
@@ -1093,8 +1105,14 @@ static void pid_motor_task(void *argument)
 /* ========================================================================== */
 /* Task 2: IMU acquisition (event: TIM6 semaphore)                            */
 /* ========================================================================== */
+static void imu_recovery_wait(uint32_t ms)
+{
+  osDelay(ms);
+}
+
 static void imu_task(void *argument)
 {
+  uint32_t last_recovery_ms = 0U;
   (void)argument;
 
   dbg_task_started("imuAcq", 0U, APP_PRIO_IMU, APP_STK_IMU);
@@ -1108,6 +1126,26 @@ static void imu_task(void *argument)
       uint32_t began = osKernelGetTickCount();
       int result = imu_sample_once();
       uint32_t elapsed = osKernelGetTickCount() - began;
+      uint32_t now = HAL_GetTick();
+
+      if (result != 0 && imu_stale() != 0U && nav_run_active == 0U &&
+          (uint32_t)(now - last_recovery_ms) >= 1000U)
+      {
+        pose_t pose;
+        int16_t left;
+        int16_t right;
+
+        pose_get(&pose);
+        motor_get_output(&left, &right);
+        if (pose.valid && (uint32_t)(now - pose.stamp_ms) < IMU_STALE_MS &&
+            left == 0 && right == 0 && fabsf(pose.v_mm_s) <= MAZE_STOPPED_MM_S &&
+            fabsf(pose.w_dps) <= MAZE_STOPPED_DPS)
+        {
+          int recovered = imu_recover(imu_recovery_wait);
+          last_recovery_ms = HAL_GetTick();
+          dbg_printf("[imu] recovery result %d\r\n", recovered);
+        }
+      }
       if ((result != 0) || (elapsed >= APP_PERIOD_FAST_MS))
       {
         osDelay(APP_PERIOD_FAST_MS); /* yield even when TIM6 credits are pending */
@@ -1240,7 +1278,7 @@ static void lidar_task(void *argument)
          * before arming the stream, so the frame matches the pose.  The cost is
          * measured into the 1 Hz MAP field; the plan budgets 150 us per block
          * and the first board session must confirm it. */
-        if (map_on != 0U)
+        if (map_on != 0U && imu_ready() != 0U && p.heading_src == 0U)
         {
           uint32_t t_map = DWT->CYCCNT;
 
@@ -1251,7 +1289,7 @@ static void lidar_task(void *argument)
                             scan_ms, map_slice, 4U);
           map_slice = (uint8_t)((map_slice + 1U) & 3U);
           ogm_note_update_us(cyc_to_us(DWT->CYCCNT - t_map));
-          if (nav_run_active && !recovering) resume_save(&p, scan_ms);
+          if (nav_run_active && !recovering && imu_stale() == 0U) resume_save(&p, scan_ms);
         }
 
         if (guard_on != 0U)
@@ -1845,7 +1883,16 @@ static void path_task(void *argument)
       }
       if (nav_stopped_since(stop_before_reset) == 0U)
       {
-        maze_run(&cmd, stop_before_reset,NULL);
+        pose_t pose;
+        pose_get(&pose);
+        if (imu_ready() != 0U && pose.heading_src == 0U)
+        {
+          maze_run(&cmd, stop_before_reset,NULL);
+        }
+        else
+        {
+          dbg_printf("[imu] start refused: waiting for fresh samples\r\n");
+        }
       }
     }
     else if (cmd.type == (uint8_t)CMD_TYPE_STOP)

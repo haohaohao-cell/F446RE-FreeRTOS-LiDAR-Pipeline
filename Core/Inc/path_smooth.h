@@ -37,22 +37,16 @@
 #include "path.h"
 
 #define PSM_STEP_MM            60      /* output spacing (user spec: 50-100)  */
-#define PSM_CORNER_R_MM        200.0f  /* target corner radius, 待整定         */
 #define PSM_CORNER_R_MIN_MM    40.0f   /* smaller than this: keep a sharp turn*/
 #define PSM_UTURN_DEG          150.0f  /* sharper turns are never rounded     */
 #define PSM_UNKNOWN_SLACK_MM   100.0f  /* see "the unknown rule" above        */
 #define PSM_SAMPLE_MM          25.0f   /* line-of-sight sampling step         */
 #define PSM_ARC_SAMPLE_MM      20.0f   /* arc construction step               */
 #define PSM_LOS_MAX_SPAN       16U     /* shortcut at most this many vertices */
-/* Extra clearance a shortcut / arc keeps from A*'s inflated cells.
- * WHY: A* inflates by 150 mm, but maze.c's collision guard vetoes anything
- * within 180 mm of the body (100 + clearance 40 + range error 40, 2026-12-06)
- * - EVEN AT STANDSTILL.  Host closed loop with the guard enforced: the arcs
- * cut the inside corner of a turn to 177 mm, the guard vetoed, and the car
- * could never move again (352 vetoes, every speed from 120 to 240 mm/s).
- * Keeping 50 mm off the inflation makes the smoothed path at least as far
- * from walls as A*'s own cell-centre path. */
-#define PSM_CLEAR_MM           50.0f
+/* Clearance from the round chassis centre to occupied OGM cells. */
+#define PSM_WALL_MM 120.0f
+#define PSM_BODY_FORWARD_MM 45.0f
+
 #define PSM_EXEMPT_MM          120.0f  /* psm_cost: ignore cells this close to
                                         * the car and to the path's end      */
 #define PSM_MAX_POINTS         200U    /* 12 m at 60 mm                       */
@@ -70,7 +64,7 @@ typedef struct
   uint16_t in_points;     /* A* turn points                                 */
   uint16_t los_points;    /* after line-of-sight simplification            */
   uint16_t arcs;          /* corners rounded                               */
-  uint16_t arcs_shrunk;   /* of those, with a radius below PSM_CORNER_R_MM  */
+  uint16_t arcs_shrunk;   /* of those, with a radius below the available maximum  */
   uint16_t corners_sharp; /* corners left sharp (U-turn / no room / blocked)*/
   uint16_t out_points;
   uint8_t  truncated;     /* ran out of output slots before the goal       */
@@ -93,6 +87,13 @@ int psm_build(const astar_grid_t *g, const astar_point_t *poly, uint16_t n,
  * The window is what keeps a dead-end path, which runs out and back over the
  * same floor, from snapping the car onto its own return leg.  *dist_mm may be
  * NULL.  Returns `from` for an empty range. */
+/* Check clearance from the chassis centre for a given axle position and heading. */
+uint8_t psm_clear(const astar_grid_t *g, float x, float y, float ux, float uy);
+
+int psm_build_without_shortcuts(const astar_grid_t *g, const astar_point_t *poly,
+                                uint16_t n, psm_point_t *out, uint16_t cap,
+                                psm_stats_t *stats);
+
 uint16_t psm_project(const psm_point_t *p, uint16_t n, uint16_t from,
                      uint16_t window, float x, float y, float *dist_mm);
 

@@ -71,6 +71,7 @@ typedef struct
   int32_t  min_y_mm;
   uint16_t cols;       /* 1..ASTAR_MAX_SIDE */
   uint16_t rows;
+  uint8_t  from_ogm;   /* use the underlying map for path clearance */
   /* Bitmaps, one bit per cell, row-major.  blocked wins over unknown. */
   uint8_t  blocked[(ASTAR_MAX_CELLS + 7U) / 8U];
   uint8_t  unknown[(ASTAR_MAX_CELLS + 7U) / 8U];

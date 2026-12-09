@@ -61,3 +61,8 @@ chrome --headless=new --window-size=1600,1100 ^
 
 `pyserial`、`numpy`、`Pillow`；网页版用 Python 标准库 `http.server` + SSE，不需要 Flask。
 Tk 版另需 `tkinter`（Python 自带）。见 `requirements.txt`。
+
+
+### 速度与 IMU 提示
+
+默认巡航 288 mm/s，V 调速范围 60–360 mm/s。固件记录 IMU 数据过期停车和恢复结果。恢复传感器后仍需重新发车，若要保留现有地图坐标，请避免带 Z 的网页启动序列，改用直接发送 M 的入口。

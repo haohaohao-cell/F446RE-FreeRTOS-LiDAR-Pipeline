@@ -51,7 +51,7 @@
  *     w are scaled down TOGETHER, i.e. the curvature is kept and the car slows
  *     down on the same arc instead of being pushed off it. */
 #ifndef PATH_V_MAX_MM_S   /* host experiments may override with -D */
-#define PATH_V_MAX_MM_S     240.0f   /* cruise speed, mm/s (was 120)          */
+#define PATH_V_MAX_MM_S     288.0f   /* default cruise speed, mm/s           */
 #endif
 #define PATH_V_MIN_MM_S      40.0f   /* slowest forward speed while turning   */
 #define PATH_KP_HEADING       2.0f   /* (deg/s) per deg of heading error      */
@@ -60,7 +60,7 @@
 #define PATH_TURN_ONLY_DEG   45.0f   /* turn in place above this error        */
 #define PATH_DECEL_MM_S2    300.0f   /* ASSUMPTION 待实测: planned braking     */
 #define PATH_ACCEL_MM_S2    400.0f   /* ASSUMPTION 待实测: speed ramp-up       */
-#define PATH_WHEEL_MAX_MM_S 300.0f   /* ASSUMPTION 待实测: per-wheel ceiling   */
+#define PATH_WHEEL_MAX_MM_S 360.0f   /* per-wheel ceiling, mm/s               */
 
 /* ---- runtime cruise speed (2026-12-08, for speed tests) --------------------
  * PATH_V_MAX_MM_S is the boot value.  The Bluetooth command "V <mm/s>" (and the
