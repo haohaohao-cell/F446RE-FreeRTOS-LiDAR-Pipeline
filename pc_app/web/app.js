@@ -1,7 +1,8 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
 
-const MIN = -1000, SPAN = 5000, CELL = 700, ROWS = 5;
+const OGM_MIN = -1000, OGM_SPAN = 5000, CELL = 700, ROWS = 5;
+let viewX = OGM_MIN, viewY = OGM_MIN, viewSpan = OGM_SPAN;
 let S = null;
 let W = 760, H = 760;
 let ogmImg = null, lastPng = "";
@@ -13,8 +14,8 @@ const ctx = canvas.getContext("2d");
 const curve = $("curve");
 const cctx = curve.getContext("2d");
 
-function X(x) { return (x - MIN) / SPAN * W; }
-function Y(y) { return H - (y - MIN) / SPAN * H; }
+function X(x) { return (x - viewX) / viewSpan * W; }
+function Y(y) { return H - (y - viewY) / viewSpan * H; }
 
 function resize() {
   const r = canvas.getBoundingClientRect();
@@ -45,17 +46,58 @@ function cellPosition(col, row) {
 
 function layer(id) { return $(id).checked; }
 
+function pendingTask() {
+  const t = readTask();
+  if (t.err) return null;
+  if (S?.origin_known &&
+      t.start[0] === S.start.col && t.start[1] === S.start.row &&
+      t.goal[0] === S.goal.col && t.goal[1] === S.goal.row) return null;
+  return t;
+}
+
+function drawCellMarker(cell, label, color, pending) {
+  const [x, y] = cellPosition(...cell);
+  const px = X(x), py = Y(y);
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.fillStyle = color;
+  ctx.lineWidth = 2;
+  if (pending) ctx.setLineDash([4, 3]);
+  ctx.beginPath();
+  ctx.arc(px, py, pending ? 11 : 7, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.font = "600 11px 'Segoe UI', sans-serif";
+  ctx.textAlign = "center";
+  ctx.fillText(`${label} (${cell.join(",")})`, px, py + (pending ? 23 : -13));
+  ctx.restore();
+}
+
+function fitMap(field) {
+  const a = cellPosition(0.5, 0.5);
+  const b = cellPosition(field.cols + 0.5, field.rows + 0.5);
+  const pad = 180;
+  const left = Math.min(OGM_MIN, Math.min(a[0], b[0]) - pad);
+  const right = Math.max(OGM_MIN + OGM_SPAN, Math.max(a[0], b[0]) + pad);
+  const bottom = Math.min(OGM_MIN, Math.min(a[1], b[1]) - pad);
+  const top = Math.max(OGM_MIN + OGM_SPAN, Math.max(a[1], b[1]) + pad);
+  viewSpan = Math.max(right - left, top - bottom);
+  viewX = (left + right - viewSpan) / 2;
+  viewY = (bottom + top - viewSpan) / 2;
+}
+
 function draw() {
+  const field = S?.field ?? {cols: 5, rows: ROWS};
+  fitMap(field);
   ctx.clearRect(0, 0, W, H);
   ctx.fillStyle = "#fbfcff";
   ctx.fillRect(0, 0, W, H);
 
   // ---- OGM image (top row = north, the server flips it) -----------------
   if (layer("ly-ogm") && ogmImg) {
-    ctx.drawImage(ogmImg, 0, 0, W, H);
+    const side = OGM_SPAN / viewSpan * W;
+    ctx.drawImage(ogmImg, X(OGM_MIN), Y(OGM_MIN + OGM_SPAN), side, side);
   }
 
-  const field = S?.field ?? {cols: 5, rows: ROWS};
   ctx.lineWidth = 1;
   ctx.strokeStyle = "#e6eaf2";
   function gridLine(c0, r0, c1, r1) {
@@ -70,27 +112,14 @@ function draw() {
     gridLine(0.5, row + 0.5, field.cols + 0.5, row + 0.5);
   }
 
-  // ---- start / goal ------------------------------------------------------
-  if (S) {
-    const [gx, gy] = cellPosition(S.goal.col, S.goal.row);
-    ctx.beginPath(); ctx.arc(X(gx), Y(gy), 8, 0, Math.PI * 2);
-    ctx.strokeStyle = "#dc2626"; ctx.lineWidth = 2.5; ctx.stroke();
-    ctx.beginPath(); ctx.arc(X(gx), Y(gy), 2.5, 0, Math.PI * 2);
-    ctx.fillStyle = "#dc2626"; ctx.fill();
-
-    ctx.beginPath(); ctx.arc(X(0), Y(0), 5, 0, Math.PI * 2);
-    ctx.strokeStyle = "#16a34a"; ctx.lineWidth = 2.5; ctx.stroke();
-
-    // Pending goal from the settings card (not sent yet): dashed orange ring.
-    const t = readTask();
-    if (!t.err && t.mode === "maze" && (t.goal[0] !== S.goal.col || t.goal[1] !== S.goal.row)) {
-      const [px, py] = cellPosition(...t.goal);
-      ctx.save();
-      ctx.setLineDash([4, 3]);
-      ctx.beginPath(); ctx.arc(X(px), Y(py), 10, 0, Math.PI * 2);
-      ctx.strokeStyle = "#f59e0b"; ctx.lineWidth = 2; ctx.stroke();
-      ctx.restore();
-    }
+  if (S?.origin_known) {
+    drawCellMarker([S.start.col, S.start.row], "起点", "#16a34a", false);
+    drawCellMarker([S.goal.col, S.goal.row], "终点", "#dc2626", false);
+  }
+  const t = pendingTask();
+  if (t) {
+    drawCellMarker(t.start, "待发车起点", "#15803d", true);
+    drawCellMarker(t.goal, "待发车终点", "#b45309", true);
   }
 
   if (!S) { return; }
@@ -132,7 +161,7 @@ function draw() {
   }
 
   // ---- robot -------------------------------------------------------------
-  if (layer("ly-robot")) {
+  if (layer("ly-robot") && S.link_up && S.link.data > 0) {
     ctx.save();
     ctx.translate(X(S.pose.x), Y(S.pose.y));
     ctx.rotate(-S.pose.h * Math.PI / 180);
@@ -220,15 +249,11 @@ function updateDom() {
     el.classList.toggle("active",
       (k === "drive" && run === "running") || (k === "plan" && run === "idle" && hasAlign && !hasPlan));
   });
-  $("goalcell").textContent = `${S.goal.col},${S.goal.row}`;
-  {
-    // The settings card is local until Start: show the pending goal next to
-    // the one the car is actually working on, so an edit is visibly "not sent".
-    const t = readTask();
-    const pend = (!t.err && t.mode === "maze" &&
-                  (t.goal[0] !== S.goal.col || t.goal[1] !== S.goal.row)) ? t.goal : null;
-    $("goalpend").textContent = pend ? `待开始 ${pend[0]},${pend[1]}` : "";
-  }
+  $("goalcell").textContent = S.origin_known
+    ? `已确认终点 (${S.goal.col},${S.goal.row})` : "等待小车确认任务";
+  const pending = pendingTask();
+  $("goalpend").textContent = pending
+    ? `待发车 (${pending.start.join(",")}) → (${pending.goal.join(",")})` : "";
   const nav = S.nav || {};
   updateNav(nav);
   updateLog();
