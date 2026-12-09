@@ -24,7 +24,13 @@ typedef struct
   uint32_t saturated;  /* gyro samples at full scale since boot */
 } imu_stats_t;
 
+#define IMU_STALE_MS 100U
+#define IMU_READY_SAMPLES 3U
+
 int imu_init(void);
+int imu_recover(void (*wait_ms)(uint32_t));
+uint8_t imu_stale(void);
+uint8_t imu_ready(void);
 extern uint32_t imu_diag_status;
 extern uint32_t imu_diag_err;
 extern uint32_t imu_diag_who;
@@ -43,11 +49,6 @@ void imu_start(void);
 int imu_sample_once(void);
 
 void imu_reset_heading(void);
-
-/* Overwrite the integrated heading (deg, IMU frame).  Applied by the IMU task
- * on its next sample.  pose.c uses it to hand back the wheel-bridged heading
- * after a saturated stretch. */
-void imu_set_heading(float deg);
 
 /* Interrupt-context error notification from HAL_I2C_ErrorCallback.  It only
  * counts: the synchronous API reports the failure through the return value, and

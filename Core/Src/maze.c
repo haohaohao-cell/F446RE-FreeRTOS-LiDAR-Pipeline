@@ -699,7 +699,9 @@ maze_cont_result_t maze_plan_continuous(const pose_t *pose, path_point_t *pts,
   }
   px = pose->x_mm;
   py = pose->y_mm;
-  if (astar_grid_relax_start(&s_cgrid, (int32_t)lroundf(px), (int32_t)lroundf(py)) == 0U)
+  (void)astar_grid_relax_start(&s_cgrid, (int32_t)lroundf(px), (int32_t)lroundf(py));
+  if (psm_clear(&s_cgrid, px, py, cosf(pose->heading_deg * (float)MAZE_RAD_PER_DEG),
+                sinf(pose->heading_deg * (float)MAZE_RAD_PER_DEG)) == 0U)
   {
     s_cvalid = 0U;
     inf.astar = ASTAR_ERR_BLOCKED;
@@ -761,24 +763,24 @@ maze_cont_result_t maze_plan_continuous(const pose_t *pose, path_point_t *pts,
      * arbitrary direction.  Host sim, 120 mm/s: the car approached heading
      * east, the pull-back went south, the body stopped 47 mm east of the goal
      * centre, and the run deadlocked on an already-reached FINAL point. */
-    nn = psm_build(&s_cgrid, s_capts, an, s_ctmp, PSM_MAX_POINTS, &st);
-    if (nn >= 1)
+    for (unsigned attempt = 0U; attempt < 2U; attempt++)
     {
-      nn = (int)maze_cont_pull_back(s_ctmp, (uint16_t)nn);
-    }
-    if (nn >= 1)
-    {
-      inf.arcs = st.arcs;
-      new_goal_end = ((ast.truncated == 0U) && (st.truncated == 0U)) ? 1U : 0U;
-      cost_new = psm_cost(&s_cgrid, s_ctmp, (uint16_t)nn, 0U, px, py);
-      if (cost_new == PSM_COST_BLOCKED)
+      nn = (attempt == 0U)
+           ? psm_build(&s_cgrid, s_capts, an, s_ctmp, PSM_MAX_POINTS, &st)
+           : psm_build_without_shortcuts(&s_cgrid, s_capts, an, s_ctmp, PSM_MAX_POINTS, &st);
+      if (nn < 1 || (attempt == 0U && st.los_points < an && st.corners_sharp != 0U))
       {
-        /* The smoothed path touches a cell A* would not enter only inside the
-         * exempt start/goal cells; anything else is a smoothing defect, and
-         * the raw A* polyline is never worse - but rather than trust either,
-         * treat it as a valid plan with its own length as the cost. */
-        cost_new = psm_length(s_ctmp, (uint16_t)nn, 0U);
+        continue;
       }
+      nn = (int)maze_cont_pull_back(s_ctmp, (uint16_t)nn);
+      cost_new = psm_cost(&s_cgrid, s_ctmp, (uint16_t)nn, 0U, px, py);
+      if (cost_new != PSM_COST_BLOCKED)
+      {
+        inf.arcs = st.arcs;
+        new_goal_end = ((ast.truncated == 0U) && (st.truncated == 0U)) ? 1U : 0U;
+        break;
+      }
+      nn = 0;
     }
   }
   inf.cost_kept = cost_kept;

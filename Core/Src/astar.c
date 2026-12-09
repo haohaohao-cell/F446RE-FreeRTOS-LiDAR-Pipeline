@@ -195,6 +195,8 @@ int astar_grid_from_ogm(astar_grid_t *g)
     return ASTAR_ERR_GRID;
   }
 
+  g->from_ogm = 1U;
+
   /* 1. Per OGM row: free bits, and occupied dilated +-R along the row. */
   for (r = 0U; r < w->rows; r++)
   {

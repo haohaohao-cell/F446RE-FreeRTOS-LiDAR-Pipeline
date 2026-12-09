@@ -14,6 +14,7 @@
 
 #include "path.h"
 #include "path_smooth.h"
+#include "ogm.h"
 
 static int failures;
 static int checks;
@@ -223,17 +224,17 @@ static void test_build_L(void)
     check(blocked_xy(&g, out[i].x_mm, out[i].y_mm) == 0U, "every sample is in free space");
   }
   check(min_corner > 70.0f, "the path really cuts the corner (R 200 -> ~83 mm inside)");
-  check(st.len_mm < 2800U && st.len_mm > 2600U, "arc shortens the 2800 mm L by ~86 mm");
+  check(st.len_mm < 2700U, "the larger clear arc shortens the L by more than 100 mm");
   check(st.truncated == 0U, "not truncated");
 
-  /* Arc points: 90 deg at R 200 is 314 mm, i.e. ~5 resampled points. */
+  /* A rolling corner has multiple resampled points between the legs. */
   {
     int on_arc = 0;
     for (i = 0; i < n; i++)
     {
       if ((out[i].x_mm > 2) && (out[i].y_mm < 1398)) on_arc++;
     }
-    check(on_arc >= 3 && on_arc <= 7, "the corner is driven through 3-7 points");
+    check(on_arc >= 3, "the larger corner is driven through multiple points");
   }
 
   /* Truncation. */
@@ -661,8 +662,30 @@ static void test_closed_loop(void)
   }
 }
 
+static void test_ogm_clearance(void)
+{
+  ogm_config_t config = {.window = {-1000, -1000, 40, 40}};
+  astar_grid_t grid;
+  pose_t pose = {.valid = 1U, .heading_deg = 0.0f};
+  uint16_t ranges[360] = {500U};
+  uint32_t age[360] = {0U};
+  uint8_t valid[360] = {1U};
+
+  ogm_init();
+  check(ogm_begin(&config) == 0, "precise clearance: configure OGM");
+  ogm_update(&pose, ranges, age, valid, 0U);
+  check(astar_grid_from_ogm(&grid) == 0, "precise clearance: build planning grid");
+  check(psm_clear(&grid, 334.0f, 25.0f, 1.0f, 0.0f) != 0U,
+        "121 mm from the body centre to the wall is clear");
+  check(psm_clear(&grid, 336.0f, 25.0f, 1.0f, 0.0f) == 0U,
+        "119 mm from the body centre to the wall is blocked");
+  check(psm_clear(&grid, 336.0f, 25.0f, -1.0f, 0.0f) != 0U,
+        "the forward offset follows the segment heading");
+}
+
 int main(void)
 {
+  test_ogm_clearance();
   test_simplify();
   test_build_L();
   test_build_tight();

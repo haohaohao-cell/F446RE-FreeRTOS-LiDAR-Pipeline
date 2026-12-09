@@ -101,7 +101,7 @@ _Static_assert(offsetof(cmd_msg_t, x_mm) == 2, "x_mm must be 2-byte aligned");
 /* "V <mm/s>" range.  Kept equal to PATH_V_SET_MIN/MAX_MM_S in path.h (the
  * protocol module does not include path.h; test_bt_protocol pins both). */
 #define BT_SPEED_MIN_MM_S      60
-#define BT_SPEED_MAX_MM_S     300
+#define BT_SPEED_MAX_MM_S     360
 
 /* Longest line the parser will look at, including the terminator.  Longer
  * lines are rejected with BT_ERR_SYNTAX rather than truncated. */

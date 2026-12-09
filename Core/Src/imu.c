@@ -89,7 +89,8 @@ extern TIM_HandleTypeDef htim6;
 #define IMU_DT_MAX_S   0.2f
 
 static uint32_t last_cycles;
-static uint32_t last_ms;
+static volatile uint32_t last_ms;
+static volatile uint8_t fresh_samples;
 static float    bias_gz;
 static float    heading_deg;
 static float    gz_dps;
@@ -98,11 +99,9 @@ static float    ay_g;
 static imu_stats_t stats;
 static uint8_t  imu_present;
 /* Saturation: the last sample was clipped.  While set, heading_deg was NOT
- * advanced by that sample (the true rate is unknown), and pose.c integrates the
- * wheels instead, then hands the corrected heading back via imu_set_heading(). */
+ * advanced by that sample (the true rate is unknown). Pose bridges with the wheels. */
 static volatile uint8_t  gz_saturated;
-static volatile uint8_t  heading_set_req;
-static volatile float    heading_set_val;
+static volatile uint8_t  reset_heading_req;
 
 uint32_t imu_diag_status;
 uint32_t imu_diag_err;
@@ -123,6 +122,50 @@ static int imu_rd(uint8_t reg, uint8_t *buf, uint16_t len)
   return (i2c_bus_mem_read(IMU_ADDR7, reg, buf, len, IMU_TXN_TMO_MS) == I2C_BUS_OK) ? 0 : -1;
 }
 
+static int imu_configure(void (*wait_ms)(uint32_t))
+{
+  if (imu_wr(IMU_PWR_MGMT_1, 0x80U) != 0) { return -3; }
+  wait_ms(100U);
+  if (imu_wr(IMU_PWR_MGMT_1, 0x01U) != 0) { return -4; }
+  if (imu_wr(IMU_CONFIG, 0x03U) != 0)     { return -5; }
+  if (imu_wr(IMU_GYRO_CFG, IMU_GYRO_FS_BITS) != 0) { return -6; }
+  if (imu_wr(IMU_ACCEL_CFG, 0x00U) != 0)  { return -7; }
+  wait_ms(50U);
+  return 0;
+}
+
+int imu_recover(void (*wait_ms)(uint32_t))
+{
+  uint8_t who = 0U;
+  int rc = i2c_bus_recover();
+
+  if (rc != I2C_BUS_OK)
+  {
+    return rc;
+  }
+  if (imu_present && imu_sample_once() == 0)
+  {
+    return 0;
+  }
+
+  rc = i2c_bus_mem_read(IMU_ADDR7, IMU_WHO_AM_I, &who, 1U, IMU_TXN_TMO_MS);
+  if (rc != I2C_BUS_OK)
+  {
+    return rc;
+  }
+  if (who != 0x70U && who != 0x71U && who != 0x73U)
+  {
+    return -1;
+  }
+  rc = imu_configure(wait_ms);
+  if (rc == 0)
+  {
+    imu_present = 1U;
+    gyro_filter_init(&s_gf, bias_gz);
+  }
+  return rc;
+}
+
 /* ========================================================================== */
 /* init (boot context, scheduler not running yet)                             */
 /* ========================================================================== */
@@ -133,6 +176,7 @@ int imu_init(void)
   uint8_t raw[14];
 
   imu_present = 0U;
+  fresh_samples = 0U;
 
   /* HOW LONG TO WAIT FOR THE CHIP (fixed 2026-11-19)
    * ------------------------------------------------
@@ -183,13 +227,11 @@ int imu_init(void)
     return (who == 0U) ? -1 : -2;
   }
 
-  if (imu_wr(IMU_PWR_MGMT_1, 0x80U) != 0) { return -3; }   /* reset            */
-  HAL_Delay(100U);
-  if (imu_wr(IMU_PWR_MGMT_1, 0x01U) != 0) { return -4; }   /* clock = PLL      */
-  if (imu_wr(IMU_CONFIG, 0x03U) != 0)     { return -5; }   /* DLPF             */
-  if (imu_wr(IMU_GYRO_CFG, IMU_GYRO_FS_BITS) != 0) { return -6; }   /* +-1000 dps */
-  if (imu_wr(IMU_ACCEL_CFG, 0x00U) != 0)  { return -7; }   /* +-2 g            */
-  HAL_Delay(50U);
+  int rc = imu_configure(HAL_Delay);
+  if (rc != 0)
+  {
+    return rc;
+  }
 
   /* 零偏标定：车必须在上电这 2 秒内保持静止。
    * 取 raw[12]（Z 轴陀螺）200 次的平均，除以灵敏度换成 °/s。
@@ -250,36 +292,8 @@ void imu_start(void)
 
 void imu_reset_heading(void)
 {
-  heading_set_val = 0.0f;
-  heading_set_req = 1U;
+  reset_heading_req = 1U;
   heading_deg = 0.0f;
-}
-
-void imu_set_heading(float deg)
-{
-  /* Applied by the IMU task on its next sample, so the integration never
-   * races a write from the Pose task. */
-  heading_set_val = deg;
-  heading_set_req = 1U;
-}
-
-/* Interrupt context: count the tick and hand one credit to the IMU task.
- * No bus access, no parsing, no integration (CODING_STANDARDS 0.4). */
-void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
-{
-  if (htim->Instance != TIM6)
-  {
-    return;
-  }
-
-  stats.ticks++;
-
-  if (app_rtos_imu_tick() != 0)
-  {
-    /* The previous tick had not been consumed yet: the semaphore was full.
-     * That is the "IMU task fell behind" signal and must be visible. */
-    stats.skipped++;
-  }
 }
 
 void imu_on_error(void)
@@ -312,6 +326,13 @@ int imu_sample_once(void)
     /* i2c_bus_* already counted the error and triggers bus recovery after
      * repeated real failures.  Nothing to repair here. */
     stats.errors++;
+    /* Recovery requires consecutive good samples. An already confirmed
+     * stream can ride out a transient read failure within its age budget. */
+    if (fresh_samples < IMU_READY_SAMPLES ||
+        (uint32_t)(HAL_GetTick() - last_ms) >= IMU_STALE_MS)
+    {
+      fresh_samples = 0U;
+    }
     return -2;
   }
 
@@ -326,6 +347,11 @@ int imu_sample_once(void)
   now = DWT->CYCCNT;
   dt = (float)(uint32_t)(now - last_cycles) / (float)SystemCoreClock;
   last_cycles = now;
+  if ((uint32_t)(HAL_GetTick() - last_ms) >= IMU_STALE_MS)
+  {
+    fresh_samples = 0U;
+    dt = 0.0f;  /* missing samples have no measured angular displacement */
+  }
 
   /* 单次积分步长上限 200 ms：调试器暂停、总线恢复等长停顿后，
    * 不能把"停了 10 秒"当成"以当前角速度转了 10 秒"。 */
@@ -338,10 +364,10 @@ int imu_sample_once(void)
   ay_g = (float)ayr / IMU_ACCEL_SENS;
   gz_dps = (float)gzr / IMU_GYRO_SENS;
 
-  if (heading_set_req != 0U)
+  if (reset_heading_req != 0U)
   {
-    heading_set_req = 0U;
-    heading_deg = heading_set_val;
+    reset_heading_req = 0U;
+    heading_deg = 0.0f;
   }
 
   /* A clipped sample says only "at least full scale": integrating it would
@@ -367,7 +393,26 @@ int imu_sample_once(void)
   }
   stats.samples++;
   last_ms = HAL_GetTick();
+  if (gz_saturated != 0U)
+  {
+    fresh_samples = 0U;
+  }
+  else if (fresh_samples < IMU_READY_SAMPLES)
+  {
+    fresh_samples++;
+  }
   return 0;
+}
+
+uint8_t imu_ready(void)
+{
+  return (fresh_samples >= IMU_READY_SAMPLES &&
+          (uint32_t)(HAL_GetTick() - last_ms) < IMU_STALE_MS) ? 1U : 0U;
+}
+
+uint8_t imu_stale(void)
+{
+  return (stats.samples == 0U || (uint32_t)(HAL_GetTick() - last_ms) >= IMU_STALE_MS) ? 1U : 0U;
 }
 
 void imu_get(imu_sample_t *out)
@@ -381,7 +426,7 @@ void imu_get(imu_sample_t *out)
   out->ax_g = ax_g;
   out->ay_g = ay_g;
   out->saturated = gz_saturated;
-  out->valid = ((stats.samples > 0U) && ((HAL_GetTick() - last_ms) < 100U)) ? 1U : 0U;
+  out->valid = (imu_stale() == 0U && (gz_saturated != 0U || fresh_samples >= IMU_READY_SAMPLES)) ? 1U : 0U;
 }
 
 void imu_get_stats(imu_stats_t *out)

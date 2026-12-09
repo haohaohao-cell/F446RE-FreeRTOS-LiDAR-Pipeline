@@ -16,4 +16,14 @@
 /* Provided by the test that needs it (test_pose.c). */
 uint32_t HAL_GetTick(void);
 
+/* Used by the IMU fault-injection suite. */
+#define BOARD_IMU_I2C_ADDR_7BIT 0x68U
+typedef struct { uint32_t unused; } TIM_HandleTypeDef;
+typedef struct { uint32_t CYCCNT; } host_dwt_t;
+extern host_dwt_t host_dwt;
+extern uint32_t SystemCoreClock;
+#define DWT (&host_dwt)
+void HAL_Delay(uint32_t ms);
+int HAL_TIM_Base_Start_IT(TIM_HandleTypeDef *timer);
+
 #endif

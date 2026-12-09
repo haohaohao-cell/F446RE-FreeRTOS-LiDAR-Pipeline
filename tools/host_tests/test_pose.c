@@ -33,8 +33,6 @@ int32_t encoder_right_total(void) { return 0; }
 
 void imu_get(imu_sample_t *out) { *out = stub_imu; }
 void imu_reset_heading(void) { stub_imu.heading_deg = 0.0f; }
-static float stub_set_heading = -999.0f;
-void imu_set_heading(float deg) { stub_set_heading = deg; stub_imu.heading_deg = deg; }
 static uint8_t stub_wheels_still = 0xFFU;
 void imu_set_wheels_still(uint8_t still) { stub_wheels_still = still; }
 
@@ -158,39 +156,26 @@ int main(void)
     check(p.heading_src == 1U, "saturated gyro: heading comes from the wheels");
     check(h_bridge - h_before > 20.0f, "saturated gyro: the wheel-bridged turn is counted");
     stub_imu.saturated = 0U;
-    stub_set_heading = -999.0f;
     step(1, 0, 0);
     pose_get(&p);
-    check(fabsf(stub_set_heading - (h_bridge - 90.0f)) < 0.5f,
-          "gyro back in range: IMU re-synced to the bridged heading");
     check(fabsf(p.heading_deg - h_bridge) < 0.5f, "re-sync does not jump the pose heading");
     step(3, 0, 0);
     pose_get(&p);
     check(fabsf(p.heading_deg - h_bridge) < 0.5f && p.heading_src == 0U,
           "after re-sync the gyro drives the heading again, without a jump");
-    /* A slow IMU: the re-sync is not applied before pose looks again. */
+    /* A stale IMU restarts its own integrator while the vehicle is stopped. */
     pose_reset();
     stub_imu.heading_deg = 0.0f;
-    stub_imu.saturated = 1U;
+    stub_imu.valid = 0U;
     step(5, -100, 100);
     pose_get(&p);
     h_bridge = p.heading_deg;
-    stub_imu.saturated = 0U;
-    stub_imu.heading_deg = 3.0f;           /* stale: the IMU has not applied it */
-    {
-      /* The stub applies imu_set_heading immediately; emulate a slow IMU by
-       * overwriting it back for one period. */
-      stub_dl = 0;
-      stub_dr = 0;
-      stub_tick += 10U;
-      pose_update(10U);
-      stub_imu.heading_deg = 3.0f;
-      stub_tick += 10U;
-      pose_update(10U);
-    }
+    stub_imu.valid = 1U;
+    stub_imu.heading_deg = 0.0f;
+    step(3, 0, 0);
     pose_get(&p);
     check(fabsf(p.heading_deg - h_bridge) < 0.5f,
-          "slow IMU re-sync: the pose keeps the bridged heading, no snap-back");
+          "after IMU restart the map heading stays at the stopped heading");
   }
   pose_reset();
   stub_imu.valid = 1U;
