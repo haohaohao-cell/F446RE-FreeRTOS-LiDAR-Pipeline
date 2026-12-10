@@ -53,6 +53,8 @@
 
 /* Guard against a division by zero if a caller passes period_ms = 0. */
 #define POSE_MIN_PERIOD_MS 1U
+#define POSE_HISTORY_MAX_GAP_MS 25U
+#define POSE_HISTORY_EXTRAP_MS  15U
 
 static pose_t      s_pose;
 static pose_stats_t s_stats;
@@ -65,6 +67,9 @@ static float       s_corr_x;
 static float       s_corr_y;
 static float       s_corr_th;
 static uint8_t     s_corr_pending;
+static pose_t      s_history[POSE_HISTORY_CAPACITY];
+static uint8_t     s_history_count;
+static uint8_t     s_history_next;
 
 static void pose_lock(void)
 {
@@ -79,10 +84,56 @@ static void pose_unlock(void)
   taskEXIT_CRITICAL();
 }
 
+static void pose_history_clear_locked(void)
+{
+  memset(s_history, 0, sizeof(s_history));
+  s_history_count = 0U;
+  s_history_next = 0U;
+}
+
+static void pose_history_push_locked(const pose_t *pose)
+{
+  uint8_t index;
+
+  if (s_history_count != 0U)
+  {
+    uint8_t last = (uint8_t)((s_history_next + POSE_HISTORY_CAPACITY - 1U) %
+                             POSE_HISTORY_CAPACITY);
+    if (s_history[last].stamp_ms == pose->stamp_ms)
+    {
+      s_history[last] = *pose;
+      return;
+    }
+  }
+
+  index = s_history_next;
+  s_history[index] = *pose;
+  s_history_next = (uint8_t)((index + 1U) % POSE_HISTORY_CAPACITY);
+  if (s_history_count < POSE_HISTORY_CAPACITY)
+  {
+    s_history_count++;
+  }
+}
+
+static void pose_history_correct_locked(float dx_mm, float dy_mm, float dtheta_deg)
+{
+  uint8_t oldest = (uint8_t)((s_history_next + POSE_HISTORY_CAPACITY - s_history_count) %
+                             POSE_HISTORY_CAPACITY);
+
+  for (uint8_t i = 0U; i < s_history_count; i++)
+  {
+    pose_t *sample = &s_history[(oldest + i) % POSE_HISTORY_CAPACITY];
+    sample->x_mm += dx_mm;
+    sample->y_mm += dy_mm;
+    sample->heading_deg = angle_wrap180_cc(sample->heading_deg + dtheta_deg);
+  }
+}
+
 void pose_init(void)
 {
   memset(&s_pose, 0, sizeof(s_pose));
   memset(&s_stats, 0, sizeof(s_stats));
+  pose_history_clear_locked();
 
   /* BUG TRAP: heading 0 means "facing +y" in the navigation convention used by
    * bt_protocol.h (+y is forward).  The pose maths measures heading from +x, so
@@ -96,12 +147,16 @@ void pose_init(void)
 
 void pose_reset(void)
 {
+  uint32_t now = HAL_GetTick();
+
   pose_lock();
+  pose_history_clear_locked();
   s_pose.x_mm = 0.0f;
   s_pose.y_mm = 0.0f;
   s_pose.heading_deg = 90.0f;
   s_pose.v_mm_s = 0.0f;
   s_pose.w_dps = 0.0f;
+  s_pose.stamp_ms = now;
   s_resync_pending = 0U;
   s_head_off_deg = 0.0f;   /* the gyro is re-zeroed below: no offset either */
   s_corr_pending = 0U;
@@ -135,6 +190,8 @@ int pose_reanchor(const pose_t *fix)
   s_pose.valid = 1U;
   s_corr_pending = s_resync_pending = 0;
   s_corr_x = s_corr_y = s_corr_th = 0;
+  pose_history_clear_locked();
+  pose_history_push_locked(&s_pose);
   pose_unlock();
   return 1;
 }
@@ -169,6 +226,7 @@ void pose_update(uint32_t period_ms)
    * on the next cycle. */
   if (s_corr_pending != 0U)
   {
+    pose_history_correct_locked(s_corr_x, s_corr_y, s_corr_th);
     s_pose.x_mm += s_corr_x;
     s_pose.y_mm += s_corr_y;
     s_pose.heading_deg += s_corr_th;
@@ -244,6 +302,7 @@ void pose_update(uint32_t period_ms)
   s_pose.w_dps = dtheta_deg / dt_s;
   s_pose.stamp_ms = HAL_GetTick();
   s_pose.valid = 1U;
+  pose_history_push_locked(&s_pose);
   pose_unlock();
 
   s_stats.updates++;
@@ -261,6 +320,108 @@ void pose_get(pose_t *out)
   pose_lock();
   memcpy(out, &s_pose, sizeof(*out));
   pose_unlock();
+}
+
+int pose_get_at(uint32_t stamp_ms, pose_t *out)
+{
+  pose_t before = { 0 };
+  pose_t after = { 0 };
+  uint8_t have_before = 0U;
+  uint8_t have_after = 0U;
+  uint8_t exact = 0U;
+  uint8_t count;
+  uint8_t oldest;
+
+  if (out == NULL)
+  {
+    return 0;
+  }
+
+  pose_lock();
+  count = s_history_count;
+  oldest = (uint8_t)((s_history_next + POSE_HISTORY_CAPACITY - count) %
+                     POSE_HISTORY_CAPACITY);
+  for (uint8_t i = 0U; i < count; i++)
+  {
+    pose_t sample = s_history[(oldest + i) % POSE_HISTORY_CAPACITY];
+    int32_t delta = (int32_t)(stamp_ms - sample.stamp_ms);
+
+    if (delta == 0)
+    {
+      before = sample;
+      exact = 1U;
+      break;
+    }
+    if (delta > 0)
+    {
+      before = sample;
+      have_before = 1U;
+      continue;
+    }
+    after = sample;
+    have_after = 1U;
+    break;
+  }
+  pose_unlock();
+
+  if (exact != 0U)
+  {
+    if ((before.valid == 0U) || (before.heading_src != 0U)) { return 0; }
+    *out = before;
+    return 1;
+  }
+  if ((have_before == 0U) || (before.valid == 0U) || (before.heading_src != 0U))
+  {
+    return 0;
+  }
+
+  if (have_after == 0U)
+  {
+    uint32_t extra_ms = (uint32_t)(stamp_ms - before.stamp_ms);
+    float dt;
+    float theta;
+    float omega;
+
+    if (extra_ms > POSE_HISTORY_EXTRAP_MS) { return 0; }
+    dt = (float)extra_ms * 0.001f;
+    theta = before.heading_deg * POSE_RAD_PER_DEG;
+    omega = before.w_dps * POSE_RAD_PER_DEG;
+    *out = before;
+    if (fabsf(omega) < 0.001f)
+    {
+      out->x_mm += before.v_mm_s * dt * cosf(theta);
+      out->y_mm += before.v_mm_s * dt * sinf(theta);
+    }
+    else
+    {
+      float next = theta + omega * dt;
+      out->x_mm += (before.v_mm_s / omega) * (sinf(next) - sinf(theta));
+      out->y_mm += (before.v_mm_s / omega) * (cosf(theta) - cosf(next));
+    }
+    out->heading_deg = angle_wrap180_cc(before.heading_deg + before.w_dps * dt);
+    out->stamp_ms = stamp_ms;
+    return 1;
+  }
+
+  if ((after.valid == 0U) || (after.heading_src != 0U)) { return 0; }
+  {
+    uint32_t span_ms = (uint32_t)(after.stamp_ms - before.stamp_ms);
+    uint32_t offset_ms = (uint32_t)(stamp_ms - before.stamp_ms);
+    float fraction;
+    float turn;
+
+    if ((span_ms == 0U) || (span_ms > POSE_HISTORY_MAX_GAP_MS)) { return 0; }
+    fraction = (float)offset_ms / (float)span_ms;
+    turn = angle_wrap180_cc(after.heading_deg - before.heading_deg);
+    *out = before;
+    out->x_mm += fraction * (after.x_mm - before.x_mm);
+    out->y_mm += fraction * (after.y_mm - before.y_mm);
+    out->heading_deg = angle_wrap180_cc(before.heading_deg + fraction * turn);
+    out->v_mm_s += fraction * (after.v_mm_s - before.v_mm_s);
+    out->w_dps += fraction * (after.w_dps - before.w_dps);
+    out->stamp_ms = stamp_ms;
+  }
+  return 1;
 }
 
 void pose_correct(float dx_mm, float dy_mm, float dtheta_deg)

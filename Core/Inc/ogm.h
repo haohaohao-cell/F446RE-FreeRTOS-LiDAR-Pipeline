@@ -150,6 +150,8 @@ typedef struct
   uint8_t  clipped;       /* the requested field did not fit the window      */
 } ogm_stats_t;
 
+typedef int (*ogm_pose_lookup_fn)(uint32_t stamp_ms, pose_t *out);
+
 /* ========================================================================== */
 /* 3. Lifecycle                                                               */
 /* ========================================================================== */
@@ -205,8 +207,8 @@ void ogm_update(const pose_t *pose, const uint16_t *dist_mm,
                 const uint32_t *age_ms, const uint8_t *has_return,
                 uint32_t now_ms);
 
-/* Same update, but only bearings [slice, slice+1) of `slices` (360/slices of
- * them). Pass the exact snapshot tick used to compute age_ms; the same
+/* Same-pose update, but only bearings [slice, slice+1) of `slices` (360/slices
+ * of them). Pass the exact snapshot tick used to compute age_ms; the same
  * timestamp at a bearing contributes only once. The board measured 10-24 ms for a full 360-ray sweep at -O0, which
  * preempted the 50 ms tasks; the firmware now calls slice 0..3 on consecutive
  * blocks, so each block pays ~1/4 and a full sweep still finishes in four
@@ -215,6 +217,13 @@ void ogm_update(const pose_t *pose, const uint16_t *dist_mm,
 void ogm_update_sliced(const pose_t *pose, const uint16_t *dist_mm,
                        const uint32_t *age_ms, const uint8_t *has_return,
                        uint32_t now_ms, uint8_t slice, uint8_t slices);
+
+/* Deskew each rolling-scan ray with its acquisition-time pose. Rays without a
+ * reliable historical pose are omitted from both occupied and free evidence. */
+void ogm_update_sliced_deskewed(const pose_t *pose, const uint16_t *dist_mm,
+                                const uint32_t *age_ms, const uint8_t *has_return,
+                                uint32_t now_ms, uint8_t slice, uint8_t slices,
+                                ogm_pose_lookup_fn pose_at);
 
 /* Caller-measured cost of the last update (DWT on the board), for the 1 Hz
  * line.  Kept out of ogm_update() so the module stays free of cycle counters. */

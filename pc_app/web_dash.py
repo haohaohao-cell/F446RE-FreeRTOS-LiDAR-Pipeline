@@ -171,8 +171,13 @@ class State:
         self.run_start: float | None = None
         self.run_done: float | None = None
         self.ser = None
+        self.debug_ser = None
         self.link_status = "connecting"
         self.write_lock = threading.Lock()
+        self.debug_write_lock = threading.Lock()
+        self.icp_mode: str | None = None
+        self.icp_pending: str | None = None
+        self.icp_pending_since = 0.0
         self.ogm_uri = ""
         self.ogm_tick = 0
         self.frames = 0
@@ -391,6 +396,15 @@ class State:
         """Run timing + event list + command replies, from either the USB or
         the Bluetooth log.  Caller holds self.lock."""
         now = time.time()
+        if line.startswith("[icp] APPLY") or line.startswith("[1s] ICP APPLY:"):
+            self.icp_mode = "apply"
+            self.icp_pending = None
+        elif line.startswith("[icp] SHADOW") or line.startswith("[1s] ICP SHADOW:"):
+            self.icp_mode = "shadow"
+            self.icp_pending = None
+        elif line.startswith("[reset]"):
+            self.icp_mode = None
+            self.icp_pending = None
         for e in self.cmd_log:          # oldest first: the first waiting match
             if (e["st"] == "sent" and e["ack"] and line.startswith(e["ack"])
                     and now - e["ts"] < ACK_WAIT_S + 2.0):
@@ -455,6 +469,9 @@ class State:
 
     def snapshot(self) -> dict:
         with self.lock:
+            now = time.time()
+            if self.icp_pending and now - self.icp_pending_since > 3.0:
+                self.icp_pending = None
             self.ogm_tick += 1
             if self.ogm_tick % 2 == 1 or not self.ogm_uri:
                 self.ogm_uri = ogm_data_uri(self.ogm)
@@ -493,6 +510,8 @@ class State:
                            self.mcu.get("bypass") == "1"),
                 "nav": self.nav,
                 "nav_frames": self.tel.nav_frames,
+                "icp": {"mode": self.icp_mode, "pending": self.icp_pending,
+                        "available": self.debug_ser is not None and self.debug_ser.is_open},
                 "btlog": list(self.btlog)[-80:],
                 "cmdlog": self._cmd_view(time.time()),
                 "seq_busy": self.seq_lock.locked(),
@@ -577,6 +596,8 @@ class McuReader(threading.Thread):
         import serial
         self.state = state
         self.ser = serial.Serial(port, BAUD, timeout=0.2)
+        with state.debug_write_lock:
+            state.debug_ser = self.ser
         self.running = True
 
     def run(self) -> None:
@@ -585,6 +606,9 @@ class McuReader(threading.Thread):
             try:
                 data = self.ser.read(4096)
             except Exception:  # noqa: BLE001
+                with self.state.debug_write_lock:
+                    if self.state.debug_ser is self.ser:
+                        self.state.debug_ser = None
                 break
             if not data:
                 continue
@@ -599,6 +623,18 @@ class McuReader(threading.Thread):
             return
         s = self.state
         s.rec_usb_line(line)
+        if line.startswith("[icp] APPLY") or line.startswith("[1s] ICP APPLY:"):
+            with s.lock:
+                s.icp_mode = "apply"
+                s.icp_pending = None
+        elif line.startswith("[icp] SHADOW") or line.startswith("[1s] ICP SHADOW:"):
+            with s.lock:
+                s.icp_mode = "shadow"
+                s.icp_pending = None
+        elif line.startswith("[reset]"):
+            with s.lock:
+                s.icp_mode = None
+                s.icp_pending = None
         if line.startswith("[1s] PLAN:"):
             rest = line[len("[1s] PLAN:"):].strip()
             if rest == "--":
@@ -704,6 +740,50 @@ class Handler(BaseHTTPRequestHandler):
             return
         s = self.state
         path = self.path.split("?")[0]
+        if path == "/api/icp":
+            mode = str(body.get("mode", ""))
+            if mode not in ("shadow", "apply"):
+                self._json(400, {"error": "ICP 模式只能是 shadow 或 apply"})
+                return
+
+            with s.debug_write_lock:
+                debug_ser = s.debug_ser
+                with s.lock:
+                    if not s.bench:
+                        self._json(403, {"error": "先打开台架控制开关"})
+                        return
+                    if not s.tel.nav_frames:
+                        self._json(409, {"error": "等待蓝牙 NAV 状态后再切换 ICP"})
+                        return
+                    if s.nav.get("run"):
+                        self._json(409, {"error": "迷宫运行中不能切换 ICP 模式"})
+                        return
+                    if s.icp_pending:
+                        self._json(409, {"error": "正在等待上一次 ICP 模式切换回执"})
+                        return
+                    if s.icp_mode is None:
+                        self._json(409, {"error": "尚未从 COM8 读取到 ICP 当前模式"})
+                        return
+                    if s.icp_mode == mode:
+                        self._json(200, {"mode": mode, "changed": False})
+                        return
+                    if debug_ser is None or not debug_ser.is_open:
+                        self._json(503, {"error": "COM8 调试串口不可用，无法切换 ICP"})
+                        return
+                    s.icp_pending = mode
+                    s.icp_pending_since = time.time()
+                try:
+                    debug_ser.write(b"j")
+                    debug_ser.flush()
+                except Exception as exc:  # noqa: BLE001
+                    with s.lock:
+                        s.icp_pending = None
+                    self._json(503, {"error": f"COM8 写入失败：{exc}"})
+                    return
+
+            s.rec_bt(f"PC> ICP {mode.upper()} requested via COM8 j")
+            self._json(202, {"mode": mode, "changed": True})
+            return
         if path == "/api/bench":
             with s.lock:
                 s.bench = bool(body.get("on"))

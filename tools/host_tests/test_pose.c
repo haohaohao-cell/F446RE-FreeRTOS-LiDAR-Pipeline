@@ -248,6 +248,53 @@ int main(void)
     check(fabsf(p.heading_deg - 90.0f) < 0.01f, "pose_reset drops the correction offset");
   }
 
+  /* Rolling-scan deskew history: interpolate the 10 ms pose samples, wrap the
+   * heading through +/-180 correctly, and invalidate samples across resets. */
+  {
+    pose_t at_sample;
+    pose_t midpoint;
+    uint32_t sample_ms;
+
+    stub_imu.valid = 1U;
+    stub_imu.saturated = 0U;
+    stub_imu.heading_deg = 0.0f;
+    pose_reset();
+    step(2, 100, 100);
+    pose_get(&p);
+    sample_ms = stub_tick - 10U;
+    check(pose_get_at(sample_ms, &at_sample) != 0, "history returns an exact sample");
+    check(pose_get_at(sample_ms + 5U, &midpoint) != 0, "history interpolates between samples");
+    check(fabsf(midpoint.y_mm - ((at_sample.y_mm + p.y_mm) * 0.5f)) < 0.1f,
+          "interpolated position lies halfway between samples");
+
+    stub_imu.heading_deg = 89.0f;
+    step(1, 0, 0);
+    uint32_t before_wrap_ms = stub_tick;
+    stub_imu.heading_deg = 91.0f;
+    step(1, 0, 0);
+    check(pose_get_at(before_wrap_ms + 5U, &midpoint) != 0,
+          "history interpolates across the heading wrap");
+    check(fabsf(fabsf(midpoint.heading_deg) - 180.0f) < 0.1f,
+          "wrapped interpolation takes the short turn across 180 degrees");
+
+    pose_get(&at_sample);
+    pose_correct(10.0f, -5.0f, 2.0f);
+    step(1, 0, 0);
+    check(pose_get_at(before_wrap_ms, &midpoint) != 0,
+          "history remains available after an ICP correction");
+    check(fabsf(midpoint.x_mm - (at_sample.x_mm + 10.0f)) < 0.1f &&
+          fabsf(midpoint.y_mm - (at_sample.y_mm - 5.0f)) < 0.1f,
+          "ICP correction shifts retained history into the corrected map frame");
+
+    pose_reset();
+    check(pose_get_at(before_wrap_ms, &midpoint) == 0,
+          "pose reset discards old-frame history");
+    stub_imu.valid = 0U;
+    step(1, 0, 0);
+    check(pose_get_at(stub_tick, &midpoint) == 0,
+          "wheel-only pose is not used for reliable scan deskew");
+  }
+
   printf("\n%d checks, %d failures\n", checks, failures);
   return failures ? 1 : 0;
 }

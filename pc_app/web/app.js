@@ -248,6 +248,7 @@ function updateDom() {
 
   $("bench").checked = !!S.bench;
   document.querySelectorAll(".ctrl-grid .btn, .seg-btn, #quick .btn").forEach((b) => { b.disabled = !S.bench; });
+  updateIcpControls();
   $("btn-stop").disabled = false;           // stop always works
   document.querySelector('#quick [data-cmd="S"]').disabled = false;
   {
@@ -268,6 +269,29 @@ function updateDom() {
       : "台架控制关闭 · 只读遥测（停车按钮和 Esc 始终可用）";
     hint.className = "hint" + (S.bench ? " on" : "");
   }
+}
+
+function updateIcpControls() {
+  const icp = S.icp || {};
+  const modeName = icp.mode === "apply" ? "位姿修正" : "影子观察";
+  const canChange = !!S.bench && !!icp.available && S.nav_frames > 0 &&
+                    !S.nav?.run && !!icp.mode && !icp.pending;
+
+  $("icp-mode-pill").textContent = icp.pending
+    ? `切换中 → ${icp.pending === "apply" ? "位姿修正" : "影子观察"}`
+    : icp.mode ? `当前：${modeName}` : "等待读取模式";
+  $("btn-icp-shadow").disabled = !canChange;
+  $("btn-icp-apply").disabled = !canChange;
+  $("btn-icp-shadow").classList.toggle("on", icp.mode === "shadow");
+  $("btn-icp-apply").classList.toggle("on", icp.mode === "apply");
+
+  const hint = $("icp-hint");
+  if (icp.pending) hint.textContent = "已从 COM8 发出切换键，等待小车回报 ICP 模式";
+  else if (S.nav?.run) hint.textContent = "迷宫运行中，停车后才能切换 ICP 模式";
+  else if (!icp.available) hint.textContent = "需要连接 USB 调试串口 COM8 才能切换模式";
+  else if (!icp.mode) hint.textContent = "等待 COM8 报告当前 ICP 模式";
+  else if (!S.bench) hint.textContent = "打开台架控制后可切换 ICP 模式";
+  else hint.textContent = "影子模式只统计匹配结果；修正模式会将通过检查的 ICP 结果写入位姿";
 }
 
 const STATE_NAME = { I: "待命", R: "运行", D: "到达", B: "被拦", N: "无路", T: "超时", E: "错误", "-": "—" };
@@ -382,6 +406,23 @@ async function post(url, body) {
 $("bench").addEventListener("change", async (e) => {
   await post("/api/bench", { on: e.target.checked });
 });
+
+async function setIcpMode(mode) {
+  if (mode === "apply" && !confirm("开启 ICP 位姿修正后，通过质量检查的匹配结果会更新实时位姿和后续建图。确认小车已停稳后再开启。继续？")) return;
+  const r = await post("/api/icp", { mode });
+  if (!r.ok) {
+    $("icp-hint").textContent = r.data.error || "ICP 模式切换失败";
+    $("icp-hint").className = "hint on";
+    return;
+  }
+  $("icp-hint").className = "hint";
+  $("icp-hint").textContent = r.data.changed
+    ? "切换键已发出，等待 COM8 回报确认"
+    : `当前已经是${mode === "apply" ? "位姿修正" : "影子观察"}模式`;
+}
+
+$("btn-icp-shadow").addEventListener("click", () => setIcpMode("shadow"));
+$("btn-icp-apply").addEventListener("click", () => setIcpMode("apply"));
 
 function readTask(mode = "maze") {
   const goal = [Number($("gc").value), Number($("gr").value)];

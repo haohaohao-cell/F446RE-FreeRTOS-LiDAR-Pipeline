@@ -83,6 +83,15 @@ static int cell_is(const ogm_window_t *w, int col, int row, ogm_cell_t want)
   return ogm_cell_state((uint16_t)col, (uint16_t)row) == want;
 }
 
+static pose_t deskew_pose;
+
+static int deskew_pose_at(uint32_t stamp_ms, pose_t *out)
+{
+  if (stamp_ms != deskew_pose.stamp_ms || out == NULL) { return 0; }
+  *out = deskew_pose;
+  return 1;
+}
+
 /* Window used by most tests: 80 x 80 cells at 50 mm starting at the origin. */
 static void window_default(ogm_config_t *cfg)
 {
@@ -647,6 +656,70 @@ static void test_sliced(void)
   check(ogm_version() != 0U, "an out-of-range slice number wraps and still updates");
 }
 
+/* A rolling scan sees the same static east wall while the car turns 8 degrees
+ * in place. Mapping all returns from the newest pose shifts the wall endpoints
+ * sideways. Acquisition-pose mapping keeps them on the physical wall. */
+static void test_sliced_deskewed(void)
+{
+  ogm_config_t cfg;
+  pose_t current;
+  uint16_t dist[BINS];
+  uint32_t age[BINS];
+  uint8_t has[BINS];
+  uint16_t true_col, true_row;
+  uint16_t shifted_col, shifted_row;
+
+  ogm_init();
+  window_default(&cfg);
+  (void)ogm_begin(&cfg);
+  scan_clear(dist, age, has);
+  deskew_pose = pose_at(1000.0f, 1000.0f, 90.0f);
+  deskew_pose.stamp_ms = 1000U;
+  deskew_pose.heading_src = 0U;
+  current = pose_at(1000.0f, 1000.0f, 82.0f);
+  current.stamp_ms = 1100U;
+  current.heading_src = 0U;
+
+  for (uint16_t b = 87U; b <= 93U; b++)
+  {
+    float angle = (90.0f - (float)b) * 0.01745329252f;
+    float distance = (3500.0f - deskew_pose.x_mm) / cosf(angle);
+    dist[b] = (uint16_t)lroundf(distance);
+    age[b] = 100U;
+    has[b] = SCAN_RETURN;
+  }
+  for (uint8_t slice = 0U; slice < 4U; slice++)
+  {
+    ogm_update_sliced_deskewed(&current, dist, age, has, 1100U, slice, 4U,
+                               deskew_pose_at);
+  }
+  check(ogm_world_to_cell(3500.0f, 1000.0f, &true_col, &true_row) &&
+        ogm_cell_state(true_col, true_row) == OGM_OCCUPIED,
+        "deskewed turning scan places the return on the static wall");
+  check(ogm_world_to_cell(3475.0f, 652.0f, &shifted_col, &shifted_row) &&
+        ogm_cell_state(shifted_col, shifted_row) == OGM_UNKNOWN,
+        "deskewing leaves the turn-induced false wall location unknown");
+
+  ogm_init();
+  window_default(&cfg);
+  (void)ogm_begin(&cfg);
+  ogm_update(&current, dist, age, has, 1100U);
+  check(ogm_world_to_cell(3500.0f, 1000.0f, &true_col, &true_row) &&
+        ogm_cell_state(true_col, true_row) == OGM_UNKNOWN,
+        "current-pose projection misses the wall at its true location");
+  check(ogm_world_to_cell(3475.0f, 652.0f, &shifted_col, &shifted_row) &&
+        ogm_cell_state(shifted_col, shifted_row) == OGM_OCCUPIED,
+        "current-pose projection reproduces the turn-shifted return");
+
+  ogm_init();
+  window_default(&cfg);
+  (void)ogm_begin(&cfg);
+  deskew_pose.stamp_ms = 700U;   /* unavailable history must add no map evidence */
+  ogm_update_sliced_deskewed(&current, dist, age, has, 1100U, 1U, 4U,
+                             deskew_pose_at);
+  check(ogm_version() == 0U, "missing acquisition pose adds neither hit nor free evidence");
+}
+
 /* -------------------------------------------------------------------------- */
 /* export                                                                     */
 /* -------------------------------------------------------------------------- */
@@ -868,6 +941,7 @@ int main(void)
   test_thresholds();
   test_box_room();
   test_sliced();
+  test_sliced_deskewed();
   test_export();
   test_queries();
 

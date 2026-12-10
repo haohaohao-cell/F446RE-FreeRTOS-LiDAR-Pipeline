@@ -177,7 +177,13 @@
     </section>
 
     <section class="card">
-      <div class="card-head"><h2>定位</h2><span class="pill" title="ICP 在车上每 200 ms 匹配一次；默认影子模式只测量不改位姿，USB 控制台按 j 切换为修正模式；结果见 COM8 每秒的 [1s] ICP 行">ICP 已接入 · 默认影子模式</span></div>
+      <div class="card-head"><h2>定位</h2><span class="pill" id="icp-mode-pill">读取 ICP 模式中…</span></div>
+      <div class="seg">
+        <span class="seg-label">ICP 位姿修正</span>
+        <button class="seg-btn" id="btn-icp-shadow" disabled>影子观察</button>
+        <button class="seg-btn warn" id="btn-icp-apply" disabled>修正位姿</button>
+      </div>
+      <div class="hint" id="icp-hint">等待 COM8 当前模式；只能在停车时切换。</div>
       <div class="kv"><span>位姿</span><b id="loc-pose">—</b></div>
       <div class="kv"><span>航向 / IMU</span><b id="loc-h">—</b></div>
       <div class="kv"><span>速度</span><b id="loc-v">—</b></div>

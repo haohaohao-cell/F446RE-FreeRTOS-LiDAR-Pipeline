@@ -49,6 +49,9 @@ typedef struct
   uint32_t corrections;   /* pose_correct() requests applied                */
 } pose_stats_t;
 
+/* The pose task keeps a short history for time-aligning rolling LiDAR scans. */
+#define POSE_HISTORY_CAPACITY 32U
+
 /* Zero the pose.  Call once before the scheduler starts. */
 void pose_init(void);
 
@@ -58,6 +61,10 @@ void pose_update(uint32_t period_ms);
 
 /* Copy the current pose.  Safe from any task. */
 void pose_get(pose_t *out);
+
+/* Interpolate a recent gyro-referenced pose at an acquisition timestamp.
+ * Returns 0 when history is missing, too widely spaced, or wheel-only. */
+int pose_get_at(uint32_t stamp_ms, pose_t *out);
 
 /* Define the current position as the origin (same orientation). */
 void pose_reset(void);

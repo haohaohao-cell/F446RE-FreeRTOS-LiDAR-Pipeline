@@ -283,7 +283,8 @@ uint8_t ogm_stream_armed(void)
 
 static void ogm_update_range(const pose_t *pose, const uint16_t *dist_mm,
                              const uint32_t *age_ms, const uint8_t *has_return,
-                             const uint32_t *scan_ms, uint16_t first, uint16_t count)
+                             const uint32_t *scan_ms, uint16_t first, uint16_t count,
+                             ogm_pose_lookup_fn pose_at)
 {
   int32_t  x0_mm;
   int32_t  y0_mm;
@@ -295,7 +296,8 @@ static void ogm_update_range(const pose_t *pose, const uint16_t *dist_mm,
   uint32_t integrated = 0U;
 
   if ((s_stats.valid == 0U) || (pose == NULL) || (dist_mm == NULL) ||
-      (age_ms == NULL) || (has_return == NULL) || (pose->valid == 0U))
+      (age_ms == NULL) || (has_return == NULL) || (pose->valid == 0U) ||
+      ((pose_at != NULL) && (scan_ms == NULL)))
   {
     return;
   }
@@ -346,6 +348,12 @@ static void ogm_update_range(const pose_t *pose, const uint16_t *dist_mm,
     int32_t  sy;
     int32_t  err;
     int32_t  steps;
+    int32_t  ray_x0 = x0_mm;
+    int32_t  ray_y0 = y0_mm;
+    int32_t  ray_c0 = c0;
+    int32_t  ray_r0 = r0;
+    int32_t  ray_sin_h = sin_h;
+    int32_t  ray_cos_h = cos_h;
     uint8_t  hit;
 
     if (age_ms[b] > OGM_STALE_MS)
@@ -377,6 +385,33 @@ static void ogm_update_range(const pose_t *pose, const uint16_t *dist_mm,
       }
       s_integrated_stamp[b] = stamp;
     }
+    if (pose_at != NULL)
+    {
+      pose_t beam_pose;
+      uint32_t stamp = *scan_ms - age_ms[b];
+      int32_t h_milli;
+
+      if ((pose_at(stamp, &beam_pose) == 0) ||
+          (beam_pose.valid == 0U) || (beam_pose.heading_src != 0U))
+      {
+        s_stats.skipped_stale++;
+        continue;
+      }
+      ray_x0 = (int32_t)lroundf(beam_pose.x_mm);
+      ray_y0 = (int32_t)lroundf(beam_pose.y_mm);
+      ray_c0 = ogm_floor_cell(ray_x0, s_win.min_x_mm);
+      ray_r0 = ogm_floor_cell(ray_y0, s_win.min_y_mm);
+      if (ogm_cell_in_window(ray_c0, ray_r0) == 0U)
+      {
+        s_stats.skipped_invalid++;
+        continue;
+      }
+
+      h_milli = (int32_t)lroundf(beam_pose.heading_deg * 100.0f) % 36000;
+      if (h_milli < 0) { h_milli += 36000; }
+      ray_sin_h = ogm_sin_milli_q15(h_milli);
+      ray_cos_h = ogm_cos_milli_q15(h_milli);
+    }
     hit = (dist_mm[b] <= OGM_MAX_RANGE_MM) ? 1U : 0U;
     range_mm = hit ? (int32_t)dist_mm[b] : OGM_MAX_RANGE_MM;
 
@@ -388,28 +423,28 @@ static void ogm_update_range(const pose_t *pose, const uint16_t *dist_mm,
       int32_t sin_d = ogm_sin_deg_q15(bdeg);
       int32_t cos_d = ogm_sin_deg_q15(bdeg + 90);
 
-      sin_q15 = ogm_mul_q15(sin_h, cos_d) + ogm_mul_q15(cos_h, sin_d);
-      cos_q15 = ogm_mul_q15(cos_h, cos_d) - ogm_mul_q15(sin_h, sin_d);
+      sin_q15 = ogm_mul_q15(ray_sin_h, cos_d) + ogm_mul_q15(ray_cos_h, sin_d);
+      cos_q15 = ogm_mul_q15(ray_cos_h, cos_d) - ogm_mul_q15(ray_sin_h, sin_d);
       if (sin_q15 > 32767)  { sin_q15 = 32767; }
       if (sin_q15 < -32767) { sin_q15 = -32767; }
       if (cos_q15 > 32767)  { cos_q15 = 32767; }
       if (cos_q15 < -32767) { cos_q15 = -32767; }
     }
-    x1_mm = x0_mm + ogm_offset_mm(range_mm, cos_q15);
-    y1_mm = y0_mm + ogm_offset_mm(range_mm, sin_q15);
+    x1_mm = ray_x0 + ogm_offset_mm(range_mm, cos_q15);
+    y1_mm = ray_y0 + ogm_offset_mm(range_mm, sin_q15);
 
     c1 = ogm_floor_cell(x1_mm, s_win.min_x_mm);
     r1 = ogm_floor_cell(y1_mm, s_win.min_y_mm);
 
     /* Leave a one-cell band before the return for pose and range error. */
-    c = c0;
-    r = r0;
-    dx = (c1 > c0) ? (c1 - c0) : (c0 - c1);
-    dy = -((r1 > r0) ? (r1 - r0) : (r0 - r1));
-    sx = (c0 < c1) ? 1 : -1;
-    sy = (r0 < r1) ? 1 : -1;
+    dx = (c1 > ray_c0) ? (c1 - ray_c0) : (ray_c0 - c1);
+    dy = -((r1 > ray_r0) ? (r1 - ray_r0) : (ray_r0 - r1));
+    sx = (ray_c0 < c1) ? 1 : -1;
+    sy = (ray_r0 < r1) ? 1 : -1;
     err = dx + dy;
     steps = 0;
+    c = ray_c0;
+    r = ray_r0;
 
     for (;;)
     {
@@ -466,7 +501,7 @@ void ogm_update(const pose_t *pose, const uint16_t *dist_mm,
                 uint32_t now_ms)
 {
   (void)now_ms;
-  ogm_update_range(pose, dist_mm, age_ms, has_return, NULL, 0U, 360U);
+  ogm_update_range(pose, dist_mm, age_ms, has_return, NULL, 0U, 360U, NULL);
 }
 
 void ogm_update_sliced(const pose_t *pose, const uint16_t *dist_mm,
@@ -483,7 +518,22 @@ void ogm_update_sliced(const pose_t *pose, const uint16_t *dist_mm,
   slice = (uint8_t)(slice % slices);
   first = (uint16_t)((360U * (uint16_t)slice) / (uint16_t)slices);
   count = (uint16_t)((360U * (uint16_t)(slice + 1U)) / (uint16_t)slices) - first;
-  ogm_update_range(pose, dist_mm, age_ms, has_return, &now_ms, first, count);
+  ogm_update_range(pose, dist_mm, age_ms, has_return, &now_ms, first, count, NULL);
+}
+
+void ogm_update_sliced_deskewed(const pose_t *pose, const uint16_t *dist_mm,
+                                const uint32_t *age_ms, const uint8_t *has_return,
+                                uint32_t now_ms, uint8_t slice, uint8_t slices,
+                                ogm_pose_lookup_fn pose_at)
+{
+  uint16_t first;
+  uint16_t count;
+
+  if (slices == 0U) { slices = 1U; }
+  slice = (uint8_t)(slice % slices);
+  first = (uint16_t)((360U * (uint16_t)slice) / (uint16_t)slices);
+  count = (uint16_t)((360U * (uint16_t)(slice + 1U)) / (uint16_t)slices) - first;
+  ogm_update_range(pose, dist_mm, age_ms, has_return, &now_ms, first, count, pose_at);
 }
 
 void ogm_note_update_us(uint32_t us)

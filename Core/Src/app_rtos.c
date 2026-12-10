@@ -1287,8 +1287,8 @@ static void lidar_task(void *argument)
           lidar_get_quality(map_qual);
           scan_filter_apply(guard_dist, guard_age, guard_ret, map_qual,
                             map_dist, map_ret, &map_filter_stats);
-          ogm_update_sliced(&p, map_dist, guard_age, map_ret,
-                            scan_ms, map_slice, 4U);
+          ogm_update_sliced_deskewed(&p, map_dist, guard_age, map_ret,
+                                     scan_ms, map_slice, 4U, pose_get_at);
           map_slice = (uint8_t)((map_slice + 1U) & 3U);
           ogm_note_update_us(cyc_to_us(DWT->CYCCNT - t_map));
           if (nav_run_active && !recovering && imu_stale() == 0U) resume_save(&p, scan_ms);
