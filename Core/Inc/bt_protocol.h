@@ -23,6 +23,8 @@
  * -----------------------------------------------------------
  *   M [<col> <row>]\n   maze run: let continuous A* plan to a CELL (maze.h);
  *                       bare "M" uses the saved exit cell
+ *   O <col> <row> [<heading>]\n  set start cell and optional heading (0=E, 90=N,
+ *                       180=W, 270=S); heading defaults to 90 (north) if omitted
  *   S\n                 stop: clear Q_Path, PWM -> 0, keep the current pose
  *   Z\n                 stop + zero the pose and drop the maze map
  *   U [0|1]\n           collision-gate bypass: toggle, or set explicitly
@@ -59,6 +61,8 @@ typedef enum
                          * y_mm = 1 means explicit, x_mm = the value)  */
   CMD_TYPE_SPEED = 6,   /* cruise speed ("V" report, "V <mm/s>" set:
                          * y_mm = 1 means set, x_mm = mm/s)            */
+  CMD_TYPE_ORIGIN = 7,  /* set start cell and heading ("O col row [heading]":
+                         * x_mm = col, y_mm = row, reserved2 = heading) */
 } cmd_type_t;
 
 /* Why CMD_TYPE_ZERO exists: the pose is relative to boot and the console key

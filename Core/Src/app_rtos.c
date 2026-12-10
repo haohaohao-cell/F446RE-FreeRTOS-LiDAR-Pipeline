@@ -523,6 +523,26 @@ static int cmd_sink(const cmd_msg_t *msg)
     return BT_OK;
   }
 
+  /* Start cell and heading: update ui_config in RAM (not flash). */
+  if (msg->type == (uint8_t)CMD_TYPE_ORIGIN)
+  {
+    ui_config_t cfg = *ui_config_get();
+    cfg.start_col = (uint8_t)msg->x_mm;
+    cfg.start_row = (uint8_t)msg->y_mm;
+    cfg.heading = (uint8_t)msg->reserved2;
+    int rc = ui_config_commit(&cfg);
+    if (rc == (int)UI_CONFIG_OK)
+    {
+      dbg_printf("[ui] start saved %u,%u heading %u\r\n",
+                 (unsigned)cfg.start_col, (unsigned)cfg.start_row, (unsigned)cfg.heading);
+    }
+    else
+    {
+      dbg_printf("[ui] start rejected: %s\r\n", ui_config_error_text(rc));
+    }
+    return (rc == (int)UI_CONFIG_OK) ? BT_OK : BT_ERR_RANGE;
+  }
+
   if ((msg->type == (uint8_t)CMD_TYPE_STOP) || (msg->type == (uint8_t)CMD_TYPE_ZERO))
   {
     /* Cancel any queued target before waking PathGen. */

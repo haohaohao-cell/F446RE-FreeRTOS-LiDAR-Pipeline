@@ -282,6 +282,63 @@ int bt_parse_line(const char *line, cmd_msg_t *out)
       return BT_OK;
     }
 
+    case 'O':
+      /* Set start cell and heading (2026-12-11).
+       *   "O <col> <row> [<heading>]"
+       * Heading defaults to 90 (north) if omitted. */
+    {
+      int32_t col = 0;
+      int32_t row = 0;
+      int32_t heading = 90;
+      int st;
+
+      bt_skip_spaces(&p);
+      st = bt_parse_int(&p, &col);
+      if (st != BT_OK)
+      {
+        return st;
+      }
+      if (bt_is_space(*p) == 0)
+      {
+        return BT_ERR_SYNTAX;
+      }
+      bt_skip_spaces(&p);
+
+      st = bt_parse_int(&p, &row);
+      if (st != BT_OK)
+      {
+        return st;
+      }
+
+      /* Heading is optional. */
+      bt_skip_spaces(&p);
+      if (bt_at_end(p) == 0)
+      {
+        st = bt_parse_int(&p, &heading);
+        if ((st != BT_OK) || (bt_at_end(p) == 0))
+        {
+          return BT_ERR_SYNTAX;
+        }
+      }
+
+      if ((col < 1) || (col > BT_MAZE_MAX_CELL) ||
+          (row < 1) || (row > BT_MAZE_MAX_CELL))
+      {
+        return BT_ERR_RANGE;
+      }
+      if ((heading < 0) || (heading > 359))
+      {
+        return BT_ERR_RANGE;
+      }
+
+      out->type = (uint8_t)CMD_TYPE_ORIGIN;
+      out->reserved = 0U;
+      out->x_mm = (int16_t)col;
+      out->y_mm = (int16_t)row;
+      out->reserved2 = (uint16_t)heading;
+      return BT_OK;
+    }
+
     case 'V':
       /* Cruise speed for speed tests (2026-12-08).
        *   "V"         report the current value          (y_mm = 0)
