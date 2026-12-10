@@ -828,20 +828,25 @@ icp_fuse_t icp_track_step_deskewed(const uint16_t *dist_mm, const uint32_t *age_
   corr->y_mm = 0.0f;
   corr->theta_deg = 0.0f;
 
-  /* Deskew: adjust each bin's range to what it would be if measured from the
-   * current pose. Only when both scan_ms and pose_at are provided. */
+  /* Deskew: transform each bin to what it would be if measured from the current
+   * pose. Uses full pose transform, not just radial projection. Only when both
+   * scan_ms and pose_at are provided. Bins where pose history fails are marked
+   * stale so they won't participate. */
   if ((scan_ms != NULL) && (pose_at != NULL))
   {
     static uint16_t deskewed_dist[360];
+    static uint32_t deskewed_age[360];
     uint16_t b;
 
     for (b = 0U; b < 360U; b++)
     {
       icp_pose_t beam_pose;
       uint32_t stamp;
-      float dx, dy, dr, bearing_deg, radial_shift;
+      float wx, wy, lx, ly, r, bearing_world, bearing_cur;
 
       deskewed_dist[b] = dist_mm[b];
+      deskewed_age[b] = age_ms[b];
+
       if ((age_ms[b] > ICP_STALE_MS) || (has_return[b] == 0U) || (dist_mm[b] == 0U))
       {
         continue;
@@ -849,22 +854,48 @@ icp_fuse_t icp_track_step_deskewed(const uint16_t *dist_mm, const uint32_t *age_
       stamp = *scan_ms - age_ms[b];
       if ((pose_at(stamp, &beam_pose) == 0U) || (beam_pose.theta_deg < -360.0f))
       {
+        /* Pose history unavailable: mark this bin stale so it won't participate. */
+        deskewed_age[b] = ICP_STALE_MS + 1U;
         continue;
       }
-      /* Project the motion from beam pose to current pose onto the beam direction.
-       * Beam 0 is forward; bin b is b deg CW (lidar_cw=1) or CCW from forward. */
-      dx = odom->x_mm - beam_pose.x_mm;
-      dy = odom->y_mm - beam_pose.y_mm;
-      bearing_deg = beam_pose.theta_deg - ((lidar_cw != 0U) ? (float)b : -(float)b);
-      radial_shift = (dx * cosf(bearing_deg * 0.01745329252f)) +
-                     (dy * sinf(bearing_deg * 0.01745329252f));
-      dr = (float)dist_mm[b] - radial_shift;
-      if ((dr >= 150.0f) && (dr <= 4000.0f))
+
+      /* 1. Beam in world frame at beam_pose:
+       *    bearing_world = beam_pose.heading - b (CW) or + b (CCW)
+       *    wx = beam_x + r * cos(bearing_world)
+       *    wy = beam_y + r * sin(bearing_world) */
+      bearing_world = beam_pose.theta_deg - ((lidar_cw != 0U) ? (float)b : -(float)b);
+      wx = beam_pose.x_mm + ((float)dist_mm[b] * cosf(bearing_world * 0.01745329252f));
+      wy = beam_pose.y_mm + ((float)dist_mm[b] * sinf(bearing_world * 0.01745329252f));
+
+      /* 2. Transform to current sensor frame:
+       *    local = R^T(odom.heading - 90) * (world - odom.pos)
+       *    (sensor frame: +x right, +y forward; pose heading 90 = forward) */
       {
-        deskewed_dist[b] = (uint16_t)(dr + 0.5f);
+        float dx = wx - odom->x_mm;
+        float dy = wy - odom->y_mm;
+        float angle = -(odom->theta_deg - 90.0f) * 0.01745329252f;
+        float c = cosf(angle);
+        float s = sinf(angle);
+
+        lx = (c * dx) - (s * dy);
+        ly = (s * dx) + (c * dy);
       }
+
+      /* 3. Convert back to range + bearing:
+       *    r = sqrt(lx^2 + ly^2)
+       *    bearing_cur = atan2(ly, lx) in deg, then find which bin */
+      r = sqrtf((lx * lx) + (ly * ly));
+      if ((r < 150.0f) || (r >= 4000.0f))
+      {
+        deskewed_age[b] = ICP_STALE_MS + 1U;
+        continue;
+      }
+      /* For now, keep the original bin and just update the range. A full
+       * implementation would remap to the nearest bin, but that requires
+       * handling collisions. This approximation is valid when motion is small. */
+      deskewed_dist[b] = (uint16_t)(r + 0.5f);
     }
-    n = icp_points_from_scan(deskewed_dist, age_ms, has_return, lidar_cw,
+    n = icp_points_from_scan(deskewed_dist, deskewed_age, has_return, lidar_cw,
                              s_trk_cur, (uint16_t)ICP_MAX_POINTS);
   }
   else
@@ -932,7 +963,64 @@ icp_fuse_t icp_track_step_deskewed(const uint16_t *dist_mm, const uint32_t *age_
   }
   s_trk.last_fuse = (uint8_t)f;
 
-  s_trk_ref_n = icp_ref_build(dist_mm, age_ms, has_return, lidar_cw);
+  /* Build the new reference from the same deskewed scan used for matching,
+   * so both sides use consistent coordinates. */
+  if ((scan_ms != NULL) && (pose_at != NULL))
+  {
+    static uint16_t ref_dist[360];
+    static uint32_t ref_age[360];
+    uint16_t b;
+
+    for (b = 0U; b < 360U; b++)
+    {
+      icp_pose_t beam_pose;
+      uint32_t stamp;
+      float wx, wy, lx, ly, r, bearing_world;
+
+      ref_dist[b] = dist_mm[b];
+      ref_age[b] = age_ms[b];
+
+      if ((age_ms[b] > ICP_STALE_MS) || (has_return[b] == 0U) || (dist_mm[b] == 0U))
+      {
+        continue;
+      }
+      stamp = *scan_ms - age_ms[b];
+      if ((pose_at(stamp, &beam_pose) == 0U) || (beam_pose.theta_deg < -360.0f))
+      {
+        ref_age[b] = ICP_STALE_MS + 1U;
+        continue;
+      }
+
+      bearing_world = beam_pose.theta_deg - ((lidar_cw != 0U) ? (float)b : -(float)b);
+      wx = beam_pose.x_mm + ((float)dist_mm[b] * cosf(bearing_world * 0.01745329252f));
+      wy = beam_pose.y_mm + ((float)dist_mm[b] * sinf(bearing_world * 0.01745329252f));
+
+      {
+        float dx = wx - odom->x_mm;
+        float dy = wy - odom->y_mm;
+        float angle = -(odom->theta_deg - 90.0f) * 0.01745329252f;
+        float c = cosf(angle);
+        float s = sinf(angle);
+
+        lx = (c * dx) - (s * dy);
+        ly = (s * dx) + (c * dy);
+      }
+
+      r = sqrtf((lx * lx) + (ly * ly));
+      if ((r < 150.0f) || (r >= 4000.0f))
+      {
+        ref_age[b] = ICP_STALE_MS + 1U;
+        continue;
+      }
+      ref_dist[b] = (uint16_t)(r + 0.5f);
+    }
+    s_trk_ref_n = icp_ref_build(ref_dist, ref_age, has_return, lidar_cw);
+  }
+  else
+  {
+    s_trk_ref_n = icp_ref_build(dist_mm, age_ms, has_return, lidar_cw);
+  }
+
   s_trk_ref_pose = *odom;
   if ((apply != 0U) && (f != ICP_FUSE_REJECT))
   {
