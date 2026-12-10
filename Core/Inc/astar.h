@@ -50,10 +50,14 @@
 /* Inflation radius, in 50 mm OGM cells: 3 cells = 150 mm. */
 #define ASTAR_INFLATE_OGM_CELLS    3U
 
+/* Inner radius for hard blocking: 1 cell = 50 mm (true obstacle buffer). */
+#define ASTAR_INFLATE_INNER_CELLS  1U
+
 /* Step costs.  The heuristic must never overestimate, so it is Manhattan * 1
  * (the cheapest possible step). */
 #define ASTAR_COST_FREE            1U
 #define ASTAR_COST_UNKNOWN         3U
+#define ASTAR_COST_HIGH            50U   /* inflation zone: passable but expensive */
 
 typedef enum
 {
@@ -72,8 +76,9 @@ typedef struct
   uint16_t cols;       /* 1..ASTAR_MAX_SIDE */
   uint16_t rows;
   uint8_t  from_ogm;   /* use the underlying map for path clearance */
-  /* Bitmaps, one bit per cell, row-major.  blocked wins over unknown. */
+  /* Bitmaps, one bit per cell, row-major.  blocked wins over high_cost wins over unknown. */
   uint8_t  blocked[(ASTAR_MAX_CELLS + 7U) / 8U];
+  uint8_t  high_cost[(ASTAR_MAX_CELLS + 7U) / 8U];
   uint8_t  unknown[(ASTAR_MAX_CELLS + 7U) / 8U];
 } astar_grid_t;
 
