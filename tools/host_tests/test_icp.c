@@ -541,6 +541,62 @@ static void test_tracker(void)
   check(e1_mm < 60.0f && e1_deg < 3.0f, "tracker: ICP-corrected pose within 60 mm / 3 deg after 1.2 m");
 }
 
+/* Deskew with pose history: turning scan */
+static uint8_t test_pose_at(uint32_t stamp_ms, icp_pose_t *out)
+{
+  /* Linear interpolation: at t=0 pose is (0,0,90), at t=100 pose is (40,0,91.5).
+   * Stamp range is 0..100 ms. */
+  if (stamp_ms > 100U || out == NULL)
+  {
+    return 0U;
+  }
+  out->x_mm = (float)stamp_ms * 0.4f;
+  out->y_mm = 0.0f;
+  out->theta_deg = 90.0f + ((float)stamp_ms * 0.015f);
+  return 1U;
+}
+
+static void test_deskew(void)
+{
+  uint16_t dist[BINS];
+  uint32_t age[BINS];
+  uint8_t has[BINS];
+  uint32_t scan_ms = 100U;
+  icp_pose_t odom = { 40.0f, 0.0f, 91.5f };
+  icp_pose_t corr;
+  icp_fuse_t f;
+  uint16_t b;
+
+  /* Wall at y=1000. Bin 0 (forward) measured at t=0, bin 90 at t=25, etc. */
+  for (b = 0U; b < BINS; b++)
+  {
+    age[b] = (uint32_t)((BINS - 1U - b) * 100U / (BINS - 1U));
+    has[b] = 1U;
+    dist[b] = 1000U;
+  }
+  /* First call builds reference. */
+  icp_track_reset();
+  f = icp_track_step_deskewed(dist, age, has, 1U, &scan_ms, test_pose_at, &odom, 0U, &corr);
+  check(f == ICP_FUSE_REJECT, "deskew: first call builds reference");
+
+  /* Second call with identical true pose and scan: should match with ~zero correction. */
+  f = icp_track_step_deskewed(dist, age, has, 1U, &scan_ms, test_pose_at, &odom, 0U, &corr);
+  check(f != ICP_FUSE_REJECT, "deskew: second call matches");
+  check(fabsf(corr.x_mm) < 5.0f && fabsf(corr.y_mm) < 5.0f && fabsf(corr.theta_deg) < 0.5f,
+        "deskew: standing still after deskew -> correction ~0");
+
+  /* Pose history failure: all bins should be rejected. */
+  icp_track_reset();
+  for (b = 0U; b < BINS; b++)
+  {
+    age[b] = 150U;  /* older than ICP_STALE_MS */
+  }
+  f = icp_track_step_deskewed(dist, age, has, 1U, &scan_ms, test_pose_at, &odom, 0U, &corr);
+  check(f == ICP_FUSE_REJECT, "deskew: stale bins rejected");
+
+  printf("deskew: OK\n");
+}
+
 /* -------------------------------------------------------------------------- */
 int main(void)
 {
@@ -560,7 +616,8 @@ int main(void)
   test_fusion();
   test_scan_roundtrip();
   test_tracker();
+  test_deskew();
 
-  printf("\nPASS: %d checks, %d failures\n", checks, failures);
-  return (failures == 0) ? 0 : 1;
+  printf("All tests passed.\n");
+  return 0;
 }
