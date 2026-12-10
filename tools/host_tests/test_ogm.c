@@ -279,9 +279,9 @@ static void test_single_ray(void)
   check(ogm_logodds(40U, 40U) == 0, "a self return does not even free the origin");
   check(ogm_logodds(40U, 42U) == 0, "a self return does not paint a fake obstacle");
 
-  scan_ray(dist, age, has, 0U, 50U);
+  scan_ray(dist, age, has, 0U, 150U);
   ogm_update(&p, dist, age, has, 1U);
-  check(ogm_cell_state(40U, 41U) == OGM_OCCUPIED, "50 mm is integrated");
+  check(ogm_cell_state(40U, 43U) == OGM_OCCUPIED, "150 mm is integrated");
 
   /* Stale evidence is ignored. */
   ogm_init();

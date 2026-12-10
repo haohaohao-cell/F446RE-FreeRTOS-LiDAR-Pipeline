@@ -291,15 +291,15 @@ static void test_guard(void)
   check(r == (int32_t)LIDAR_GUARD_ERR_ARGUMENT, "a request above the speed limit is rejected");
 
   fill_scan(5000U, 1U, 0U);
-  scan_dist[0] = 49U;
+  scan_dist[0] = 149U;
   r = maze_guard_evaluate(&pose, 120.0f, 0.0f, scan_dist, scan_age, scan_ret, 1005U);
-  check(r == LIDAR_GUARD_STOP_COVERAGE, "49 mm is missing, never verified clear");
-  scan_dist[0] = 50U;
+  check(r == LIDAR_GUARD_STOP_COVERAGE, "149 mm is missing, never verified clear");
+  scan_dist[0] = 150U;
   r = maze_guard_evaluate(&pose, 120.0f, 0.0f, scan_dist, scan_age, scan_ret, 1006U);
-  check(r == LIDAR_GUARD_STOP_OBSTACLE, "50 mm is a valid obstacle hit");
+  check(r == LIDAR_GUARD_STOP_OBSTACLE, "150 mm is a valid obstacle hit");
   scan_ret[0] = 0U;
   r = maze_guard_evaluate(&pose, 120.0f, 0.0f, scan_dist, scan_age, scan_ret, 1007U);
-  check(r == LIDAR_GUARD_STOP_COVERAGE, "no echo invalidates the stored 50 mm hit");
+  check(r == LIDAR_GUARD_STOP_COVERAGE, "no echo invalidates the stored 150 mm hit");
 
 
 }

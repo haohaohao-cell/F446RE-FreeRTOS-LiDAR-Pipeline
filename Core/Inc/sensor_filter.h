@@ -67,7 +67,7 @@
  * the original 0/1 encoding for a measured no-echo and a usable return. */
 #define SCAN_NO_ECHO   0U
 #define SCAN_RETURN    1U
-#define SCAN_MIN_RANGE_MM 50U
+#define SCAN_MIN_RANGE_MM 150U
 #define SCAN_DISCARDED 2U
 
 typedef struct
