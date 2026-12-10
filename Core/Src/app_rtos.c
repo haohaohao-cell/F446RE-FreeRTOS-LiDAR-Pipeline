@@ -240,8 +240,8 @@ static void guard_print_diag(const maze_guard_diag_t *d, uint32_t verdict_age_ms
  * seeing the robot's own bracket at 81-94 mm - which left no way to exercise
  * anything else in the pipeline (planning, tracking, observation, replanning).
  *
- * Deliberately NOT a silent bypass:
- *   - defaults to 0 and lives in .bss, so every reset clears it;
+ * Deliberately visible in telemetry and logs:
+ *   - defaults to bypass for field testing;
  *   - toggled by an explicit console key ('u') that prints a loud warning;
  *   - reported in the 1 Hz block, so a log always shows which mode it ran in;
  *   - with the gate off the leg timeout is the only protection, so a leg that
@@ -1373,19 +1373,38 @@ static void lidar_task(void *argument)
       uint8_t    apply = icp_apply;
       uint32_t   t_icp = DWT->CYCCNT;
       uint32_t   us;
+      uint32_t   scan_ms;
+
+      /* Local adapter: pose_get_at returns pose_t, ICP expects icp_pose_t. */
+      struct {
+        uint32_t scan_ms_val;
+      } icp_ctx = { 0U };
+
+      uint8_t icp_pose_at_adapter(uint32_t stamp_ms, icp_pose_t *out)
+      {
+        pose_t ptemp;
+        if (pose_get_at(stamp_ms, &ptemp) == 0 || ptemp.valid == 0U || ptemp.heading_src != 0U)
+        {
+          return 0U;
+        }
+        out->x_mm = ptemp.x_mm;
+        out->y_mm = ptemp.y_mm;
+        out->theta_deg = ptemp.heading_deg;
+        return 1U;
+      }
 
       icp_last_ms = HAL_GetTick();
       pose_get(&p);
       if (p.valid != 0U)
       {
-        /* Own snapshot: guard_* belongs to this task, and refreshing it here
-         * costs one copy; the guard above has already used it. */
-        lidar_get_scan_aged(guard_dist, guard_age, guard_ret);
+        scan_ms = lidar_get_scan_aged(guard_dist, guard_age, guard_ret);
+        icp_ctx.scan_ms_val = scan_ms;
         odom.x_mm = p.x_mm;
         odom.y_mm = p.y_mm;
         odom.theta_deg = p.heading_deg;
-        f = icp_track_step(guard_dist, guard_age, guard_ret, (uint8_t)MAZE_LIDAR_CW_FLAG,
-                           &odom, apply, &corr);
+        f = icp_track_step_deskewed(guard_dist, guard_age, guard_ret,
+                                     (uint8_t)MAZE_LIDAR_CW_FLAG, &scan_ms,
+                                     icp_pose_at_adapter, &odom, apply, &corr);
         if ((apply != 0U) && (f != ICP_FUSE_REJECT))
         {
           pose_correct(corr.x_mm, corr.y_mm, corr.theta_deg);

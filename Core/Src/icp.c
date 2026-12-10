@@ -28,7 +28,7 @@
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC optimize ("O2")
 #endif
-#define ICP_STALE_MS 250U
+#define ICP_STALE_MS 150U
 
 /* ========================================================================== */
 /* Points                                                                     */
@@ -389,15 +389,11 @@ icp_fuse_t icp_fuse_pose(const icp_pose_t *odom, const icp_pose_t *icp,
   {
     return ICP_FUSE_REJECT;
   }
-  if ((dist < ICP_SNAP_MM) && (drot < ICP_SNAP_DEG))
-  {
-    *out = *icp;
-    return ICP_FUSE_SNAP;
-  }
-
+  /* SNAP was removed: small corrections are still noise, not truth. Blend with
+   * alpha instead. Heading uses a smaller alpha (gyro is more reliable). */
   out->x_mm = odom->x_mm + (ICP_ALPHA * dx);
   out->y_mm = odom->y_mm + (ICP_ALPHA * dy);
-  out->theta_deg = odom->theta_deg + (ICP_ALPHA * icp_angle_diff_deg(icp->theta_deg, odom->theta_deg));
+  out->theta_deg = odom->theta_deg + (ICP_ALPHA_THETA * icp_angle_diff_deg(icp->theta_deg, odom->theta_deg));
   out->theta_deg = angle_wrap180_oc(out->theta_deg);
   return ICP_FUSE_BLEND;
 }
@@ -452,8 +448,9 @@ const char *icp_fuse_text(icp_fuse_t f)
 #define ICP_REF_STRIDE    2U                       /* degrees per ref slot  */
 #define ICP_REF_SLOTS     (360U / ICP_REF_STRIDE)
 #define ICP_REF_WINDOW    8                        /* +-16 deg search       */
-#define ICP_P2L_GATE_MM   150.0f                   /* point-to-line gate    */
-#define ICP_NORMAL_GAP_MM 120.0f                   /* neighbours on one wall*/
+#define ICP_P2L_GATE_MM   80.0f                    /* point-to-line gate    */
+#define ICP_NORMAL_GAP_MM 150.0f                   /* neighbours on one wall*/
+#define ICP_NORMAL_WINDOW 3                        /* +-6 deg for normal    */
 
 typedef struct
 {
@@ -505,37 +502,63 @@ static uint16_t icp_ref_build(const uint16_t *dist_mm, const uint32_t *age_ms,
     s_trk_ref[k].y = (float)d * sinf(rad);
     s_trk_ref[k].ok = 2U;   /* point only, normal pending */
   }
-  /* Normals from the two angular neighbours, only when both lie on the same
-   * surface (close together); a point at a corner or an edge gets none. */
+  /* Normals from angular neighbours within NORMAL_WINDOW, only when neighbours
+   * lie on the same surface. Using a wider window (±6°) for more stable normals
+   * at close range. */
   for (k = 0U; k < ICP_REF_SLOTS; k++)
   {
-    uint16_t a = (uint16_t)((k + ICP_REF_SLOTS - 1U) % ICP_REF_SLOTS);
-    uint16_t c = (uint16_t)((k + 1U) % ICP_REF_SLOTS);
-    float tx;
-    float ty;
+    float tx = 0.0f;
+    float ty = 0.0f;
+    uint16_t w;
+    uint16_t count = 0U;
     float len;
 
     if (s_trk_ref[k].ok == 0U)
     {
       continue;
     }
-    if ((s_trk_ref[a].ok == 0U) || (s_trk_ref[c].ok == 0U))
+    for (w = 1U; w <= ICP_NORMAL_WINDOW; w++)
     {
-      s_trk_ref[k].ok = 3U;   /* point without normal: not used */
-      continue;
+      uint16_t a = (uint16_t)((k + ICP_REF_SLOTS - w) % ICP_REF_SLOTS);
+      uint16_t c = (uint16_t)((k + w) % ICP_REF_SLOTS);
+      float dx_a, dy_a, dx_c, dy_c;
+
+      if (s_trk_ref[a].ok != 0U)
+      {
+        dx_a = s_trk_ref[k].x - s_trk_ref[a].x;
+        dy_a = s_trk_ref[k].y - s_trk_ref[a].y;
+        if (sqrtf((dx_a * dx_a) + (dy_a * dy_a)) <= ICP_NORMAL_GAP_MM)
+        {
+          tx -= dy_a;
+          ty += dx_a;
+          count++;
+        }
+      }
+      if (s_trk_ref[c].ok != 0U)
+      {
+        dx_c = s_trk_ref[c].x - s_trk_ref[k].x;
+        dy_c = s_trk_ref[c].y - s_trk_ref[k].y;
+        if (sqrtf((dx_c * dx_c) + (dy_c * dy_c)) <= ICP_NORMAL_GAP_MM)
+        {
+          tx -= dy_c;
+          ty += dx_c;
+          count++;
+        }
+      }
     }
-    tx = s_trk_ref[c].x - s_trk_ref[a].x;
-    ty = s_trk_ref[c].y - s_trk_ref[a].y;
-    len = sqrtf((tx * tx) + (ty * ty));
-    if ((len < 1.0f) || (len > (2.0f * ICP_NORMAL_GAP_MM)) ||
-        (hypotf(s_trk_ref[k].x - s_trk_ref[a].x, s_trk_ref[k].y - s_trk_ref[a].y) > ICP_NORMAL_GAP_MM) ||
-        (hypotf(s_trk_ref[c].x - s_trk_ref[k].x, s_trk_ref[c].y - s_trk_ref[k].y) > ICP_NORMAL_GAP_MM))
+    if (count < 2U)
     {
       s_trk_ref[k].ok = 3U;
       continue;
     }
-    s_trk_ref[k].nx = -ty / len;
-    s_trk_ref[k].ny = tx / len;
+    len = sqrtf((tx * tx) + (ty * ty));
+    if (len < 1.0f)
+    {
+      s_trk_ref[k].ok = 3U;
+      continue;
+    }
+    s_trk_ref[k].nx = tx / len;
+    s_trk_ref[k].ny = ty / len;
   }
   for (k = 0U; k < ICP_REF_SLOTS; k++)
   {
@@ -646,6 +669,53 @@ static icp_status_t icp_match_p2l(const icp_point_t *cur, uint16_t cur_n,
       out->status = (uint8_t)ICP_REJECT_POINTS;
       return ICP_REJECT_POINTS;
     }
+
+    /* Reject near-degenerate geometry: check spread along and perpendicular to
+     * the motion direction. A corridor with few cross points has spread in only
+     * one direction, which makes the longitudinal fit unreliable. */
+    {
+      float spread_along = 0.0f;
+      float spread_perp = 0.0f;
+      float motion_len = sqrtf((sx * sx) + (sy * sy));
+      float mx = 0.0f, my = 0.0f;
+      float ux = 1.0f, uy = 0.0f;
+      float vx = 0.0f, vy = 1.0f;
+      uint16_t i;
+
+      if (motion_len > 1.0f)
+      {
+        ux = sx / motion_len;
+        uy = sy / motion_len;
+        vx = -uy;
+        vy = ux;
+      }
+      for (i = 0U; i < used; i++)
+      {
+        mx += cur[i].x_mm;
+        my += cur[i].y_mm;
+      }
+      mx /= (float)used;
+      my /= (float)used;
+      for (i = 0U; i < used; i++)
+      {
+        float dx = cur[i].x_mm - mx;
+        float dy = cur[i].y_mm - my;
+        float proj_u = (dx * ux) + (dy * uy);
+        float proj_v = (dx * vx) + (dy * vy);
+
+        spread_along += proj_u * proj_u;
+        spread_perp += proj_v * proj_v;
+      }
+      spread_along = sqrtf(spread_along / (float)used);
+      spread_perp = sqrtf(spread_perp / (float)used);
+      if ((spread_along < 150.0f) || (spread_perp < 150.0f))
+      {
+        out->used = used;
+        out->status = (uint8_t)ICP_REJECT_DEGENERATE;
+        return ICP_REJECT_DEGENERATE;
+      }
+    }
+
     /* 3x3 symmetric solve (Cramer).  A near-singular system means the walls
      * constrain only one direction (a straight corridor): refuse. */
     det = (a11 * ((a22 * a33) - (a23 * a23))) - (a12 * ((a12 * a33) - (a23 * a13))) +
@@ -731,6 +801,17 @@ icp_fuse_t icp_track_step(const uint16_t *dist_mm, const uint32_t *age_ms,
                           const icp_pose_t *odom, uint8_t apply,
                           icp_pose_t *corr)
 {
+  return icp_track_step_deskewed(dist_mm, age_ms, has_return, lidar_cw,
+                                  NULL, NULL, odom, apply, corr);
+}
+
+icp_fuse_t icp_track_step_deskewed(const uint16_t *dist_mm, const uint32_t *age_ms,
+                                    const uint8_t *has_return, uint8_t lidar_cw,
+                                    const uint32_t *scan_ms,
+                                    uint8_t (*pose_at)(uint32_t stamp_ms, icp_pose_t *out),
+                                    const icp_pose_t *odom, uint8_t apply,
+                                    icp_pose_t *corr)
+{
   uint16_t     n;
   icp_result_t r;
   icp_pose_t   icp_pose;
@@ -747,12 +828,55 @@ icp_fuse_t icp_track_step(const uint16_t *dist_mm, const uint32_t *age_ms,
   corr->y_mm = 0.0f;
   corr->theta_deg = 0.0f;
 
-  n = icp_points_from_scan(dist_mm, age_ms, has_return, lidar_cw,
-                           s_trk_cur, (uint16_t)ICP_MAX_POINTS);
+  /* Deskew: adjust each bin's range to what it would be if measured from the
+   * current pose. Only when both scan_ms and pose_at are provided. */
+  if ((scan_ms != NULL) && (pose_at != NULL))
+  {
+    static uint16_t deskewed_dist[360];
+    uint16_t b;
+
+    for (b = 0U; b < 360U; b++)
+    {
+      icp_pose_t beam_pose;
+      uint32_t stamp;
+      float dx, dy, dr, bearing_deg, radial_shift;
+
+      deskewed_dist[b] = dist_mm[b];
+      if ((age_ms[b] > ICP_STALE_MS) || (has_return[b] == 0U) || (dist_mm[b] == 0U))
+      {
+        continue;
+      }
+      stamp = *scan_ms - age_ms[b];
+      if ((pose_at(stamp, &beam_pose) == 0U) || (beam_pose.theta_deg < -360.0f))
+      {
+        continue;
+      }
+      /* Project the motion from beam pose to current pose onto the beam direction.
+       * Beam 0 is forward; bin b is b deg CW (lidar_cw=1) or CCW from forward. */
+      dx = odom->x_mm - beam_pose.x_mm;
+      dy = odom->y_mm - beam_pose.y_mm;
+      bearing_deg = beam_pose.theta_deg - ((lidar_cw != 0U) ? (float)b : -(float)b);
+      radial_shift = (dx * cosf(bearing_deg * 0.01745329252f)) +
+                     (dy * sinf(bearing_deg * 0.01745329252f));
+      dr = (float)dist_mm[b] - radial_shift;
+      if ((dr >= 150.0f) && (dr <= 4000.0f))
+      {
+        deskewed_dist[b] = (uint16_t)(dr + 0.5f);
+      }
+    }
+    n = icp_points_from_scan(deskewed_dist, age_ms, has_return, lidar_cw,
+                             s_trk_cur, (uint16_t)ICP_MAX_POINTS);
+  }
+  else
+  {
+    n = icp_points_from_scan(dist_mm, age_ms, has_return, lidar_cw,
+                             s_trk_cur, (uint16_t)ICP_MAX_POINTS);
+  }
+
   if (n < ICP_MIN_POINTS)
   {
     s_trk.too_few++;
-    s_trk_have_ref = 0U;          /* nothing to chain from */
+    s_trk_have_ref = 0U;
     return ICP_FUSE_REJECT;
   }
 
@@ -761,7 +885,6 @@ icp_fuse_t icp_track_step(const uint16_t *dist_mm, const uint32_t *age_ms,
     float dth = icp_angle_diff_deg(odom->theta_deg, s_trk_ref_pose.theta_deg);
     icp_status_t st;
 
-    /* Seed = odometry motion in the previous sensor frame. */
     icp_rot(-(s_trk_ref_pose.theta_deg - 90.0f),
             odom->x_mm - s_trk_ref_pose.x_mm, odom->y_mm - s_trk_ref_pose.y_mm,
             &sx, &sy);
@@ -779,7 +902,6 @@ icp_fuse_t icp_track_step(const uint16_t *dist_mm, const uint32_t *age_ms,
       icp_pose.y_mm = s_trk_ref_pose.y_mm + wy;
       icp_pose.theta_deg = angle_wrap180_oc(s_trk_ref_pose.theta_deg + r.dtheta_deg);
 
-      /* What ICP says the odometry got wrong over this one interval. */
       s_trk.last_dx_mm = icp_pose.x_mm - odom->x_mm;
       s_trk.last_dy_mm = icp_pose.y_mm - odom->y_mm;
       s_trk.last_dth_deg = icp_angle_diff_deg(icp_pose.theta_deg, odom->theta_deg);
@@ -810,10 +932,6 @@ icp_fuse_t icp_track_step(const uint16_t *dist_mm, const uint32_t *age_ms,
   }
   s_trk.last_fuse = (uint8_t)f;
 
-  /* The new scan becomes the reference, at the pose the car will HAVE after
-   * this step: corrected when the caller applies the correction, plain
-   * odometry in shadow mode (otherwise the chain would drift away from the
-   * pose it is supposed to be measuring). */
   s_trk_ref_n = icp_ref_build(dist_mm, age_ms, has_return, lidar_cw);
   s_trk_ref_pose = *odom;
   if ((apply != 0U) && (f != ICP_FUSE_REJECT))

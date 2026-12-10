@@ -73,6 +73,7 @@
 #define ICP_SNAP_MM             20.0f    /* below 2 cm ...               */
 #define ICP_SNAP_DEG            2.0f     /* ... and 2 deg: absorb it     */
 #define ICP_ALPHA               0.1f     /* otherwise move 10% of the way */
+#define ICP_ALPHA_THETA         0.02f    /* heading: 2% blend, gyro is more reliable */
 
 /* Points closer than this are the robot's own body (the same 150 mm the OGM
  * and the collision gate use). */
@@ -207,6 +208,12 @@ icp_fuse_t icp_track_step(const uint16_t *dist_mm, const uint32_t *age_ms,
                           const uint8_t *has_return, uint8_t lidar_cw,
                           const icp_pose_t *odom, uint8_t apply,
                           icp_pose_t *corr);
+icp_fuse_t icp_track_step_deskewed(const uint16_t *dist_mm, const uint32_t *age_ms,
+                                    const uint8_t *has_return, uint8_t lidar_cw,
+                                    const uint32_t *scan_ms,
+                                    uint8_t (*pose_at)(uint32_t, icp_pose_t *),
+                                    const icp_pose_t *odom, uint8_t apply,
+                                    icp_pose_t *corr);
 void       icp_track_get_stats(icp_track_stats_t *out);
 
 #endif /* ICP_H */
