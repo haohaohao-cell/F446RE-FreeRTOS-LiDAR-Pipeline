@@ -97,6 +97,20 @@ def parse_cmd(text: str) -> tuple[str | None, str | None]:
                 return f"M {c} {r}", None
             return None, "M 的格号从 1 开始（5×5 场地是 1..5）"
         return None, "M 的写法：M（去出口）或 M 列 行，例如 M 5 1"
+    if k == "O":
+        if len(parts) in (3, 4) and parts[1].isdigit() and parts[2].isdigit():
+            c, r = int(parts[1]), int(parts[2])
+            if not (1 <= c <= BT_MAZE_MAX_CELL and 1 <= r <= BT_MAZE_MAX_CELL):
+                return None, "O 的格号从 1 开始（5×5 场地是 1..5）"
+            if len(parts) == 4:
+                if not parts[3].isdigit():
+                    return None, "O 的航向必须是 0-359 的整数"
+                h = int(parts[3])
+                if not (0 <= h <= 359):
+                    return None, "O 的航向范围 0-359（0=东 90=北 180=西 270=南）"
+                return f"O {c} {r} {h}", None
+            return f"O {c} {r}", None
+        return None, "O 的写法：O 列 行 [航向]，例如 O 4 5 90"
     if k == "U":
         if len(parts) == 1:
             return "U", None
@@ -121,7 +135,7 @@ def ack_prefix(line: str) -> str | None:
     """The firmware log line that proves the car acted on a command."""
     k = line.split(" ")[0]
     return {"S": "[nav] STOP", "Z": "[nav] ZERO", "M": "[maze] run",
-            "U": "[guard]", "V": "[speed]"}.get(k)
+            "O": "[ui] start saved", "U": "[guard]", "V": "[speed]"}.get(k)
 
 
 def git_desc() -> tuple[str, str]:

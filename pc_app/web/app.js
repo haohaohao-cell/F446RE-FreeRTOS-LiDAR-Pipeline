@@ -76,6 +76,13 @@ function draw() {
     ctx.beginPath(); ctx.arc(X(gx), Y(gy), 2.5, 0, Math.PI * 2);
     ctx.fillStyle = "#dc2626"; ctx.fill();
 
+    // Start cell marker (green square)
+    const sx = (S.start.col - 1) * CELL, sy = (5 - S.start.row) * CELL;
+    ctx.strokeStyle = "#16a34a"; ctx.lineWidth = 2.5;
+    ctx.strokeRect(X(sx) - 6, Y(sy) - 6, 12, 12);
+    ctx.fillStyle = "#16a34a";
+    ctx.fillRect(X(sx) - 2, Y(sy) - 2, 4, 4);
+
     ctx.beginPath(); ctx.arc(X(0), Y(0), 5, 0, Math.PI * 2);
     ctx.strokeStyle = "#16a34a"; ctx.lineWidth = 2.5; ctx.stroke();
 
