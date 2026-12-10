@@ -455,6 +455,19 @@ void app_init(void)
     ui_config_t stored;
     int cfg_rc = ui_config_store_load(&stored);
 
+    if ((cfg_rc == (int)UI_CONFIG_OK) && (stored.start_col == 1U) && (stored.start_row == 5U))
+    {
+      stored.start_col = 4U;
+      stored.heading = MAZE_NORTH;
+      int save_rc = ui_config_store_save(&stored);
+      dbg_printf("[ui] migrated: start 1,5 -> 4,5, heading 0 -> 90 (save %s)\r\n",
+                 ui_config_error_text(save_rc));
+      if (save_rc == (int)UI_CONFIG_OK)
+      {
+        cfg_rc = ui_config_store_load(&stored);
+      }
+    }
+
     if (cfg_rc == (int)UI_CONFIG_OK)
     {
       ui_config_commit(&stored);

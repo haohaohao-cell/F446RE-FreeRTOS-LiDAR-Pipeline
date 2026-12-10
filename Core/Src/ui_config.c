@@ -46,7 +46,7 @@ void ui_config_preset(ui_config_t *out, uint8_t preset)
   }
 
   (void)preset;
-  ui_config_fill(out, 5U, 5U, 700U, 1U, 5U, 5U, 1U,
+  ui_config_fill(out, 5U, 5U, 700U, 4U, 5U, 5U, 1U,
                  MAZE_NORTH, UI_PRESET_MAZE5);
 }
 
