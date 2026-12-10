@@ -8,6 +8,7 @@ typedef struct {
   maze_cell_t goal;
   pose_t pose;
   ogm_image_t map;
+  uint8_t walls[MAZE_WALL_BITMAP_BYTES];
 } resume_image_t;
 void resume_boot(int watchdog_only);
 void resume_cancel(void);

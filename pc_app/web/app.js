@@ -1,7 +1,8 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
 
-const MIN = -1000, SPAN = 5000, CELL = 700, ROWS = 5;
+const OGM_MIN = -1000, OGM_SPAN = 5000, CELL = 700, ROWS = 5;
+let viewX = OGM_MIN, viewY = OGM_MIN, viewSpan = OGM_SPAN;
 let S = null;
 let W = 760, H = 760;
 let ogmImg = null, lastPng = "";
@@ -13,8 +14,8 @@ const ctx = canvas.getContext("2d");
 const curve = $("curve");
 const cctx = curve.getContext("2d");
 
-function X(x) { return (x - MIN) / SPAN * W; }
-function Y(y) { return H - (y - MIN) / SPAN * H; }
+function X(x) { return (x - viewX) / viewSpan * W; }
+function Y(y) { return H - (y - viewY) / viewSpan * H; }
 
 function resize() {
   const r = canvas.getBoundingClientRect();
@@ -35,60 +36,90 @@ function resize() {
   drawCurve();
 }
 
+function cellPosition(col, row) {
+  const field = S?.field ?? {cell: CELL, heading: 0};
+  const start = S?.start ?? {col: 1, row: ROWS};
+  const east = (col - start.col) * field.cell;
+  const north = (start.row - row) * field.cell;
+  return [[east, north], [-north, east], [-east, -north], [north, -east]][field.heading];
+}
+
 function layer(id) { return $(id).checked; }
 
+function pendingTask() {
+  const t = readTask();
+  if (t.err) return null;
+  if (S?.origin_known &&
+      t.start[0] === S.start.col && t.start[1] === S.start.row &&
+      t.goal[0] === S.goal.col && t.goal[1] === S.goal.row) return null;
+  return t;
+}
+
+function drawCellMarker(cell, label, color, pending) {
+  const [x, y] = cellPosition(...cell);
+  const px = X(x), py = Y(y);
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.fillStyle = color;
+  ctx.lineWidth = 2;
+  if (pending) ctx.setLineDash([4, 3]);
+  ctx.beginPath();
+  ctx.arc(px, py, pending ? 11 : 7, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.font = "600 11px 'Segoe UI', sans-serif";
+  ctx.textAlign = "center";
+  ctx.fillText(`${label} (${cell.join(",")})`, px, py + (pending ? 23 : -13));
+  ctx.restore();
+}
+
+function fitMap(field) {
+  const a = cellPosition(0.5, 0.5);
+  const b = cellPosition(field.cols + 0.5, field.rows + 0.5);
+  const pad = 180;
+  const left = Math.min(OGM_MIN, Math.min(a[0], b[0]) - pad);
+  const right = Math.max(OGM_MIN + OGM_SPAN, Math.max(a[0], b[0]) + pad);
+  const bottom = Math.min(OGM_MIN, Math.min(a[1], b[1]) - pad);
+  const top = Math.max(OGM_MIN + OGM_SPAN, Math.max(a[1], b[1]) + pad);
+  viewSpan = Math.max(right - left, top - bottom);
+  viewX = (left + right - viewSpan) / 2;
+  viewY = (bottom + top - viewSpan) / 2;
+}
+
 function draw() {
+  const field = S?.field ?? {cols: 5, rows: ROWS};
+  fitMap(field);
   ctx.clearRect(0, 0, W, H);
   ctx.fillStyle = "#fbfcff";
   ctx.fillRect(0, 0, W, H);
 
   // ---- OGM image (top row = north, the server flips it) -----------------
   if (layer("ly-ogm") && ogmImg) {
-    ctx.drawImage(ogmImg, 0, 0, W, H);
+    const side = OGM_SPAN / viewSpan * W;
+    ctx.drawImage(ogmImg, X(OGM_MIN), Y(OGM_MIN + OGM_SPAN), side, side);
   }
 
-  // ---- grid, 700 mm cell boundaries -------------------------------------
   ctx.lineWidth = 1;
   ctx.strokeStyle = "#e6eaf2";
-  for (let i = 0; i <= 5; i++) {
-    const v = -350 + i * CELL;
-    ctx.beginPath(); ctx.moveTo(X(v), 0); ctx.lineTo(X(v), H); ctx.stroke();
-    ctx.beginPath(); ctx.moveTo(0, Y(v)); ctx.lineTo(W, Y(v)); ctx.stroke();
+  function gridLine(c0, r0, c1, r1) {
+    const [x0, y0] = cellPosition(c0, r0);
+    const [x1, y1] = cellPosition(c1, r1);
+    ctx.beginPath(); ctx.moveTo(X(x0), Y(y0)); ctx.lineTo(X(x1), Y(y1)); ctx.stroke();
   }
-  // field boundary
-  ctx.strokeStyle = "#cbd5e1";
-  ctx.strokeRect(X(-350), Y(3150), 5 * CELL / SPAN * W, 5 * CELL / SPAN * H);
-
-  // ---- cell numbers ------------------------------------------------------
-  ctx.fillStyle = "#94a3b8";
-  ctx.font = "600 11px 'Segoe UI', sans-serif";
-  ctx.textAlign = "center"; ctx.textBaseline = "middle";
-  for (let i = 0; i < 5; i++) {
-    ctx.fillText(String(i + 1), X(i * CELL), Y(-470));
-    ctx.fillText(String(5 - i), X(-480), Y(i * CELL));
+  for (let col = 0; col <= field.cols; col++) {
+    gridLine(col + 0.5, 0.5, col + 0.5, field.rows + 0.5);
+  }
+  for (let row = 0; row <= field.rows; row++) {
+    gridLine(0.5, row + 0.5, field.cols + 0.5, row + 0.5);
   }
 
-  // ---- start / goal ------------------------------------------------------
-  if (S) {
-    const gx = (S.goal.col - 1) * CELL, gy = (5 - S.goal.row) * CELL;
-    ctx.beginPath(); ctx.arc(X(gx), Y(gy), 8, 0, Math.PI * 2);
-    ctx.strokeStyle = "#dc2626"; ctx.lineWidth = 2.5; ctx.stroke();
-    ctx.beginPath(); ctx.arc(X(gx), Y(gy), 2.5, 0, Math.PI * 2);
-    ctx.fillStyle = "#dc2626"; ctx.fill();
-
-    ctx.beginPath(); ctx.arc(X(0), Y(0), 5, 0, Math.PI * 2);
-    ctx.strokeStyle = "#16a34a"; ctx.lineWidth = 2.5; ctx.stroke();
-
-    // Pending goal from the settings card (not sent yet): dashed orange ring.
-    const t = readTask();
-    if (!t.err && t.mode === "maze" && (t.goal[0] !== S.goal.col || t.goal[1] !== S.goal.row)) {
-      const px = (t.goal[0] - 1) * CELL, py = (5 - t.goal[1]) * CELL;
-      ctx.save();
-      ctx.setLineDash([4, 3]);
-      ctx.beginPath(); ctx.arc(X(px), Y(py), 10, 0, Math.PI * 2);
-      ctx.strokeStyle = "#f59e0b"; ctx.lineWidth = 2; ctx.stroke();
-      ctx.restore();
-    }
+  if (S?.origin_known) {
+    drawCellMarker([S.start.col, S.start.row], "起点", "#16a34a", false);
+    drawCellMarker([S.goal.col, S.goal.row], "终点", "#dc2626", false);
+  }
+  const t = pendingTask();
+  if (t) {
+    drawCellMarker(t.start, "待发车起点", "#15803d", true);
+    drawCellMarker(t.goal, "待发车终点", "#b45309", true);
   }
 
   if (!S) { return; }
@@ -130,7 +161,7 @@ function draw() {
   }
 
   // ---- robot -------------------------------------------------------------
-  if (layer("ly-robot")) {
+  if (layer("ly-robot") && S.link_up && S.link.data > 0) {
     ctx.save();
     ctx.translate(X(S.pose.x), Y(S.pose.y));
     ctx.rotate(-S.pose.h * Math.PI / 180);
@@ -218,15 +249,11 @@ function updateDom() {
     el.classList.toggle("active",
       (k === "drive" && run === "running") || (k === "plan" && run === "idle" && hasAlign && !hasPlan));
   });
-  $("goalcell").textContent = `${S.goal.col},${S.goal.row}`;
-  {
-    // The settings card is local until Start: show the pending goal next to
-    // the one the car is actually working on, so an edit is visibly "not sent".
-    const t = readTask();
-    const pend = (!t.err && t.mode === "maze" &&
-                  (t.goal[0] !== S.goal.col || t.goal[1] !== S.goal.row)) ? t.goal : null;
-    $("goalpend").textContent = pend ? `待开始 ${pend[0]},${pend[1]}` : "";
-  }
+  $("goalcell").textContent = S.origin_known
+    ? `已确认终点 (${S.goal.col},${S.goal.row})` : "等待小车确认任务";
+  const pending = pendingTask();
+  $("goalpend").textContent = pending
+    ? `待发车 (${pending.start.join(",")}) → (${pending.goal.join(",")})` : "";
   const nav = S.nav || {};
   updateNav(nav);
   updateLog();
@@ -247,7 +274,8 @@ function updateDom() {
     : "<li>—</li>";
 
   $("bench").checked = !!S.bench;
-  document.querySelectorAll(".ctrl-grid .btn, .seg-btn, #quick .btn").forEach((b) => { b.disabled = !S.bench; });
+  document.querySelectorAll(".ctrl-grid .btn, #quick .btn").forEach((b) => { b.disabled = !S.bench; });
+  $("btn-return").disabled = !S.bench || !S.origin_known;
   $("btn-stop").disabled = false;           // stop always works
   document.querySelector('#quick [data-cmd="S"]').disabled = false;
   {
@@ -256,15 +284,13 @@ function updateDom() {
   }
   $("bypass").hidden = !S.bypass;
   updateSpeed();
-  $("btn-guard-on").classList.toggle("on", !S.bypass);
-  $("btn-guard-off").classList.toggle("on", !!S.bypass);
   const hint = $("benchhint");
   if (!S.link_up) {
     hint.textContent = "蓝牙未连接 · 命令（包括停车）都发不出去，需要时直接按车上的键";
     hint.className = "hint on";
   } else {
     hint.textContent = S.bench
-      ? "台架控制开启 · PC 会发 Z/M/S/U（正式计时跑请关闭）"
+      ? "台架控制开启 · PC 会发 F/Z/M/S/U（正式计时跑请关闭）"
       : "台架控制关闭 · 只读遥测（停车按钮和 Esc 始终可用）";
     hint.className = "hint" + (S.bench ? " on" : "");
   }
@@ -386,12 +412,16 @@ $("bench").addEventListener("change", async (e) => {
 function readTask(mode = "maze") {
   const goal = [Number($("gc").value), Number($("gr").value)];
   const start = [Number($("sc").value), Number($("sr").value)];
-  const cellOk = (c) => c.every((v) => Number.isInteger(v) && v >= 1 && v <= 5);
-  if (!cellOk(goal) || !cellOk(start)) return { err: "格号必须是 1..5 的整数" };
+  const {cols, rows} = S?.field ?? {cols: 5, rows: 5};
+  const cellOk = ([c, r]) => Number.isInteger(c) && Number.isInteger(r) &&
+                              c >= 1 && c <= cols && r >= 1 && r <= rows;
   if (mode === "return") {
-    return { mode, goal, start, text: `返程 → 起点 (${start[0]},${start[1]})，保留地图` };
+    if (!S?.origin_known) return {err: "等待小车确认起点"};
+    const confirmed = [S.start.col, S.start.row];
+    return {mode, goal, start: confirmed, text: `返程 → 起点 (${confirmed.join(",")})，保留地图`};
   }
-  return { mode, goal, start, text: `清零位姿 + 迷宫 → 终点 (${goal[0]},${goal[1]})` };
+  if (!cellOk(goal) || !cellOk(start)) return { err: "格号必须是场地内的整数" };
+  return { mode, goal, start, text: `起点 (${start.join(",")}) → 终点 (${goal.join(",")})，清零发车` };
 }
 
 function refreshTask() {
@@ -437,12 +467,6 @@ $("btn-zero").addEventListener("click", () => {
 });
 ["sc", "sr", "gc", "gr"].forEach((id) => $(id).addEventListener("input", refreshTask));
 refreshTask();
-$("btn-guard-on").addEventListener("click", () => cmd("bypass_off"));
-$("btn-guard-off").addEventListener("click", () => {
-  if (!confirm("旁路防撞门？旁路时车不会为障碍停车。")) return;
-  cmd("bypass_on");
-});
-
 // ---- command line ------------------------------------------------------------
 // Same grammar as the firmware (Core/Src/bt_protocol.c); the server checks again.
 function checkCmd(text) {
@@ -461,11 +485,7 @@ function checkCmd(text) {
     }
     return { err: "M 的写法：M 或 M 列 行，例如 M 5 1" };
   }
-  if (k === "U") {
-    if (p.length === 1) return { line: "U" };
-    if (p.length === 2 && (p[1] === "0" || p[1] === "1")) return { line: `U ${p[1]}` };
-    return { err: "U 的写法：U、U 0 或 U 1" };
-  }
+  if (k === "U") return p.length === 2 && p[1] === "0" ? { line: "U 0" } : { err: "迷宫导航始终启用防撞" };
   if (k === "V") {
     if (p.length === 1) return { line: "V" };
     if (p.length === 2 && /^\d+$/.test(p[1])) {
@@ -476,7 +496,7 @@ function checkCmd(text) {
     return { err: "V 的写法：V（查询）或 V 速度，例如 V 180" };
   }
   if (k === "G") return { err: "G 已随逐段导航删除，请用 M 列 行" };
-  return { err: `小车不认识 ${k}，可用：S Z M U V P ?` };
+  return { err: `小车不认识 ${k}，可用：S Z M V P ?` };
 }
 
 const HIST_KEY = "amr_cmd_hist";
@@ -488,9 +508,6 @@ async function sendLine(text) {
   const c = checkCmd(text);
   if (c.err) { say(c.err, true); $("cmd-in").classList.add("bad"); return false; }
   if (c.line !== "S" && S && !S.bench) { say("先打开右上角的台架控制开关（S 停车不需要）", true); return false; }
-  if (c.line === "U 1" || c.line === "U") {
-    if (!confirm(`${c.line}：可能会旁路防撞门，车不会为障碍停车。继续？`)) return false;
-  }
   if (c.line === "Z" && !confirm("Z 会清零位姿并清掉地图。继续？")) return false;
   if (hist[hist.length - 1] !== c.line) {
     hist.push(c.line);

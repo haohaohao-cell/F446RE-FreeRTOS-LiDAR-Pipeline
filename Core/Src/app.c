@@ -637,9 +637,6 @@ void HAL_I2C_ErrorCallback(I2C_HandleTypeDef *hi2c)
 {
   if (hi2c->Instance == I2C1)
   {
-    /* Interrupt context: count only.  Transfers are synchronous now, so the
-     * failure is already reported by the i2c_bus_* return value and the bus
-     * recovery runs in task context. */
-    imu_on_error();
+    i2c_bus_on_error();
   }
 }

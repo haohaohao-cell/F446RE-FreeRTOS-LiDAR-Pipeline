@@ -57,7 +57,7 @@ void lidar_guard_default_config(lidar_guard_config_t *config);
 
 /* Checks a conservative envelope for measured AND requested motion, including
  * changing direction. Any non-ALLOW result means reject motion/request stop.
- * Does not stop a motor itself. All 360 bins require valid, fresh evidence.
+ * Does not stop a motor itself. Bearings in newly swept space require fresh evidence.
  * Rays must be registered into the current body frame by the caller.
  * Ray ranges must cover the envelope; angular gaps are conservatively padded
  * for 1 degree bins. Fixed work: 360 iterations, no waiting, allocation or I/O.
@@ -68,5 +68,11 @@ void lidar_guard_default_config(lidar_guard_config_t *config);
 lidar_guard_result_t lidar_guard_evaluate(const lidar_guard_config_t *config,
                                         const lidar_guard_scan_t *scan,
                                         const lidar_guard_motion_t *motion);
+
+/* Also returns the bearing responsible for a stop, or -1 for other results. */
+lidar_guard_result_t lidar_guard_evaluate_detail(const lidar_guard_config_t *config,
+                                               const lidar_guard_scan_t *scan,
+                                               const lidar_guard_motion_t *motion,
+                                               int16_t *blocking_bin);
 
 #endif

@@ -147,5 +147,8 @@ uint32_t lidar_get_scan_aged(uint16_t *dist_mm, uint32_t *age_ms, uint8_t *have_
  * filter does; adding it to the snapshot would force every caller to carry an
  * array it ignores. */
 void lidar_get_quality(uint8_t *quality);
+/* Parser task only. Zero means no complete revolution since stream sync. */
+uint16_t lidar_completed_turn(void);
+const uint16_t *lidar_scan_turns(void);
 
 #endif /* LIDAR_H */

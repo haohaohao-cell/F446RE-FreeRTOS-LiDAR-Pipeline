@@ -76,7 +76,6 @@
 
 /* Points closer than this are the robot's own body (the same 150 mm the OGM
  * and the collision gate use). */
-#define ICP_SELF_RANGE_MM       150U
 
 typedef struct
 {
@@ -127,7 +126,7 @@ typedef enum
 /* Decimate one 360-bin scan into up to max_points points in the SENSOR frame
  * (+x right, +y forward, beam 0 forward; lidar_cw is the mounting handedness
  * maze.h documents).  Bins that are stale, have no return, or are inside
- * ICP_SELF_RANGE_MM are skipped.  Returns the number written. */
+ * SCAN_MIN_RANGE_MM are skipped.  Returns the number written. */
 uint16_t icp_points_from_scan(const uint16_t *dist_mm, const uint32_t *age_ms,
                               const uint8_t *has_return, uint8_t lidar_cw,
                               icp_point_t *out, uint16_t max_points);

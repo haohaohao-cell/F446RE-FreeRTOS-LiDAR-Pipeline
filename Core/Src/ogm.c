@@ -28,6 +28,12 @@
 /* State                                                                      */
 /* ========================================================================== */
 static int8_t       s_grid[OGM_MAX_ROWS][OGM_MAX_COLS];
+/* Keep attributable endpoint evidence apart from ordinary log-odds.
+ * Sparse records are indexed by cell in a small bounded table. */
+#define OGM_OWNED_HITS 512U
+typedef struct { uint16_t cell, owner; } ogm_owned_hit_t;
+static uint8_t s_owned_cells[OGM_MAX_ROWS][(OGM_MAX_COLS + 7U) / 8U];
+static ogm_owned_hit_t s_owned[OGM_OWNED_HITS];
 static uint32_t     s_integrated_stamp[360];
 static ogm_window_t s_win;
 static ogm_stats_t  s_stats;      /* counters only; occupied/free are computed  */
@@ -150,12 +156,36 @@ static int32_t ogm_offset_mm(int32_t mm, int32_t sin_q15)
   return (num + ((num >= 0) ? 16384 : -16384)) / 32768;
 }
 
+static int8_t ogm_combined(uint16_t col, uint16_t row)
+{
+  int8_t base = s_grid[row][col];
+  return (s_owned_cells[row][col >> 3] & (1U << (col & 7U))) && base < OGM_L_OCC ?
+         OGM_L_OCC : base;
+}
+
+static void ogm_owned_mark(uint16_t cell)
+{
+  uint16_t row = cell / OGM_MAX_COLS, col = cell % OGM_MAX_COLS;
+  s_owned_cells[row][col >> 3] |= (uint8_t)(1U << (col & 7U));
+}
+
+static void ogm_owned_rebuild(void)
+{
+  memset(s_owned_cells, 0, sizeof(s_owned_cells));
+  for (unsigned i = 0; i < OGM_OWNED_HITS; i++)
+  {
+    if (s_owned[i].owner) { ogm_owned_mark(s_owned[i].cell); }
+  }
+}
+
 /* ========================================================================== */
 /* Lifecycle                                                                  */
 /* ========================================================================== */
 void ogm_init(void)
 {
   (void)memset(s_grid, 0, sizeof(s_grid));
+  (void)memset(s_owned, 0, sizeof(s_owned));
+  (void)memset(s_owned_cells, 0, sizeof(s_owned_cells));
   (void)memset(s_integrated_stamp, 0, sizeof(s_integrated_stamp));
   (void)memset(&s_win, 0, sizeof(s_win));
   (void)memset(&s_stats, 0, sizeof(s_stats));
@@ -192,6 +222,8 @@ int ogm_begin(const ogm_config_t *cfg)
       (cfg->window.rows != s_win.rows))
   {
     (void)memset(s_grid, 0, sizeof(s_grid));
+    (void)memset(s_owned, 0, sizeof(s_owned));
+    (void)memset(s_owned_cells, 0, sizeof(s_owned_cells));
     (void)memset(s_integrated_stamp, 0, sizeof(s_integrated_stamp));
     s_stats.rays = 0U;
     s_stats.updates = 0U;
@@ -214,6 +246,8 @@ int ogm_begin(const ogm_config_t *cfg)
 void ogm_forget(void)
 {
   (void)memset(s_grid, 0, sizeof(s_grid));
+  (void)memset(s_owned, 0, sizeof(s_owned));
+  (void)memset(s_owned_cells, 0, sizeof(s_owned_cells));
   (void)memset(s_integrated_stamp, 0, sizeof(s_integrated_stamp));
   s_stats.rays = 0U;
   s_stats.updates = 0U;
@@ -245,6 +279,8 @@ int ogm_restore(const ogm_image_t *im, const ogm_config_t *expected)
       memcmp(&im->cfg.window, &expected->window, sizeof(s_win)) ||
       im->cfg.lidar_cw != expected->lidar_cw || ogm_begin(expected)) return 0;
   memcpy(s_grid, im->cells, sizeof(s_grid));
+  memset(s_owned, 0, sizeof(s_owned));
+  ogm_owned_rebuild();
   memset(s_integrated_stamp, 0, sizeof(s_integrated_stamp)); /* new boot clock */
   s_stats.version = im->version;
   return 1;
@@ -283,7 +319,8 @@ uint8_t ogm_stream_armed(void)
 
 static void ogm_update_range(const pose_t *pose, const uint16_t *dist_mm,
                              const uint32_t *age_ms, const uint8_t *has_return,
-                             const uint32_t *scan_ms, uint16_t first, uint16_t count)
+                             const uint32_t *scan_ms, uint16_t first, uint16_t count,
+                             const uint8_t *skip_return, const uint16_t *owners)
 {
   int32_t  x0_mm;
   int32_t  y0_mm;
@@ -348,6 +385,8 @@ static void ogm_update_range(const pose_t *pose, const uint16_t *dist_mm,
     int32_t  steps;
     uint8_t  hit;
 
+    if (skip_return != NULL && skip_return[b] != 0U) { continue; }
+
     if (age_ms[b] > OGM_STALE_MS)
     {
       s_stats.skipped_stale++;
@@ -362,7 +401,7 @@ static void ogm_update_range(const pose_t *pose, const uint16_t *dist_mm,
       }
       continue;
     }
-    if (dist_mm[b] < OGM_SELF_RANGE_MM)
+    if (dist_mm[b] < SCAN_MIN_RANGE_MM)
     {
       s_stats.skipped_self++;
       continue;
@@ -417,7 +456,32 @@ static void ogm_update_range(const pose_t *pose, const uint16_t *dist_mm,
 
       if ((last != 0U) && (hit != 0U))
       {
-        OGM_LOGODDS_AT(c, r, OGM_L_OCC);
+        if (owners == NULL || owners[b] == 0U)
+        {
+          OGM_LOGODDS_AT(c, r, OGM_L_OCC);
+        }
+        else if (ogm_cell_in_window(c, r))
+        {
+          uint16_t cell = (uint16_t)(r * OGM_MAX_COLS + c);
+          unsigned slot = (cell * 31U + owners[b]) % OGM_OWNED_HITS;
+          uint16_t old = s_owned[slot].cell;
+          uint8_t replaced = s_owned[slot].owner && old != cell;
+          s_owned[slot] = (ogm_owned_hit_t){cell, owners[b]};
+          if (replaced)
+          {
+            uint16_t row = old / OGM_MAX_COLS, col = old % OGM_MAX_COLS;
+            s_owned_cells[row][col >> 3] &= (uint8_t)~(1U << (col & 7U));
+            for (unsigned i = 0; i < OGM_OWNED_HITS; i++)
+            {
+              if (s_owned[i].owner && s_owned[i].cell == old)
+              {
+                ogm_owned_mark(old);
+                break;
+              }
+            }
+          }
+          ogm_owned_mark(cell);
+        }
       }
       else if ((c < c1 - 1) || (c > c1 + 1) ||
                (r < r1 - 1) || (r > r1 + 1))
@@ -466,24 +530,57 @@ void ogm_update(const pose_t *pose, const uint16_t *dist_mm,
                 uint32_t now_ms)
 {
   (void)now_ms;
-  ogm_update_range(pose, dist_mm, age_ms, has_return, NULL, 0U, 360U);
+  ogm_update_range(pose, dist_mm, age_ms, has_return, NULL, 0U, 360U, NULL, NULL);
 }
 
 void ogm_update_sliced(const pose_t *pose, const uint16_t *dist_mm,
                        const uint32_t *age_ms, const uint8_t *has_return,
                        uint32_t now_ms, uint8_t slice, uint8_t slices)
 {
-  uint16_t first;
-  uint16_t count;
+  ogm_update_sliced_filtered(pose, dist_mm, age_ms, has_return, now_ms, slice, slices, NULL);
+}
 
-  if (slices == 0U)
-  {
-    slices = 1U;
-  }
+static void ogm_update_slice(const pose_t *pose, const uint16_t *dist_mm,
+                             const uint32_t *age_ms, const uint8_t *has_return,
+                             uint32_t now_ms, uint8_t slice, uint8_t slices,
+                             const uint8_t *skip_return, const uint16_t *owners)
+{
+  if (slices == 0U) { slices = 1U; }
   slice = (uint8_t)(slice % slices);
-  first = (uint16_t)((360U * (uint16_t)slice) / (uint16_t)slices);
-  count = (uint16_t)((360U * (uint16_t)(slice + 1U)) / (uint16_t)slices) - first;
-  ogm_update_range(pose, dist_mm, age_ms, has_return, &now_ms, first, count);
+  uint16_t first = (uint16_t)((360U * slice) / slices);
+  uint16_t end = (uint16_t)((360U * (slice + 1U)) / slices);
+  ogm_update_range(pose, dist_mm, age_ms, has_return, &now_ms, first,
+                   (uint16_t)(end - first), skip_return, owners);
+}
+
+void ogm_update_sliced_filtered(const pose_t *pose, const uint16_t *dist_mm,
+                                const uint32_t *age_ms, const uint8_t *has_return,
+                                uint32_t now_ms, uint8_t slice, uint8_t slices,
+                                const uint8_t *skip_return)
+{
+  ogm_update_slice(pose, dist_mm, age_ms, has_return, now_ms, slice, slices, skip_return, NULL);
+}
+
+void ogm_update_sliced_owned(const pose_t *pose, const uint16_t *dist_mm,
+                             const uint32_t *age_ms, const uint8_t *has_return,
+                             uint32_t now_ms, uint8_t slice, uint8_t slices,
+                             const uint16_t *owners)
+{
+  ogm_update_slice(pose, dist_mm, age_ms, has_return, now_ms, slice, slices, NULL, owners);
+}
+
+void ogm_retire_wall_hits(uint16_t owner)
+{
+  for (unsigned i = 0; i < OGM_OWNED_HITS; i++)
+  {
+    if (s_owned[i].owner == owner) { s_owned[i].owner = 0U; }
+  }
+  ogm_owned_rebuild();
+}
+
+void ogm_note_wall_update(void)
+{
+  s_stats.version++;
 }
 
 void ogm_note_update_us(uint32_t us)
@@ -504,6 +601,47 @@ uint32_t ogm_version(void)
   return s_stats.version;
 }
 
+uint16_t ogm_clear_near_segment(float x0_mm, float y0_mm, float x1_mm,
+                                float y1_mm, float radius_mm)
+{
+  uint16_t cleared = 0U;
+  float dx = x1_mm - x0_mm;
+  float dy = y1_mm - y0_mm;
+  float len2 = dx * dx + dy * dy;
+  int32_t c0 = (int32_t)floorf((fminf(x0_mm, x1_mm) - radius_mm - (float)s_win.min_x_mm) / OGM_RES_MM);
+  int32_t c1 = (int32_t)floorf((fmaxf(x0_mm, x1_mm) + radius_mm - (float)s_win.min_x_mm) / OGM_RES_MM);
+  int32_t r0 = (int32_t)floorf((fminf(y0_mm, y1_mm) - radius_mm - (float)s_win.min_y_mm) / OGM_RES_MM);
+  int32_t r1 = (int32_t)floorf((fmaxf(y0_mm, y1_mm) + radius_mm - (float)s_win.min_y_mm) / OGM_RES_MM);
+
+  if (c0 < 0) c0 = 0;
+  if (r0 < 0) r0 = 0;
+  if (c1 >= s_win.cols) c1 = (int32_t)s_win.cols - 1;
+  if (r1 >= s_win.rows) r1 = (int32_t)s_win.rows - 1;
+  for (int32_t r = r0; r <= r1; r++)
+  {
+    for (int32_t c = c0; c <= c1; c++)
+    {
+      float x = (float)s_win.min_x_mm + ((float)c + 0.5f) * OGM_RES_MM;
+      float y = (float)s_win.min_y_mm + ((float)r + 0.5f) * OGM_RES_MM;
+      float t = (len2 > 0.0f) ? (((x - x0_mm) * dx + (y - y0_mm) * dy) / len2) : 0.0f;
+      float ex, ey;
+      if (t < 0.0f) t = 0.0f;
+      if (t > 1.0f) t = 1.0f;
+      ex = x - (x0_mm + t * dx);
+      ey = y - (y0_mm + t * dy);
+      if (ex * ex + ey * ey <= radius_mm * radius_mm)
+      {
+        if (s_grid[r][c] > 0)
+        {
+          s_grid[r][c] = 0;
+          cleared++;
+        }
+      }
+    }
+  }
+  return cleared;
+}
+
 /* ========================================================================== */
 /* Queries                                                                    */
 /* ========================================================================== */
@@ -515,7 +653,7 @@ ogm_cell_t ogm_cell_state(uint16_t col, uint16_t row)
   {
     return OGM_UNKNOWN;
   }
-  v = (int32_t)s_grid[row][col];
+  v = (int32_t)ogm_combined(col, row);
   if (v >= OGM_OCC_LOGODDS)
   {
     return OGM_OCCUPIED;
@@ -533,7 +671,7 @@ int8_t ogm_logodds(uint16_t col, uint16_t row)
   {
     return 0;
   }
-  return s_grid[row][col];
+  return ogm_combined(col, row);
 }
 
 const int8_t *ogm_row(uint16_t row)
@@ -639,7 +777,7 @@ void ogm_get_stats(ogm_stats_t *out)
       /* Direct int8 read, no ogm_cell_state() call: at -O0 the function call +
        * bounds checks turned this 6 400-cell walk into ~25 ms, which stretched
        * the 50 ms tasks and produced false SAFE stale events on the board. */
-      int32_t v = (int32_t)s_grid[r][c];
+      int32_t v = (int32_t)ogm_combined(c, r);
 
       if (v >= OGM_OCC_LOGODDS)
       {

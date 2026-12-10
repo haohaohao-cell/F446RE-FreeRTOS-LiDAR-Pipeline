@@ -46,6 +46,10 @@ extern I2C_HandleTypeDef hi2c1;
 /* Consecutive failed transactions that trigger a bus recovery. */
 #define I2C_BUS_RECOVER_AFTER     3U
 
+/* FreeRTOS runs at 1 kHz. The lock wait is part of the same read/write budget. */
+#define I2C_BUS_ASYNC_BUDGET_TICKS 5U
+#define I2C_BUS_ASYNC_LOCK_TICKS   2U
+
 typedef enum
 {
   XFER_RAW_WRITE = 0,
@@ -55,6 +59,9 @@ typedef enum
 } xfer_kind_t;
 
 static osMutexId_t      bus_mutex;
+static osSemaphoreId_t  bus_done;
+static volatile uint8_t bus_async_pending;
+static volatile int     bus_async_result;
 static i2c_bus_stats_t  bus_stats;
 static uint8_t          bus_fail_streak;
 static uint8_t          bus_initialised;
@@ -80,7 +87,7 @@ static const osMutexAttr_t bus_mutex_attr =
  *   returns -1 -> refused (no mutex created, or the lock timed out)
  * The three cases are distinct on purpose: "0" must never be confused with a
  * real CYCCNT value. */
-static int bus_lock(uint32_t *stamp)
+static int bus_lock(uint32_t *stamp, uint32_t wait_ticks)
 {
   if (stamp != NULL)
   {
@@ -101,7 +108,7 @@ static int bus_lock(uint32_t *stamp)
     return 0;
   }
 
-  if (osMutexAcquire(bus_mutex, BOARD_I2C_LOCK_TIMEOUT_MS) != osOK)
+  if (osMutexAcquire(bus_mutex, wait_ticks) != osOK)
   {
     bus_stats.lock_timeouts++;
     return -1;
@@ -199,13 +206,22 @@ static int bus_xfer(xfer_kind_t kind, uint8_t addr7, uint8_t reg,
   for (attempt = 0U; attempt < I2C_BUS_ATTEMPTS; attempt++)
   {
     uint32_t stamp = 0UL;
-    int mode = bus_lock(&stamp);
+    int mode = bus_lock(&stamp, BOARD_I2C_LOCK_TIMEOUT_MS);
 
     if (mode < 0)
     {
       /* Refused or timed out: no hardware access, no retry storm. */
       bus_stats.err++;
       return I2C_BUS_TIMEOUT;
+    }
+
+    /* A persistent BUSY also affects the OLED. Skip the polling HAL preamble
+     * when the running system already knows that the bus is occupied. */
+    if (mode == 1 && __HAL_I2C_GET_FLAG(&hi2c1, I2C_FLAG_BUSY) != RESET)
+    {
+      bus_unlock(mode, stamp);
+      result = I2C_BUS_TIMEOUT;
+      break;
     }
 
     st = bus_hal_call(kind, addr7, reg, wbuf, rbuf, len, tmo_ms);
@@ -253,6 +269,116 @@ static int bus_xfer(xfer_kind_t kind, uint8_t addr7, uint8_t reg,
   return result;
 }
 
+static void bus_async_complete(I2C_HandleTypeDef *hi2c, int result)
+{
+  if (hi2c == &hi2c1 && bus_async_pending != 0U)
+  {
+    bus_async_result = result;
+    bus_async_pending = 0U;
+    (void)osSemaphoreRelease(bus_done);
+  }
+}
+
+void HAL_I2C_MemRxCpltCallback(I2C_HandleTypeDef *hi2c)
+{
+  bus_async_complete(hi2c, I2C_BUS_OK);
+}
+
+void HAL_I2C_MemTxCpltCallback(I2C_HandleTypeDef *hi2c)
+{
+  bus_async_complete(hi2c, I2C_BUS_OK);
+}
+
+void i2c_bus_on_error(void)
+{
+  int result = ((hi2c1.ErrorCode & HAL_I2C_ERROR_AF) != 0U) ? I2C_BUS_NACK : I2C_BUS_ERR;
+  bus_async_complete(&hi2c1, result);
+}
+
+/* Disarm IRQs before resetting the peripheral, while the bus and buffer are
+ * still owned by the caller. Physical bus recovery runs separately. */
+static void bus_async_abort(void)
+{
+  HAL_NVIC_DisableIRQ(BOARD_I2C_EV_IRQn);
+  HAL_NVIC_DisableIRQ(BOARD_I2C_ER_IRQn);
+  __HAL_I2C_DISABLE_IT(&hi2c1, I2C_IT_EVT | I2C_IT_BUF | I2C_IT_ERR);
+  (void)HAL_I2C_Init(&hi2c1);
+  HAL_NVIC_ClearPendingIRQ(BOARD_I2C_EV_IRQn);
+  HAL_NVIC_ClearPendingIRQ(BOARD_I2C_ER_IRQn);
+  HAL_NVIC_EnableIRQ(BOARD_I2C_ER_IRQn);
+  HAL_NVIC_EnableIRQ(BOARD_I2C_EV_IRQn);
+}
+
+static int bus_mem_xfer_it(uint8_t addr7, uint8_t reg, uint8_t *buf,
+                           uint16_t len, uint32_t tmo_ms, xfer_kind_t kind)
+{
+  uint32_t budget = I2C_BUS_ASYNC_BUDGET_TICKS;
+  uint32_t start = osKernelGetTickCount();
+  uint32_t stamp;
+  uint32_t wait;
+  HAL_StatusTypeDef status;
+  int result = I2C_BUS_TIMEOUT;
+
+  if (bus_initialised == 0U || buf == NULL || len == 0U)
+  {
+    bus_stats.err++;
+    return I2C_BUS_ERR;
+  }
+  if (tmo_ms != 0U && tmo_ms < budget)
+  {
+    budget = tmo_ms;
+  }
+  wait = budget < I2C_BUS_ASYNC_LOCK_TICKS ? budget : I2C_BUS_ASYNC_LOCK_TICKS;
+  if (bus_lock(&stamp, wait) < 0)
+  {
+    bus_stats.err++;
+    return I2C_BUS_TIMEOUT;
+  }
+
+  if (osKernelGetTickCount() - start < budget)
+  {
+    (void)osSemaphoreAcquire(bus_done, 0U);
+    bus_async_pending = 1U;
+    if (kind == XFER_MEM_READ)
+    {
+      status = HAL_I2C_Mem_Read_IT(&hi2c1, (uint16_t)(addr7 << 1), reg,
+                                  I2C_MEMADD_SIZE_8BIT, buf, len);
+    }
+    else
+    {
+      status = HAL_I2C_Mem_Write_IT(&hi2c1, (uint16_t)(addr7 << 1), reg,
+                                   I2C_MEMADD_SIZE_8BIT, buf, len);
+    }
+
+    if (status == HAL_OK)
+    {
+      uint32_t elapsed = osKernelGetTickCount() - start;
+      wait = elapsed < budget ? budget - elapsed : 0U;
+      if (osSemaphoreAcquire(bus_done, wait) == osOK)
+      {
+        result = bus_async_result;
+      }
+      else
+      {
+        bus_async_pending = 0U;
+        bus_async_abort();
+      }
+    }
+    bus_async_pending = 0U;
+  }
+
+  bus_unlock(1, stamp);
+  if (result == I2C_BUS_OK)
+  {
+    bus_stats.ok++;
+  }
+  else
+  {
+    bus_stats.err++;
+  }
+  return result;
+}
+
 /* ========================================================================== */
 /* public API                                                                 */
 /* ========================================================================== */
@@ -274,6 +400,14 @@ int i2c_bus_init(void)
     return -2;
   }
 
+  bus_done = osSemaphoreNew(1U, 0U, NULL);
+  if (bus_done == NULL)
+  {
+    (void)osMutexDelete(bus_mutex);
+    bus_mutex = NULL;
+    return -3;
+  }
+
   bus_initialised = 1U;
   return 0;
 }
@@ -290,11 +424,19 @@ int i2c_bus_read(uint8_t addr7, uint8_t *buf, uint16_t len, uint32_t tmo_ms)
 
 int i2c_bus_mem_read(uint8_t addr7, uint8_t reg, uint8_t *buf, uint16_t len, uint32_t tmo_ms)
 {
+  if (osKernelGetState() == osKernelRunning)
+  {
+    return bus_mem_xfer_it(addr7, reg, buf, len, tmo_ms, XFER_MEM_READ);
+  }
   return bus_xfer(XFER_MEM_READ, addr7, reg, NULL, buf, len, tmo_ms);
 }
 
 int i2c_bus_mem_write(uint8_t addr7, uint8_t reg, const uint8_t *buf, uint16_t len, uint32_t tmo_ms)
 {
+  if (osKernelGetState() == osKernelRunning)
+  {
+    return bus_mem_xfer_it(addr7, reg, (uint8_t *)buf, len, tmo_ms, XFER_MEM_WRITE);
+  }
   return bus_xfer(XFER_MEM_WRITE, addr7, reg, buf, NULL, len, tmo_ms);
 }
 
@@ -315,7 +457,7 @@ int i2c_bus_recover(void)
     return I2C_BUS_ERR;
   }
 
-  mode = bus_lock(&stamp);
+  mode = bus_lock(&stamp, BOARD_I2C_LOCK_TIMEOUT_MS);
   if (mode < 0)
   {
     return I2C_BUS_TIMEOUT;

@@ -23,6 +23,7 @@
  * -----------------------------------------------------------
  *   M [<col> <row>]\n   maze run: let continuous A* plan to a CELL (maze.h);
  *                       bare "M" uses the saved exit cell
+ *   F <sc> <sr> <gc> <gr>  validate field, zero and start a new trip
  *   S\n                 stop: clear Q_Path, PWM -> 0, keep the current pose
  *   Z\n                 stop + zero the pose and drop the maze map
  *   U [0|1]\n           collision-gate bypass: toggle, or set explicitly
@@ -59,6 +60,8 @@ typedef enum
                          * y_mm = 1 means explicit, x_mm = the value)  */
   CMD_TYPE_SPEED = 6,   /* cruise speed ("V" report, "V <mm/s>" set:
                          * y_mm = 1 means set, x_mm = mm/s)            */
+  CMD_TYPE_FIELD = 7,   /* start a new trip: x=start col, y=start row,
+                         * reserved2 packs goal col/row                  */
 } cmd_type_t;
 
 /* Why CMD_TYPE_ZERO exists: the pose is relative to boot and the console key
@@ -75,7 +78,7 @@ typedef struct
   uint8_t  reserved;   /* 0; keeps x_mm 2-byte aligned                */
   int16_t  x_mm;       /* + right, command parameter                   */
   int16_t  y_mm;       /* + forward, command parameter                 */
-  uint16_t reserved2;  /* 0; pads the message to 8 bytes              */
+  uint16_t reserved2;  /* FIELD: goal_col | (goal_row << 8)            */
 } cmd_msg_t;
 
 /* The 8-byte size is an interface contract, not an accident: one Q_Cmd message

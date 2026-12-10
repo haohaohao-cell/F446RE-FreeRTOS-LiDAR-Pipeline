@@ -30,6 +30,8 @@ typedef struct
 int imu_init(void);
 int imu_recover(void (*wait_ms)(uint32_t));
 uint8_t imu_stale(void);
+/* Navigation may bridge brief IMU outages with wheel odometry. */
+uint8_t imu_nav_stop_due(void);
 uint8_t imu_ready(void);
 extern uint32_t imu_diag_status;
 extern uint32_t imu_diag_err;
@@ -45,15 +47,10 @@ void imu_start(void);
  * bus mutex is held across the transfer.
  *
  * Returns 0 on success, -1 if no IMU was detected at init, -2 on a bus error
- * (already counted; recovery is handled by i2c_bus_*). */
+ * (counted once here; persistent failures are handled by the IMU task). */
 int imu_sample_once(void);
 
 void imu_reset_heading(void);
-
-/* Interrupt-context error notification from HAL_I2C_ErrorCallback.  It only
- * counts: the synchronous API reports the failure through the return value, and
- * bus recovery must run in task context. */
-void imu_on_error(void);
 
 void imu_get(imu_sample_t *out);
 void imu_get_stats(imu_stats_t *out);

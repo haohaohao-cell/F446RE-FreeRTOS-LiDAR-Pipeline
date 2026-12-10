@@ -29,8 +29,8 @@
  * across the transfer, because an interrupt cannot own a mutex.
  *
  * Now: TIM6 releases a counting semaphore; the IMU task acquires it and calls
- * imu_sample_once(), which performs one blocking-but-bounded read through
- * i2c_bus_mem_read() (mutex held for the whole transaction) and integrates the
+ * imu_sample_once(), which waits for one interrupt-driven register read through
+ * i2c_bus_mem_read() with a shared deadline, and integrates the
  * heading in the same task context.  No HAL I2C call remains in this file's
  * interrupt path; the only ISR work left is "count the tick, release the
  * semaphore".
@@ -290,18 +290,25 @@ void imu_start(void)
   HAL_TIM_Base_Start_IT(&htim6);
 }
 
+/* TIM6 only signals the acquisition task. I2C starts in task context. */
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
+{
+  if (htim->Instance != TIM6)
+  {
+    return;
+  }
+
+  stats.ticks++;
+  if (app_rtos_imu_tick() != 0)
+  {
+    stats.skipped++;
+  }
+}
+
 void imu_reset_heading(void)
 {
   reset_heading_req = 1U;
   heading_deg = 0.0f;
-}
-
-void imu_on_error(void)
-{
-  /* Called from HAL_I2C_ErrorCallback, i.e. interrupt context.  The synchronous
-   * transfer API already reports the failure through its return value, and the
-   * bus recovery must run in task context, so all this does is count. */
-  stats.errors++;
 }
 
 /* ========================================================================== */
@@ -323,8 +330,7 @@ int imu_sample_once(void)
 
   if (imu_rd(IMU_ACCEL_XOUT, raw, 14U) != 0)
   {
-    /* i2c_bus_* already counted the error and triggers bus recovery after
-     * repeated real failures.  Nothing to repair here. */
+    /* Count once per sample. The task handles persistent failures after stop. */
     stats.errors++;
     /* Recovery requires consecutive good samples. An already confirmed
      * stream can ride out a transient read failure within its age budget. */
@@ -410,9 +416,19 @@ uint8_t imu_ready(void)
           (uint32_t)(HAL_GetTick() - last_ms) < IMU_STALE_MS) ? 1U : 0U;
 }
 
+static uint8_t imu_sample_expired(uint32_t timeout_ms)
+{
+  return (stats.samples == 0U || (uint32_t)(HAL_GetTick() - last_ms) >= timeout_ms) ? 1U : 0U;
+}
+
 uint8_t imu_stale(void)
 {
-  return (stats.samples == 0U || (uint32_t)(HAL_GetTick() - last_ms) >= IMU_STALE_MS) ? 1U : 0U;
+  return imu_sample_expired(IMU_STALE_MS);
+}
+
+uint8_t imu_nav_stop_due(void)
+{
+  return imu_sample_expired(150U);
 }
 
 void imu_get(imu_sample_t *out)

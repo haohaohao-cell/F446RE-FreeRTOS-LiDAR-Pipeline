@@ -88,13 +88,6 @@
 #define OGM_OCC_LOGODDS          13     /* p >= 0.65  (0.619 rounds up)       */
 #define OGM_FREE_LOGODDS       (-13)    /* p <= 0.35                          */
 
-/* A return closer than this is the robot's own bracket, screws and ribbon
- * cable, not the world: the same measured 150 mm the collision gate uses
- * (maze.h MAZE_SELF_RANGE_MM).  Such a ray is dropped entirely - it must not
- * paint an occupied cell around the robot, and it must not paint free space
- * either, because the ray never left the body. */
-#define OGM_SELF_RANGE_MM      150
-
 /* Cap the work for a valid return. A farther measured hit contributes free
  * evidence up to the capped endpoint margin. */
 #define OGM_MAX_RANGE_MM       4000
@@ -137,7 +130,7 @@ typedef struct
   uint32_t updates;       /* ogm_update() calls that integrated anything     */
   uint32_t rays;          /* rays integrated, summed over all updates        */
   uint32_t skipped_stale; /* rays dropped for age                            */
-  uint32_t skipped_self;  /* rays dropped for OGM_SELF_RANGE_MM              */
+  uint32_t skipped_self;  /* rays dropped below SCAN_MIN_RANGE_MM              */
   uint32_t skipped_invalid;/* rays dropped for a bad distance / no window    */
   uint32_t occupied;      /* cells at OGM_OCCUPIED right now                 */
   uint32_t free;          /* cells at OGM_FREE right now                     */
@@ -170,6 +163,8 @@ int ogm_begin(const ogm_config_t *cfg);
  * maze_forget_map(): 'Z', console 'c', power-up, or a field reconfiguration.
  * The window stays configured, the cells go back to OGM_UNKNOWN. */
 void ogm_forget(void);
+uint16_t ogm_clear_near_segment(float x0_mm, float y0_mm, float x1_mm,
+                                float y1_mm, float radius_mm);
 /* Single-writer snapshot: export in the lidar task, restore with stream off. */
 typedef struct {
   ogm_config_t cfg;
@@ -215,6 +210,17 @@ void ogm_update(const pose_t *pose, const uint16_t *dist_mm,
 void ogm_update_sliced(const pose_t *pose, const uint16_t *dist_mm,
                        const uint32_t *age_ms, const uint8_t *has_return,
                        uint32_t now_ms, uint8_t slice, uint8_t slices);
+void ogm_update_sliced_filtered(const pose_t *pose, const uint16_t *dist_mm,
+                                const uint32_t *age_ms, const uint8_t *has_return,
+                                uint32_t now_ms, uint8_t slice, uint8_t slices,
+                                const uint8_t *skip_return);
+
+void ogm_update_sliced_owned(const pose_t *pose, const uint16_t *dist_mm,
+                             const uint32_t *age_ms, const uint8_t *has_return,
+                             uint32_t now_ms, uint8_t slice, uint8_t slices,
+                             const uint16_t *owners);
+void ogm_retire_wall_hits(uint16_t owner);
+void ogm_note_wall_update(void);
 
 /* Caller-measured cost of the last update (DWT on the board), for the 1 Hz
  * line.  Kept out of ogm_update() so the module stays free of cycle counters. */

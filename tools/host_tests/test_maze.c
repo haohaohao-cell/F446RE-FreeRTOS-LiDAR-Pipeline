@@ -86,6 +86,179 @@ static void test_motion(void)
   check(w < -29.9f, "the other differential direction gives the other sign");
 }
 
+static void wall_scan(const pose_t *p, float wall_x, float ymin, float ymax)
+{
+  fill_scan(0U, 0U, 0U);
+  for (unsigned b = 0; b < LIDAR_GUARD_BINS; b++)
+  {
+    float a = (p->heading_deg - b) * 0.01745329252f;
+    float range = (wall_x - p->x_mm) / cosf(a);
+    float y = p->y_mm + range * sinf(a);
+    if (range >= 150.0f && range < 4000.0f && y >= ymin && y <= ymax)
+    {
+      scan_dist[b] = (uint16_t)lroundf(range);
+      scan_ret[b] = 1U;
+    }
+  }
+}
+
+static void test_fixed_walls(void)
+{
+  maze_field_t cfg;
+  ogm_config_t oc;
+  pose_t p = make_pose(0, 1400, 110, 0, 0);
+  pose_t start = make_pose(0, 0, 90, 0, 0);
+  uint16_t turns[LIDAR_GUARD_BINS];
+  uint16_t c, r, unrelated_c, unrelated_r;
+  path_point_t path[Q_PATH_CAPACITY];
+  uint16_t count;
+  maze_cont_info_t info;
+  float x0, y0, x1, y1;
+
+  five_by_five_cfg(&cfg);
+  cfg.goal = (maze_cell_t){2, 3};
+  maze_init();
+  ogm_init();
+  check(maze_begin(&cfg) == 0 && maze_ogm_window(&oc, NULL) == 0 &&
+        ogm_begin(&oc) == 0, "fixed walls: MAZE5 (1,5) to (2,3)");
+
+  /* First pass sees a shifted return before its line qualifies for a vote.
+   * The wall ends on both sides of the target's open southern approach. */
+  wall_scan(&p, 401, 1100, 1700);
+  memset(turns, 0, sizeof(turns));
+  p.stamp_ms = 1000U;
+  maze_wall_map_scan(&p, scan_dist, scan_age, scan_ret, turns, 0U, 1000U, 1U, 0U, 1U, 1U);
+  check(ogm_world_to_cell(401, 1400, &c, &r) && ogm_cell_state(c, r) == OGM_OCCUPIED,
+        "fixed walls: pre-confirmation shifted endpoint enters local OGM");
+  fill_scan(0, 0, 0);
+  scan_dist[90] = 2250;
+  scan_ret[90] = 1U;
+  ogm_update(&start, scan_dist, scan_age, scan_ret, 0);
+  check(ogm_world_to_cell(2250, 0, &unrelated_c, &unrelated_r) &&
+        ogm_cell_state(unrelated_c, unrelated_r) == OGM_OCCUPIED, "unrelated obstacle recorded");
+
+  for (uint16_t turn = 1; turn <= 2; turn++)
+  {
+    p.heading_deg = turn == 1 ? 110.0f : 65.0f;
+    wall_scan(&p, 350, 1054, 1746);
+    for (unsigned b = 0; b < LIDAR_GUARD_BINS; b++) { turns[b] = turn; }
+    p.stamp_ms = 1000U + turn * 100U;
+    maze_wall_map_scan(&p, scan_dist, scan_age, scan_ret, turns, turn, p.stamp_ms, 1, 0, 1, 1);
+    if (turn == 1)
+    {
+      wall_scan(&p, 350, 1054, 1746);
+      p.stamp_ms++;
+      maze_wall_map_scan(&p, scan_dist, scan_age, scan_ret, turns, turn, p.stamp_ms, 1, 0, 1, 1);
+      check(maze_wall_count() == 0U, "fixed walls: repeated DMA snapshot cannot lock");
+    }
+  }
+  check(maze_wall_count() == 1 && maze_wall_segment(0, &x0, &y0, &x1, &y1) &&
+        x0 == 350 && x1 == 350 && y0 == 1750 && y1 == 1050,
+        "fixed walls: same target-side edge after turning");
+  check(ogm_cell_state(c, r) != OGM_OCCUPIED, "fixed walls: attributable shifted obstacle retired");
+  check(ogm_cell_state(unrelated_c, unrelated_r) == OGM_OCCUPIED, "unrelated obstacle survives retirement");
+  check(maze_plan_continuous(&start, path, Q_PATH_CAPACITY, &count, &info) == MAZE_CONT_DRIVE &&
+        count && !info.goal_blocked, "fixed walls: (2,3) reachable beside the locked wall");
+
+  astar_grid_t grid;
+  astar_point_t raw[128];
+  psm_point_t smooth[PSM_MAX_POINTS];
+  astar_stats_t stats;
+  uint16_t n;
+  check(astar_grid_from_ogm(&grid) == 0, "fixed walls: planning grid ready");
+  maze_walls_apply_grid(&grid);
+  check(grid.fixed_wall_count == 1U && !psm_clear(&grid, 350, 1400, 1, 0),
+        "fixed walls: smoother rejects wall crossing");
+  check(astar_plan(&grid, 0, 0, 700, 1400, raw, 128, &n, &stats) == ASTAR_OK,
+        "fixed walls: A* reaches target centre");
+  int length = psm_build(&grid, raw, n, smooth, PSM_MAX_POINTS, NULL);
+  check(length > 1 && psm_cost(&grid, smooth, (uint16_t)length, 0, 0, 0) != PSM_COST_BLOCKED,
+        "fixed walls: full smoothed route preserves clearance");
+
+  if (length > 1)
+  {
+    int entered = 0;
+    for (int i = 1; i < length; i++)
+    {
+      if (smooth[i].x_mm >= 350 && smooth[i].x_mm <= 1050 &&
+          smooth[i].y_mm >= 1050 && smooth[i].y_mm <= 1750)
+      {
+        entered = smooth[i - 1].x_mm >= 350 || smooth[i - 1].y_mm < 1050;
+        break;
+      }
+    }
+    check(entered, "fixed walls: route enters the goal through an open side");
+  }
+  pose_t cross = make_pose(0, 1500, 0, 0, 0);
+  cross.stamp_ms = p.stamp_ms + 20U;
+  fill_scan(0, 0, 0);
+  scan_dist[0] = 900;
+  scan_ret[0] = 1U;
+  maze_wall_map_scan(&cross, scan_dist, scan_age, scan_ret, turns, 0,
+                    cross.stamp_ms, 1, 0, 1, 1);
+  check(scan_ret[0] != 1U, "fixed walls: ray beyond locked wall is discarded");
+  fill_scan(0, 0, 0);
+  p.stamp_ms += 100U;
+  maze_wall_map_scan(&p, scan_dist, scan_age, scan_ret, turns, 0, p.stamp_ms, 1, 0, 1, 0);
+  cfg.goal = cfg.start;
+  check(maze_begin(&cfg) == 0 && maze_wall_count() == 1, "fixed walls: loss and return retain lock");
+  uint8_t bits[MAZE_WALL_BITMAP_BYTES];
+  maze_walls_export(bits);
+  maze_walls_clear();
+  check(maze_wall_count() == 0, "fixed walls: origin reset clears lock");
+  check(maze_walls_restore(bits) && maze_wall_count() == 1,
+        "fixed walls: snapshot round trips independently of the OGM");
+  uint8_t raster[OGM_MAX_ROWS][(OGM_MAX_COLS + 7U) / 8U];
+  maze_walls_rasterize(raster);
+  check(ogm_world_to_cell(350, 1400, &c, &r) &&
+        (raster[r][c >> 3] & (1U << (c & 7U))),
+        "fixed walls: restored wall participates in localization");
+
+  p = make_pose(0, 1400, 0, 0, 0);
+  for (uint16_t turn = 40; turn < 43; turn++)
+  {
+    for (unsigned b = 0; b < 360U; b++) { turns[b] = turn; }
+    p.stamp_ms = 3000U + turn * 100U;
+    wall_scan(&p, 700, 1054, 1746);
+    scan_age[180] = UINT32_MAX; /* Unmeasured bearings do not invalidate the revolution. */
+    maze_wall_map_scan(&p, scan_dist, scan_age, scan_ret, turns, turn,
+                       p.stamp_ms, 1U, 0U, 1U, 1U);
+    if (turn == 40)
+    {
+      check(maze_walls_need_review() && maze_wall_count() == 1,
+            "fixed walls: first contradiction requests stationary review");
+      maze_wall_map_scan(&p, scan_dist, scan_age, scan_ret, turns, turn,
+                         p.stamp_ms, 1U, 0U, 1U, 1U);
+      check(maze_wall_count() == 1, "fixed walls: repeated turn is not new evidence");
+    }
+  }
+  check(!maze_walls_need_review() && maze_wall_count() == 0,
+        "fixed walls: independent through-wall returns remove a false lock");
+  maze_walls_clear();
+  for (uint16_t turn = 3; turn <= 7; turn++)
+  {
+    p.heading_deg = 110.0f;
+    p.w_dps = turn <= 4 ? 60.0f : 0.0f;
+    p.v_mm_s = turn >= 5 ? 50.0f : 0.0f;
+    wall_scan(&p, turn <= 4 ? 350.0f : 700.0f, 1050, 1750);
+    for (unsigned b = 0; b < LIDAR_GUARD_BINS; b++) { turns[b] = turn; }
+    p.stamp_ms += 100U;
+    maze_wall_map_scan(&p, scan_dist, scan_age, scan_ret, turns, turn, p.stamp_ms, 1, 0, 1, 1);
+  }
+  check(maze_wall_count() == 0, "fixed walls: rapid yaw and between-edge parallel returns cannot lock");
+  for (uint16_t turn = 8; turn <= 9; turn++)
+  {
+    wall_scan(&p, 350, 1054, 1746);
+    for (unsigned b = 0; b < LIDAR_GUARD_BINS; b++) { turns[b] = turn; }
+    p.stamp_ms += 100U;
+    maze_wall_map_scan(&p, scan_dist, scan_age, scan_ret, turns, turn, p.stamp_ms, 1, 0, 1, 1);
+  }
+  check(maze_wall_count() == 1, "fixed walls: qualified gentle motion can lock");
+  cfg.start.col++;
+  check(maze_begin(&cfg) == 0 && maze_wall_count() == 0 && ogm_version() == 0,
+        "fixed walls: changed configured origin clears both layers");
+}
+
 /* ------------------------------------------------------------------------- */
 /* 6. the guard mapping                                                     */
 /* ------------------------------------------------------------------------- */
@@ -93,7 +266,6 @@ static void test_guard(void)
 {
   pose_t pose = make_pose(0.0f, 0.0f, 90.0f, 0.0f, 0.0f);
   int32_t r;
-  uint32_t age = 0U;
 
   maze_init();
   check(maze_guard_armed() == 0U, "the guard is disarmed until a maze run arms it");
@@ -108,7 +280,7 @@ static void test_guard(void)
 
   fill_scan(0U, 0U, 0U);
   r = maze_guard_evaluate(&pose, 120.0f, 0.0f, scan_dist, scan_age, scan_ret, 1002U);
-  check(r == (int32_t)LIDAR_GUARD_ALLOW, "no echoes -> ALLOW (bounded free-range assumption)");
+  check(r == (int32_t)LIDAR_GUARD_STOP_COVERAGE, "no echoes leaves a gap in forward coverage");
 
   fill_scan(5000U, 1U, 500U);
   r = maze_guard_evaluate(&pose, 120.0f, 0.0f, scan_dist, scan_age, scan_ret, 1003U);
@@ -118,37 +290,18 @@ static void test_guard(void)
   r = maze_guard_evaluate(&pose, 5000.0f, 0.0f, scan_dist, scan_age, scan_ret, 1004U);
   check(r == (int32_t)LIDAR_GUARD_ERR_ARGUMENT, "a request above the speed limit is rejected");
 
-  /* ---- self-occlusion pre-filter (2026-11-28) ---------------------------
-   * The sensor sees the robot's own bracket at 81-94 mm.  Those returns are
-   * inside MAZE_BODY_RADIUS_MM, so feeding them as obstacles vetoed every
-   * motion in every direction and the car could not drive at all. */
-  fill_scan(90U, 1U, 0U);
-  r = maze_guard_evaluate(&pose, 120.0f, 0.0f, scan_dist, scan_age, scan_ret, 1005U);
-  check(r == (int32_t)LIDAR_GUARD_ALLOW,
-        "own chassis at 90 mm -> ALLOW (inside the body shell, not an obstacle)");
-
-  fill_scan(119U, 1U, 0U);
-  r = maze_guard_evaluate(&pose, 120.0f, 0.0f, scan_dist, scan_age, scan_ret, 1006U);
-  check(r == (int32_t)LIDAR_GUARD_ALLOW, "119 mm is still inside the self shell");
-
-  fill_scan(200U, 1U, 0U);
-  r = maze_guard_evaluate(&pose, 120.0f, 0.0f, scan_dist, scan_age, scan_ret, 1007U);
-  check(r == (int32_t)LIDAR_GUARD_STOP_OBSTACLE,
-        "a real 200 mm obstacle still stops the car (the filter is not a bypass)");
-
-  /* The next block below deliberately reuses the scan left in the buffers, so
-   * restore the clear one this test arrived with. */
   fill_scan(5000U, 1U, 0U);
+  scan_dist[0] = 49U;
+  r = maze_guard_evaluate(&pose, 120.0f, 0.0f, scan_dist, scan_age, scan_ret, 1005U);
+  check(r == LIDAR_GUARD_STOP_COVERAGE, "49 mm is missing, never verified clear");
+  scan_dist[0] = 50U;
+  r = maze_guard_evaluate(&pose, 120.0f, 0.0f, scan_dist, scan_age, scan_ret, 1006U);
+  check(r == LIDAR_GUARD_STOP_OBSTACLE, "50 mm is a valid obstacle hit");
+  scan_ret[0] = 0U;
+  r = maze_guard_evaluate(&pose, 120.0f, 0.0f, scan_dist, scan_age, scan_ret, 1007U);
+  check(r == LIDAR_GUARD_STOP_COVERAGE, "no echo invalidates the stored 50 mm hit");
 
-  /* The last call published nothing usable; publish an ALLOW and read it. */
-  r = maze_guard_evaluate(&pose, 120.0f, 0.0f, scan_dist, scan_age, scan_ret, 2000U);
-  check(r == (int32_t)LIDAR_GUARD_ALLOW, "clear scan -> ALLOW again");
-  r = maze_guard_last(2050U, &age);
-  check(r == (int32_t)LIDAR_GUARD_ALLOW, "the published verdict is readable");
-  check(age == 50U, "verdict age is 50 ms");
 
-  r = maze_guard_last(9000U, &age);
-  check(age == 7000U, "verdict age keeps growing (the PID task checks it)");
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1037,7 +1190,7 @@ static void test_guard_diag(void)
   maze_guard_diag(&d);
   check(d.seq == 1U, "first veto captured once");
   check(d.result == (int32_t)LIDAR_GUARD_STOP_OBSTACLE, "captured result 1");
-  check(d.beam_deg == 15, "bisection names the +15 deg bin (left of forward)");
+  check(d.beam_deg == 15, "the evaluator names the +15 deg bin (left of forward)");
   check(d.beam_mm == 200U && d.beam_age_ms == 0U, "captured bin range and age");
   check(d.req_v_mm_s == 240.0f && d.req_w_dps == -12.0f, "requested v / w recorded");
   check(d.meas_v_mm_s == 200.0f, "measured v recorded");
@@ -1048,12 +1201,12 @@ static void test_guard_diag(void)
   check(d.seq == 1U, "the same verdict repeating is not re-captured");
 
   fill_scan(5000U, 1U, 0U);
-  scan_age[90] = 500U;                                 /* guard bin 270 = -90 */
+  scan_age[0] = 500U;                                  /* forward coverage */
   r = maze_guard_evaluate(&pose, 240.0f, 0.0f, scan_dist, scan_age, scan_ret, 154U);
   check(r == (int32_t)LIDAR_GUARD_STOP_STALE, "diag: one stale bin -> STALE");
   maze_guard_diag(&d);
   check(d.seq == 2U && d.result == (int32_t)LIDAR_GUARD_STOP_STALE, "a changed reason is captured");
-  check(d.beam_deg == -90 && d.beam_age_ms == 500U, "STALE names the oldest bin (right side)");
+  check(d.beam_deg == 0 && d.beam_age_ms == 500U, "STALE names the missing forward evidence");
 
   fill_scan(5000U, 1U, 0U);
   r = maze_guard_evaluate(&pose, 5000.0f, 0.0f, scan_dist, scan_age, scan_ret, 176U);
@@ -1074,7 +1227,7 @@ static void test_guard_diag(void)
   scan_dist[90] = 400U;
   scan_dist[0] = 600U;
   scan_dist[275] = 200U;  scan_age[275] = 500U;        /* stale, closer: ignored */
-  scan_dist[265] = 120U;                               /* self-occlusion: ignored */
+  scan_dist[265] = 49U;                                /* invalid, ignored */
   maze_side_ranges(scan_dist, scan_age, scan_ret, &sd);
   check(sd.left_mm == 300U, "left wall = nearest fresh echo around +90");
   check(sd.right_mm == 400U, "right wall = nearest fresh echo around -90");
@@ -1084,9 +1237,80 @@ static void test_guard_diag(void)
   check(sd.left_mm == 0U && sd.right_mm == 0U && sd.front_mm == 0U, "no echo -> 0");
 }
 
+static void test_navigation_handoff(void)
+{
+  nav_approval_t gate = {0};
+  nav_motion_t first = { .epoch = gate.epoch, .left_rpm = 12, .right_rpm = 12 };
+  check(!nav_approval_output(&gate, 20, 150).left_rpm && !gate.denied,
+        "a pending first request does not drive or count as blocked");
+  nav_approval_publish(&gate, first, 20, 1);
+  nav_motion_t next = { .epoch = gate.epoch, .left_rpm = 20, .right_rpm = 6 };
+  check(nav_approval_output(&gate, 21, 150).right_rpm == 12,
+        "pending turn cannot apply the old approval to new RPM");
+  nav_approval_revoke(&gate);
+  nav_approval_publish(&gate, next, 25, 1);
+  check(!nav_approval_output(&gate, 25, 150).left_rpm,
+        "stop/retarget invalidates queued approvals and in-flight checks");
+  next.epoch = gate.epoch;
+  nav_approval_publish(&gate, next, 30, 1);
+  check(nav_approval_output(&gate, 31, 150).right_rpm == 6 &&
+        !nav_approval_output(&gate, 181, 150).right_rpm,
+        "new task can drive its approved pair until expiry");
+  nav_approval_publish(&gate, next, 40, 0);
+  nav_approval_publish(&gate, next, 41, 1);
+  check(gate.denied && !nav_approval_output(&gate, 41, 150).left_rpm,
+        "a denial cannot be overwritten before the controller consumes it");
+}
+
+static void test_goal_adjustment_and_short_lookahead(void)
+{
+  maze_field_t cfg;
+  ogm_config_t oc;
+  five_by_five_cfg(&cfg);
+  cfg.goal = (maze_cell_t){2, 3};
+  maze_init();
+  ogm_init();
+  check(maze_begin(&cfg) == 0 && maze_ogm_window(&oc, NULL) == 0 && ogm_begin(&oc) == 0,
+        "goal and lookahead test field");
+  ogm_note_wall_update();
+  pose_t p = make_pose(700, 1400, 0, 0, 0);
+  path_point_t pts[Q_PATH_CAPACITY];
+  uint16_t n = 0;
+  int16_t l = 0, r = 0;
+  check(maze_plan_continuous(&p, pts, Q_PATH_CAPACITY, &n, NULL) == MAZE_CONT_DRIVE && n == 1 &&
+        (pts[0].flags & PATH_FLAG_ADJUST) && !path_arrived(&p, &pts[0]),
+        "axle at goal publishes a distinct adjustment waypoint");
+  path_track_step(&p, &pts[0], &l, &r);
+  check(l < 0 && r < 0, "adjustment from goal drives both wheels backward");
+  p.x_mm = pts[0].x_mm;
+  p.v_mm_s = -10.0f;
+  check(maze_plan_continuous(&p, pts, Q_PATH_CAPACITY, &n, NULL) == MAZE_CONT_WAIT,
+        "body at goal waits for the chassis to settle");
+  p.v_mm_s = 0.0f;
+  check(maze_plan_continuous(&p, pts, Q_PATH_CAPACITY, &n, NULL) == MAZE_CONT_FINISHED,
+        "adjustment stops with the body center on the goal");
+
+  p = make_pose(-1, 0, 0, 0, 0);
+  fill_scan(0, 0, 0);
+  scan_ret[0] = 1;
+  scan_dist[0] = 205;
+  ogm_update(&p, scan_dist, scan_age, scan_ret, 1);
+  nav_motion_t long_arc = { .epoch = 1, .left_rpm = 60, .right_rpm = 85 };
+  nav_motion_t short_arc = { .epoch = 1, .left_rpm = 8, .right_rpm = 18 };
+  nav_motion_t selected = long_arc;
+  check(!maze_motion_select(&p, &selected, (nav_motion_t){0}),
+        "long turning command crosses mapped obstacle");
+  check(maze_motion_select(&p, &selected, short_arc) &&
+        selected.left_rpm == short_arc.left_rpm && selected.right_rpm == short_arc.right_rpm,
+        "short lookahead command is checked and selected");
+}
+
 int main(void)
 {
   test_motion();
+  test_navigation_handoff();
+  test_goal_adjustment_and_short_lookahead();
+  test_fixed_walls();
   test_guard();
   test_guard_diag();
   test_ogm_window();

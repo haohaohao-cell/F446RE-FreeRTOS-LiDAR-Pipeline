@@ -3,8 +3,10 @@
 #include "maze.h"
 #include "astar.h"
 #include "board_pins.h"
+#include "sensor_filter.h"
 
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* Planner hot path (observation + every 200 ms re-plan): optimised even in the
@@ -44,15 +46,21 @@ static lidar_guard_config_t s_guard_cfg;
 static lidar_guard_scan_t s_guard_scan;
 static uint8_t s_guard_cfg_ready;
 static volatile uint8_t s_guard_armed;
-static volatile uint32_t s_guard_value;
-static volatile uint32_t s_guard_stamp_ms;
 /* Veto diagnostics (maze_guard_diag): written by the LiDAR task inside
  * maze_guard_evaluate(), read by the PID task.  seq is written last. */
-static lidar_guard_scan_t s_guard_probe;          /* bisection scratch, 3.2 KB */
 static int32_t            s_guard_prev = 0;       /* last verdict (capture on change) */
 static maze_guard_diag_t  s_guard_diag[2];
 static volatile uint32_t  s_guard_diag_seq;
 
+/* 0 unknown, 1 candidate, 2 locked, >2 locked with contradictory evidence. */
+static uint8_t s_wall_state[MAZE_WALL_EDGE_LIMIT];
+static uint16_t s_wall_count;
+static volatile uint8_t s_wall_review;
+static uint32_t s_wall_scan;
+static uint8_t s_wall_scan_seen;
+static uint32_t s_wall_motion_bad_ms;
+static uint8_t s_wall_motion_bad;
+static uint16_t s_wall_beam[LIDAR_GUARD_BINS];
 
 /* ========================================================================== */
 /* small helpers                                                              */
@@ -256,6 +264,462 @@ int maze_goal_point(float *x_mm, float *y_mm)
   return 0;
 }
 
+#define MAZE_WALL_MATCH_MM 70.0f
+#define MAZE_WALL_SPAN_MM 180.0f
+#define MAZE_WALL_SCAN_MS 175U
+#define MAZE_WALL_REFUTE_MM 100.0f
+#define MAZE_WALL_REFUTE_EDGE_MM 60.0f
+#define MAZE_WALL_REFUTE_SCANS 3U
+#define MAZE_WALL_MAX_V_MM_S 85.0f
+#define MAZE_WALL_MAX_W_DPS 8.0f
+#define MAZE_WALL_NORMAL_SLOPE 0.176327f /* tan(10 degrees) */
+
+void maze_walls_clear(void)
+{
+  memset(s_wall_state, 0, sizeof(s_wall_state));
+  s_wall_count = 0U;
+  s_wall_scan_seen = 0U;
+  s_wall_motion_bad = 0U;
+  s_wall_review = 0U;
+}
+
+static uint16_t maze_vertical_total(void)
+{
+  return (uint16_t)((s_maze.cfg.cols + 1U) * s_maze.cfg.rows);
+}
+
+static uint16_t maze_wall_edge_total(void)
+{
+  return (uint16_t)(maze_vertical_total() + s_maze.cfg.cols * (s_maze.cfg.rows + 1U));
+}
+
+static void maze_wall_edge(uint16_t index, float *x0, float *y0, float *x1, float *y1)
+{
+  uint16_t vertical_count = maze_vertical_total();
+  float cell = (float)s_maze.cfg.cell_mm;
+  float east, north;
+
+  if (index < vertical_count)
+  {
+    uint16_t col = (uint16_t)(index / s_maze.cfg.rows);
+    uint16_t row = (uint16_t)(index % s_maze.cfg.rows);
+    east = ((float)col - s_maze.cfg.start.col + 0.5f) * cell;
+    north = ((float)s_maze.cfg.start.row - row - 0.5f) * cell;
+    maze_map_to_pose(east, north, x0, y0);
+    maze_map_to_pose(east, north - cell, x1, y1);
+  }
+  else
+  {
+    uint16_t offset = (uint16_t)(index - vertical_count);
+    uint16_t stride = (uint16_t)(s_maze.cfg.rows + 1U);
+    east = ((float)(offset / stride) - s_maze.cfg.start.col + 0.5f) * cell;
+    north = ((float)s_maze.cfg.start.row - (offset % stride) - 0.5f) * cell;
+    maze_map_to_pose(east, north, x0, y0);
+    maze_map_to_pose(east + cell, north, x1, y1);
+  }
+}
+
+/* Pose and LiDAR origins coincide on this chassis. These board-frame offsets
+ * allow the same projection to be used if the sensor mount changes. */
+void maze_walls_export(uint8_t bits[MAZE_WALL_BITMAP_BYTES])
+{
+  memset(bits, 0, MAZE_WALL_BITMAP_BYTES);
+  for (uint16_t e = 0; e < maze_wall_edge_total(); ++e)
+  {
+    if (s_wall_state[e] >= 2U) { bits[e >> 3] |= (uint8_t)(1U << (e & 7U)); }
+  }
+}
+
+int maze_walls_restore(const uint8_t bits[MAZE_WALL_BITMAP_BYTES])
+{
+  uint16_t count = maze_wall_edge_total();
+  for (uint16_t e = count; e < MAZE_WALL_BITMAP_BYTES * 8U; ++e)
+  {
+    if (bits[e >> 3] & (1U << (e & 7U))) { return 0; }
+  }
+  maze_walls_clear();
+  for (uint16_t e = 0; e < count; ++e)
+  {
+    if (bits[e >> 3] & (1U << (e & 7U)))
+    {
+      s_wall_state[e] = 2U;
+      s_wall_count++;
+    }
+  }
+  return 1;
+}
+
+void maze_walls_rasterize(uint8_t rows[OGM_MAX_ROWS][(OGM_MAX_COLS + 7U) / 8U])
+{
+  memset(rows, 0, OGM_MAX_ROWS * ((OGM_MAX_COLS + 7U) / 8U));
+  if (!s_maze.initialized) { return; }
+  for (uint16_t e = 0; e < maze_wall_edge_total(); ++e)
+  {
+    if (s_wall_state[e] < 2U) { continue; }
+    float x0, y0, x1, y1;
+    maze_wall_edge(e, &x0, &y0, &x1, &y1);
+    unsigned steps = (2U * s_maze.cfg.cell_mm + OGM_RES_MM - 1U) / OGM_RES_MM;
+    for (unsigned i = 0; i <= steps; ++i)
+    {
+      float t = (float)i / (float)steps;
+      uint16_t col, row;
+      if (ogm_world_to_cell(x0 + t * (x1 - x0), y0 + t * (y1 - y0), &col, &row))
+      {
+        rows[row][col >> 3] |= (uint8_t)(1U << (col & 7U));
+      }
+    }
+  }
+}
+
+uint8_t maze_walls_need_review(void) { return s_wall_review; }
+
+static void maze_scan_origin(const pose_t *pose, float *x, float *y)
+{
+  float a = pose->heading_deg * (float)MAZE_RAD_PER_DEG;
+  float c = cosf(a), s = sinf(a);
+  *x = pose->x_mm + BOARD_LIDAR_FORWARD_MM * c + BOARD_LIDAR_RIGHT_MM * s;
+  *y = pose->y_mm + BOARD_LIDAR_FORWARD_MM * s - BOARD_LIDAR_RIGHT_MM * c;
+}
+
+static uint16_t maze_edge_at(float east, float north, uint8_t vertical)
+{
+  const float cell = (float)s_maze.cfg.cell_mm;
+  float col = east / cell + s_maze.cfg.start.col - 1.0f;
+  float row = s_maze.cfg.start.row - 1.0f - north / cell;
+  int c = (int)floorf(col + (vertical ? 1.0f : 0.5f));
+  int r = (int)floorf(row + (vertical ? 0.5f : 1.0f));
+  float normal_error = vertical ? col - (c - 0.5f) : row - (r - 0.5f);
+
+  if (fabsf(normal_error) * cell > MAZE_WALL_MATCH_MM || c < 0 || r < 0 ||
+      c >= s_maze.cfg.cols + (int)vertical ||
+      r >= s_maze.cfg.rows + (int)(!vertical))
+  {
+    return 0U;
+  }
+  return (uint16_t)(1U + (vertical ? c * s_maze.cfg.rows + r :
+                     (int)maze_vertical_total() + c * ((int)s_maze.cfg.rows + 1) + r));
+}
+
+static uint8_t maze_wall_point_usable(uint16_t b, const uint16_t *dist,
+                                     const uint32_t *age, const uint8_t *returns,
+                                     const uint16_t *turns, uint16_t turn)
+{
+  return returns[b] == SCAN_RETURN && dist[b] >= SCAN_MIN_RANGE_MM &&
+         dist[b] <= OGM_MAX_RANGE_MM && age[b] <= MAZE_WALL_SCAN_MS &&
+         (turns == NULL || turns[b] == turn);
+}
+
+/* Classify contiguous observed lines once, for both votes and OGM ownership.
+ * A point near two perpendicular edges needs an unambiguous line direction.
+ * Parallel edges are >=300 mm apart and the association band is +/-70 mm. */
+static uint16_t maze_classify_walls(const pose_t *pose, const uint16_t *dist,
+                                    const uint32_t *age, const uint8_t *returns,
+                                    const uint16_t *turns, uint16_t turn,
+                                    uint16_t *owners, uint8_t vote)
+{
+  static float east[LIDAR_GUARD_BINS], north[LIDAR_GUARD_BINS];
+  static uint8_t valid[LIDAR_GUARD_BINS];
+  static uint8_t voted[(MAZE_WALL_EDGE_LIMIT + 7U) / 8U];
+  uint16_t locked = 0U;
+  float x, y;
+  maze_scan_origin(pose, &x, &y);
+  memset(voted, 0, sizeof(voted));
+  for (uint16_t b = 0; b < LIDAR_GUARD_BINS; b++)
+  {
+    valid[b] = maze_wall_point_usable(b, dist, age, returns, turns, turn);
+    owners[b] = 0U;
+    if (!valid[b]) { continue; }
+    float a = (pose->heading_deg - (float)b) * (float)MAZE_RAD_PER_DEG;
+    maze_xy_to_map(x + cosf(a) * dist[b], y + sinf(a) * dist[b], &east[b], &north[b]);
+  }
+
+  /* Use a short chord to determine local wall direction. Group only adjacent
+   * agreeing chords, and use the measured extent on each physical edge. */
+  for (uint16_t b = 2U; b + 2U < LIDAR_GUARD_BINS; b++)
+  {
+    if (!valid[b - 2U] || !valid[b - 1U] || !valid[b] ||
+        !valid[b + 1U] || !valid[b + 2U]) { continue; }
+    float de = fabsf(east[b + 2U] - east[b - 2U]);
+    float dn = fabsf(north[b + 2U] - north[b - 2U]);
+    uint8_t vertical = dn > de;
+    float along = vertical ? dn : de;
+    if (along < 12.0f || along > 320.0f ||
+        (vertical ? de : dn) > MAZE_WALL_NORMAL_SLOPE * along) { continue; }
+    if ((uint32_t)abs((int)dist[b - 2U] - (int)dist[b]) > 170U ||
+        (uint32_t)abs((int)dist[b + 2U] - (int)dist[b]) > 170U) { continue; }
+    owners[b] = maze_edge_at(east[b], north[b], vertical);
+  }
+
+  for (uint16_t first = 2U; first + 2U < LIDAR_GUARD_BINS;)
+  {
+    uint16_t end = (uint16_t)(first + 1U);
+    uint16_t owner = owners[first];
+    if (owner == 0U) { first = end; continue; }
+    while (end < LIDAR_GUARD_BINS && owners[end] == owner) { end++; }
+    uint16_t last = (uint16_t)(end - 1U);
+    float span = fmaxf(fabsf(east[last] - east[first]), fabsf(north[last] - north[first]));
+    uint16_t edge = (uint16_t)(owner - 1U);
+    if (end - first < 4 || span < fmaxf(MAZE_WALL_SPAN_MM, 0.45f * s_maze.cfg.cell_mm))
+    {
+      for (uint16_t b = first; b < end; ++b) { owners[b] = 0U; }
+    }
+    else if (vote)
+    {
+      uint8_t bit = (uint8_t)(1U << (edge & 7U));
+      if (!(voted[edge >> 3] & bit))
+      {
+        voted[edge >> 3] |= bit;
+        if (s_wall_state[edge] >= 2U)
+        {
+          s_wall_state[edge] = 2U;
+        }
+        else if (++s_wall_state[edge] == 2U)
+        {
+          s_wall_count++;
+          locked++;
+          ogm_retire_wall_hits(owner);
+        }
+      }
+    }
+    first = end;
+  }
+  return locked;
+}
+
+uint16_t maze_walls_observe(const pose_t *pose, const uint16_t *dist_mm,
+                            const uint32_t *age_ms, const uint8_t *has_return,
+                            uint32_t scan_id, uint8_t reliable)
+{
+  if (!reliable || !pose->valid || !s_maze.initialized ||
+      (s_wall_scan_seen && (int32_t)(scan_id - s_wall_scan) <= 0))
+  {
+    return 0U;
+  }
+  s_wall_scan = scan_id;
+  s_wall_scan_seen = 1U;
+  return maze_classify_walls(pose, dist_mm, age_ms, has_return, NULL, 0U, s_wall_beam, 1U);
+}
+
+uint8_t maze_wall_count(void) { return (s_wall_count > 255U) ? 255U : (uint8_t)s_wall_count; }
+
+uint8_t maze_wall_segment(uint8_t index, float *x0, float *y0, float *x1, float *y1)
+{
+  if (x0 == NULL || y0 == NULL || x1 == NULL || y1 == NULL) { return 0U; }
+  for (uint16_t e = 0U; e < maze_wall_edge_total(); e++)
+  {
+    if (s_wall_state[e] >= 2U && index-- == 0U)
+    {
+      maze_wall_edge(e, x0, y0, x1, y1);
+      return 1U;
+    }
+  }
+  return 0U;
+}
+
+/* Apply the same circular-body clearance as path smoothing. The bitmap uses
+ * an orientation-independent centre test and leaves directed motion tests
+ * to A* and the smoother. PathGen consumes a coherent locked-edge snapshot. */
+void maze_walls_apply_grid(astar_grid_t *grid)
+{
+  if (grid == NULL) { return; }
+  for (uint16_t e = 0U; e < maze_wall_edge_total(); e++)
+  {
+    if (s_wall_state[e] < 2U) { continue; }
+    float x0, y0, x1, y1;
+    maze_wall_edge(e, &x0, &y0, &x1, &y1);
+    astar_grid_add_wall(grid, x0, y0, x1, y1);
+  }
+}
+
+static uint8_t maze_ray_crosses_wall(float x, float y, float dx, float dy,
+                                     uint8_t *evidence)
+{
+  /* A 4 m ray crosses at most 15 grid lines per axis. The crossed edge is
+   * selected by its along-coordinate, without walking the full wall table. */
+  float e0, n0, e1, n1;
+  maze_xy_to_map(x, y, &e0, &n0);
+  maze_xy_to_map(x + dx, y + dy, &e1, &n1);
+  const float cell = (float)s_maze.cfg.cell_mm;
+  float range = evidence ? hypotf(dx, dy) : 0.0f;
+  for (uint8_t vertical = 0; vertical <= 1; vertical++)
+  {
+    float start = vertical ? e0 : n0;
+    float end = vertical ? e1 : n1;
+    float offset = vertical ? (0.5f - s_maze.cfg.start.col) * cell :
+                             (s_maze.cfg.start.row - s_maze.cfg.rows - 0.5f) * cell;
+    if (fabsf(end - start) < 0.01f) { continue; }
+    int lo = (int)ceilf((fminf(start, end) - offset) / cell);
+    int hi = (int)floorf((fmaxf(start, end) - offset) / cell);
+    for (int k = lo; k <= hi; k++)
+    {
+      float line = offset + k * cell;
+      float t = (line - start) / (end - start);
+      if (t <= 0.0f || t > 1.0f) { continue; }
+      float east = vertical ? line : e0 + t * (e1 - e0);
+      float north = vertical ? n0 + t * (n1 - n0) : line;
+      /* Test both incident segments when the ray crosses a maze vertex. */
+      for (int side = -1; side <= 1; side += 2)
+      {
+        uint16_t owner = maze_edge_at(east + (vertical ? 0.0f : side * 0.1f),
+                                      north + (vertical ? side * 0.1f : 0.0f), vertical);
+        if (!owner || s_wall_state[owner - 1U] < 2U) { continue; }
+        if (!evidence) { return 1U; }
+
+        float along = vertical ? north : east;
+        float center = roundf(along / cell) * cell;
+        if (fabsf(along - center) <= 0.5f * cell - MAZE_WALL_REFUTE_EDGE_MM &&
+            fabsf(end - start) >= 0.5f * range &&
+            (1.0f - t) * range >= MAZE_WALL_REFUTE_MM)
+        {
+          uint16_t edge = (uint16_t)(owner - 1U);
+          uint8_t shift = (uint8_t)(2U * (edge & 3U));
+          uint8_t *count = &evidence[edge >> 2];
+          if (((*count >> shift) & 3U) < 3U) { *count += (uint8_t)(1U << shift); }
+          break;
+        }
+
+      }
+    }
+  }
+  return 0U;
+}
+
+/* Legacy filter entry also serves the host tools. Runtime supplies classified
+ * owners and uses the identical ray/lock policy for each mapping slice. */
+uint8_t maze_walls_filter_scan(const pose_t *pose, const uint16_t *dist_mm,
+                               uint32_t scan_id, uint8_t *include)
+{
+  uint16_t removed = 0U;
+  (void)scan_id;
+  if (!s_maze.initialized || !s_wall_count) { return 0U; }
+  float x, y;
+  maze_scan_origin(pose, &x, &y);
+  for (uint16_t b = 0U; b < LIDAR_GUARD_BINS; b++)
+  {
+    if (include[b] != SCAN_RETURN) { continue; }
+    float a = (pose->heading_deg - (float)b) * (float)MAZE_RAD_PER_DEG;
+    float d = fminf(dist_mm[b], OGM_MAX_RANGE_MM);
+    if (maze_ray_crosses_wall(x, y, cosf(a) * d, sinf(a) * d, NULL))
+    {
+      include[b] = SCAN_DISCARDED;
+      removed++;
+    }
+  }
+  return (removed > 255U) ? 255U : (uint8_t)removed;
+}
+
+void maze_wall_map_scan(const pose_t *pose, const uint16_t *dist, const uint32_t *age,
+                        uint8_t *returns, const uint16_t *turns, uint16_t completed,
+                        uint32_t now, uint32_t map_start, uint8_t slice, uint8_t slices,
+                        uint8_t motion_valid)
+{
+  static uint16_t previous_turn;
+  static uint16_t owners[LIDAR_GUARD_BINS];
+  uint16_t changed = 0U;
+  uint8_t fresh_pose = pose->valid && now - pose->stamp_ms <= 30U;
+  uint8_t stable = fresh_pose && motion_valid && pose->heading_src == 0U &&
+                   fabsf(pose->v_mm_s) <= MAZE_WALL_MAX_V_MM_S &&
+                   fabsf(pose->w_dps) <= MAZE_WALL_MAX_W_DPS;
+
+  if (!stable)
+  {
+    s_wall_motion_bad = 1U;
+    s_wall_motion_bad_ms = now;
+  }
+  if (!fresh_pose || !s_maze.initialized || pose->heading_src != 0U) { return; }
+  if (completed && (!s_wall_scan_seen || completed != previous_turn))
+  {
+    previous_turn = completed;
+    s_wall_scan_seen = 1U;
+    /* Exclude all packets that predate the active frame, including a scan
+     * straddling the start of this run. Runtime calls once per new DMA block. */
+    uint8_t fresh_turn = stable &&
+                         (!s_wall_motion_bad || now - s_wall_motion_bad_ms > MAZE_WALL_SCAN_MS);
+    uint16_t count = 0U;
+    for (uint16_t b = 0; b < LIDAR_GUARD_BINS; b++)
+    {
+      if (turns[b] != completed) { continue; }
+      count++;
+      if (returns[b] != SCAN_RETURN || dist[b] < SCAN_MIN_RANGE_MM) { continue; }
+      if (age[b] > MAZE_WALL_SCAN_MS || (int32_t)(now - age[b] - map_start) < 0)
+      {
+        fresh_turn = 0U;
+      }
+    }
+    if (fresh_turn && count >= 160U)
+    {
+      changed = maze_classify_walls(pose, dist, age, returns, turns, completed, s_wall_beam, 1U);
+      if (s_wall_count)
+      {
+        static uint8_t evidence[(MAZE_WALL_EDGE_LIMIT + 3U) / 4U];
+        float x, y;
+        maze_scan_origin(pose, &x, &y);
+        memset(evidence, 0, sizeof(evidence));
+        for (uint16_t b = 0; b < LIDAR_GUARD_BINS; ++b)
+        {
+          if (!maze_wall_point_usable(b, dist, age, returns, turns, completed)) { continue; }
+          float a = (pose->heading_deg - (float)b) * (float)MAZE_RAD_PER_DEG;
+          (void)maze_ray_crosses_wall(x, y, cosf(a) * dist[b], sinf(a) * dist[b], evidence);
+        }
+
+        uint8_t review = 0U;
+        for (uint16_t e = 0; e < maze_wall_edge_total(); ++e)
+        {
+          if (s_wall_state[e] < 2U) { continue; }
+          uint8_t count = (uint8_t)((evidence[e >> 2] >> (2U * (e & 3U))) & 3U);
+          if (count >= 3U)
+          {
+            if (s_wall_state[e] == 2U ||
+                (fabsf(pose->v_mm_s) <= MAZE_STOPPED_MM_S &&
+                 fabsf(pose->w_dps) <= MAZE_STOPPED_DPS))
+            {
+              if (++s_wall_state[e] == 2U + MAZE_WALL_REFUTE_SCANS)
+              {
+                s_wall_state[e] = 0U;
+                s_wall_count--;
+                changed++;
+              }
+            }
+          }
+          if (s_wall_state[e] > 2U) { review = 1U; }
+        }
+        s_wall_review = review;
+      }
+
+    }
+  }
+
+  /* Per-snapshot ownership uses a fresh, reliable pose. Tentative chords in
+   * the OGM retain their owner until a complete, qualified line confirms it. */
+  if (stable && (!s_wall_motion_bad || now - s_wall_motion_bad_ms > MAZE_WALL_SCAN_MS))
+  {
+    (void)maze_classify_walls(pose, dist, age, returns, NULL, 0U, owners, 0U);
+  }
+  else
+  {
+    memset(owners, 0, sizeof(owners));
+  }
+  for (uint16_t b = 0; b < LIDAR_GUARD_BINS; b++)
+  {
+    if (owners[b] && s_wall_state[owners[b] - 1U] >= 2U)
+    {
+      returns[b] = SCAN_DISCARDED;
+    }
+    if ((int32_t)(now - age[b] - map_start) < 0 || age[b] > OGM_STALE_MS)
+    {
+      returns[b] = SCAN_DISCARDED;
+    }
+  }
+  (void)maze_walls_filter_scan(pose, dist, now, returns);
+  float x, y;
+  maze_scan_origin(pose, &x, &y);
+  pose_t sensor_pose = *pose;
+  sensor_pose.x_mm = x;
+  sensor_pose.y_mm = y;
+  ogm_update_sliced_owned(&sensor_pose, dist, age, returns, now, slice, slices, owners);
+  if (changed) { ogm_note_wall_update(); }
+}
+
 static void maze_cont_forget(void);   /* continuous-mode section below */
 
 void maze_init(void)
@@ -266,6 +730,7 @@ void maze_init(void)
   memset(s_guard_diag, 0, sizeof(s_guard_diag));
   s_guard_diag_seq = 0U;
   s_guard_prev = (int32_t)LIDAR_GUARD_ALLOW;
+  maze_walls_clear();
 }
 
 maze_field_result_t maze_field_validate(const maze_field_t *cfg)
@@ -307,6 +772,7 @@ int maze_begin(const maze_field_t *cfg)
   if ((s_maze.initialized == 0U) || (maze_same_field(&s_maze.cfg, cfg) == 0U))
   {
     ogm_forget();
+    maze_walls_clear();
   }
   s_maze.cfg = *cfg;
   s_maze.initialized = 1U;
@@ -363,6 +829,8 @@ static psm_point_t       s_ctmp[PSM_MAX_POINTS];    /* a fresh candidate      */
 static uint16_t          s_cn;
 static uint16_t          s_cidx;
 static uint8_t           s_cvalid;
+static uint8_t s_adjusting;
+static path_point_t s_adjust_point;
 static uint8_t           s_cgoal_end;
 static float             s_cscale = 1.0f;
 static maze_cont_stats_t s_cstats;
@@ -482,6 +950,7 @@ void maze_cont_set_speed_scale(float scale)
 void maze_cont_reset(void)
 {
   s_cvalid = 0U;
+  s_adjusting = 0U;
   s_cn = 0U;
   s_cidx = 0U;
   s_cgoal_end = 0U;
@@ -572,6 +1041,8 @@ const char *maze_why_text(uint8_t why)
 {
   switch (why)
   {
+    case MAZE_WHY_WALL_REVIEW: return "wall_review";
+    case MAZE_WHY_ADJUST_BLOCKED: return "goal_adjustment_blocked";
     case MAZE_WHY_OK:             return "ok";
     case MAZE_WHY_MAP_EMPTY:      return "map_empty";
     case MAZE_WHY_POSE_INVALID:   return "pose_invalid";
@@ -678,14 +1149,18 @@ maze_cont_result_t maze_plan_continuous(const pose_t *pose, path_point_t *pts,
   }
 
   /* Arrival is measured at the body centre. */
-  if ((cell.col == s_maze.cfg.goal.col) && (cell.row == s_maze.cfg.goal.row) &&
-      (maze_at_goal_center(pose) != 0U))
+  if (maze_at_goal_center(pose) != 0U)
   {
     return maze_cont_out(info, &inf, MAZE_WHY_OK,
                          (maze_stopped(pose) != 0U) ? MAZE_CONT_FINISHED : MAZE_CONT_WAIT);
   }
 
-  if (ogm_version() == 0U)
+  if (maze_walls_need_review())
+  {
+    return maze_cont_out(info, &inf, MAZE_WHY_WALL_REVIEW, MAZE_CONT_HOLD);
+  }
+
+  if (ogm_version() == 0U && s_wall_count == 0U)
   {
     return maze_cont_out(info, &inf, MAZE_WHY_MAP_EMPTY, MAZE_CONT_NO_PATH);
   }
@@ -693,6 +1168,7 @@ maze_cont_result_t maze_plan_continuous(const pose_t *pose, path_point_t *pts,
   {
     return maze_cont_out(info, &inf, MAZE_WHY_GRID_ERROR, MAZE_CONT_ERROR);
   }
+  maze_walls_apply_grid(&s_cgrid);
   if (inf.goal_pc >= 0)
   {
     inf.goal_blocked = astar_grid_blocked(&s_cgrid, (uint16_t)inf.goal_pc, (uint16_t)inf.goal_pr);
@@ -710,18 +1186,45 @@ maze_cont_result_t maze_plan_continuous(const pose_t *pose, path_point_t *pts,
   }
   inf.start_blocked = 0U;   /* free, possibly after the local release */
 
-  /* Deadlock breaker: stopped at the end of the kept path but NOT at the goal
-   * centre (pose noise, a nudge).  Its FINAL point is already "reached", so
-   * re-sending it would never move the car; plan a fresh approach instead. */
-  if ((s_cvalid != 0U) && (s_cn > 0U) && (maze_stopped(pose) != 0U))
+  /* A short final adjustment targets the axle using the actual heading.
+   * Ordinary final waypoints keep their historical arrival radius. */
+  if (s_adjusting || (maze_stopped(pose) &&
+      hypotf(px - gx, py - gy) <= MAZE_CENTER_FORWARD_MM + PATH_ARRIVE_MM))
   {
-    float ex = (float)s_cpath[s_cn - 1U].x_mm - px;
-    float ey = (float)s_cpath[s_cn - 1U].y_mm - py;
-
-    if (((ex * ex) + (ey * ey)) <= (PATH_ARRIVE_MM * PATH_ARRIVE_MM))
+    if (!s_adjusting || path_arrived(pose, &s_adjust_point))
     {
+      float heading = pose->heading_deg * (float)MAZE_RAD_PER_DEG;
+      float ux = cosf(heading), uy = sinf(heading);
+      float tx = gx - MAZE_CENTER_FORWARD_MM * ux;
+      float ty = gy - MAZE_CENTER_FORWARD_MM * uy;
+      float distance = hypotf(tx - px, ty - py);
+      unsigned steps = (unsigned)ceilf(distance / PSM_SAMPLE_MM);
+
+      if (steps == 0U)
+      {
+        return maze_cont_out(info, &inf, MAZE_WHY_ADJUST_BLOCKED, MAZE_CONT_NO_PATH);
+      }
+      for (unsigned i = 0U; i <= steps; i++)
+      {
+        float fraction = (float)i / (float)steps;
+        if (!psm_clear(&s_cgrid, px + fraction * (tx - px), py + fraction * (ty - py), ux, uy))
+        {
+          s_adjusting = 0U;
+          return maze_cont_out(info, &inf, MAZE_WHY_ADJUST_BLOCKED, MAZE_CONT_NO_PATH);
+        }
+      }
+      s_adjust_point = (path_point_t){
+        .x_mm = (int16_t)lroundf(tx), .y_mm = (int16_t)lroundf(ty),
+        .flags = PATH_FLAG_FINAL | PATH_FLAG_ADJUST, .v_cap = path_vcap_encode(PATH_V_MIN_MM_S)
+      };
+      s_adjusting = 1U;
       s_cvalid = 0U;
+      inf.changed = 1U;
     }
+    pts[0] = s_adjust_point;
+    *n = 1U;
+    inf.ends_at_goal = 1U;
+    return maze_cont_out(info, &inf, MAZE_WHY_OK, MAZE_CONT_DRIVE);
   }
 
   /* 1. Where is the car on the path it is following, and is that path still
@@ -928,6 +1431,65 @@ void maze_motion_from_rpm(int16_t rpm_l, int16_t rpm_r,
            / BOARD_TRACK_WIDTH_MM * (float)MAZE_DEG_PER_RAD;
 }
 
+/* Check the quantized wheel command in world coordinates. Called by the
+ * LiDAR task, which owns both map layers. */
+static uint8_t maze_motion_clear(const pose_t *pose, int16_t left, int16_t right)
+{
+  if (!pose->valid || !ogm_valid()) { return 0U; }
+  float v, w;
+  maze_motion_from_rpm(left, right, &v, &w);
+  w *= (float)MAZE_RAD_PER_DEG;
+  float initial = pose->heading_deg * (float)MAZE_RAD_PER_DEG;
+  float duration = (float)MAZE_GUARD_MAX_AGE_MS / 1000.0f +
+                   fmaxf(fabsf(v) / MAZE_GUARD_BRAKE_MM_S2,
+                         fabsf(w) / (MAZE_GUARD_BRAKE_DEG_S2 * (float)MAZE_RAD_PER_DEG)) * 0.5f;
+  unsigned steps = 1U + (unsigned)(duration * (fabsf(v) + MAZE_CENTER_FORWARD_MM * fabsf(w)) / 10.0f);
+  for (unsigned i = 0U; i <= steps; ++i)
+  {
+    float t = duration * (float)i / (float)steps;
+    float heading = initial + w * t;
+    float ux = cosf(heading), uy = sinf(heading);
+    float x, y;
+    if (fabsf(w) < 0.001f)
+    {
+      x = pose->x_mm + v * t * ux;
+      y = pose->y_mm + v * t * uy;
+    }
+    else
+    {
+      x = pose->x_mm + v / w * (uy - sinf(initial));
+      y = pose->y_mm + v / w * (cosf(initial) - ux);
+    }
+    if (!psm_clear(NULL, x, y, ux, uy)) { return 0U; }
+
+    float cx = x + MAZE_CENTER_FORWARD_MM * ux;
+    float cy = y + MAZE_CENTER_FORWARD_MM * uy;
+    for (uint16_t e = 0; e < maze_wall_edge_total(); ++e)
+    {
+      if (s_wall_state[e] < 2U) { continue; }
+      float x0, y0, x1, y1;
+      maze_wall_edge(e, &x0, &y0, &x1, &y1);
+      float dx = fmaxf(fmaxf(fminf(x0, x1) - cx, cx - fmaxf(x0, x1)), 0.0f);
+      float dy = fmaxf(fmaxf(fminf(y0, y1) - cy, cy - fmaxf(y0, y1)), 0.0f);
+      if (dx * dx + dy * dy < PSM_WALL_MM * PSM_WALL_MM) { return 0U; }
+    }
+  }
+  return 1U;
+}
+
+uint8_t maze_motion_select(const pose_t *pose, nav_motion_t *candidate, nav_motion_t shorter)
+{
+  if (maze_motion_clear(pose, candidate->left_rpm, candidate->right_rpm)) { return 1U; }
+  if ((shorter.left_rpm || shorter.right_rpm) &&
+      shorter.epoch == candidate->epoch &&
+      maze_motion_clear(pose, shorter.left_rpm, shorter.right_rpm))
+  {
+    *candidate = shorter;
+    return 1U;
+  }
+  return 0U;
+}
+
 void maze_guard_arm(uint8_t on)
 {
   s_guard_armed = (on != 0U) ? 1U : 0U;
@@ -954,7 +1516,7 @@ static uint16_t maze_side_min(const uint16_t *dist_mm, const uint32_t *age_ms,
     uint32_t i = (MAZE_LIDAR_CW != 0) ? ((LIDAR_GUARD_BINS - gun) % LIDAR_GUARD_BINS) : gun;
 
     if ((has_return[i] != 0U) && (dist_mm[i] != 0U) &&
-        ((float)dist_mm[i] >= MAZE_SELF_RANGE_MM) &&
+        ((float)dist_mm[i] >= SCAN_MIN_RANGE_MM) &&
         (age_ms[i] <= (uint32_t)MAZE_GUARD_SCAN_AGE_MS) &&
         ((best == 0U) || (dist_mm[i] < best)))
     {
@@ -983,76 +1545,11 @@ void maze_side_ranges(const uint16_t *dist_mm, const uint32_t *age_ms,
   out->front_mm = maze_side_min(dist_mm, age_ms, has_return, 0, MAZE_FRONT_HALF_DEG);
 }
 
-/* Which bin made lidar_guard_evaluate() return `want`?  The component tests
- * every bin on its own (a HIT inside the envelope is OBSTACLE whatever the
- * other bins hold), so the property "this subset still gives `want`" splits
- * cleanly: keep one half of the bins, neutralise the rest (CLEAR at the
- * assumed free range, fresh), re-evaluate, recurse into the half that still
- * reproduces it.  ~9 calls, only on a capture.  Returns the guard bin or -1. */
-static int32_t maze_guard_find_bin(int32_t want, const lidar_guard_motion_t *m)
-{
-  uint32_t lo = 0U;
-  uint32_t hi = LIDAR_GUARD_BINS;
-  uint32_t i;
-
-  if (want == (int32_t)LIDAR_GUARD_STOP_STALE)
-  {
-    int32_t  oldest = -1;
-    uint32_t age = 0U;
-
-    for (i = 0U; i < LIDAR_GUARD_BINS; i++)
-    {
-      if ((s_guard_scan.age_ms[i] > s_guard_cfg.max_age_ms) &&
-          (s_guard_scan.age_ms[i] >= age))
-      {
-        age = s_guard_scan.age_ms[i];
-        oldest = (int32_t)i;
-      }
-    }
-    return oldest;
-  }
-  if ((want != (int32_t)LIDAR_GUARD_STOP_OBSTACLE) &&
-      (want != (int32_t)LIDAR_GUARD_STOP_COVERAGE))
-  {
-    return -1;   /* ERR_ARGUMENT: the motion, not a bin */
-  }
-  while ((hi - lo) > 1U)
-  {
-    uint32_t mid = lo + ((hi - lo) / 2U);
-
-    for (i = 0U; i < LIDAR_GUARD_BINS; i++)
-    {
-      if ((i >= lo) && (i < mid))
-      {
-        s_guard_probe.state[i] = s_guard_scan.state[i];
-        s_guard_probe.range_mm[i] = s_guard_scan.range_mm[i];
-        s_guard_probe.age_ms[i] = s_guard_scan.age_ms[i];
-      }
-      else
-      {
-        s_guard_probe.state[i] = (uint8_t)LIDAR_GUARD_CLEAR;
-        s_guard_probe.range_mm[i] = MAZE_NORETURN_FREE_MM;
-        s_guard_probe.age_ms[i] = 0U;
-      }
-    }
-    if ((int32_t)lidar_guard_evaluate(&s_guard_cfg, &s_guard_probe, m) == want)
-    {
-      hi = mid;
-    }
-    else
-    {
-      lo = mid;
-    }
-  }
-  return (int32_t)lo;
-}
-
-static void maze_guard_capture(int32_t result, const lidar_guard_motion_t *m,
+static void maze_guard_capture(int32_t result, int16_t bin, const lidar_guard_motion_t *m,
                                const uint16_t *dist_mm, const uint32_t *age_ms,
                                const uint8_t *has_return, uint32_t now_ms)
 {
   maze_guard_diag_t d;
-  int32_t bin = maze_guard_find_bin(result, m);
 
   (void)memset(&d, 0, sizeof(d));
   d.t_ms = now_ms;
@@ -1143,32 +1640,15 @@ int32_t maze_guard_evaluate(const pose_t *pose, float req_v_mm_s,
     uint32_t gun = (MAZE_LIDAR_CW != 0) ? ((LIDAR_GUARD_BINS - i) % LIDAR_GUARD_BINS) : i;
 
     if ((has_return[i] != 0U) && (dist_mm[i] != 0U) &&
-        ((float)dist_mm[i] >= MAZE_SELF_RANGE_MM))
+        ((float)dist_mm[i] >= SCAN_MIN_RANGE_MM))
     {
       s_guard_scan.state[gun] = (uint8_t)LIDAR_GUARD_HIT;
       s_guard_scan.range_mm[gun] = (float)dist_mm[i];
     }
     else
     {
-      /* No echo, OR an echo from inside the shell the robot already occupies.
-       *
-       * WHY THE SECOND CASE IS GROUPED WITH "NO ECHO" (2026-11-28)
-       * ---------------------------------------------------------
-       * The sensor sits inside the chassis and sees its own bracket, screws and
-       * ribbon cable at 81-94 mm.  Those returns are closer than
-       * MAZE_BODY_RADIUS_MM (100), i.e. they come from inside the volume the
-       * robot already fills, so they carry nothing a collision gate can act on:
-       * by the time something external is that close, contact has happened.
-       * Feeding them as HIT made the guard veto EVERY motion in EVERY
-       * direction, and the car could not drive at all.
-       *
-       * They are therefore handled exactly like a no-return bin - CLEAR with
-       * the assumed free range of maze.h section 3a - so the component keeps
-       * its normal behaviour for everything the robot can actually hit.  This
-       * is scan pre-processing (brief section 5a) in the ADAPTER; do not "fix"
-       * it by widening body_radius and do not edit lidar_guard. */
-      s_guard_scan.state[gun] = (uint8_t)LIDAR_GUARD_CLEAR;
-      s_guard_scan.range_mm[gun] = MAZE_NORETURN_FREE_MM;
+      s_guard_scan.state[gun] = (uint8_t)LIDAR_GUARD_MISSING;
+      s_guard_scan.range_mm[gun] = 0.0f;
       no_return++;
     }
     s_guard_scan.age_ms[gun] = age_ms[i];
@@ -1179,14 +1659,15 @@ int32_t maze_guard_evaluate(const pose_t *pose, float req_v_mm_s,
   motion.requested_linear_mm_s = req_v_mm_s;
   motion.requested_angular_deg_s = req_w_dps;
 
-  result = (int32_t)lidar_guard_evaluate(&s_guard_cfg, &s_guard_scan, &motion);
+  int16_t bin;
+  result = (int32_t)lidar_guard_evaluate_detail(&s_guard_cfg, &s_guard_scan, &motion, &bin);
 
   /* First veto of an episode, or the reason changed: record why, BEFORE the
    * verdict is published, so the PID task that acts on it finds the matching
    * snapshot.  Repeats of the same verdict every ~22 ms are not re-captured. */
   if ((result != (int32_t)LIDAR_GUARD_ALLOW) && (result != s_guard_prev))
   {
-    maze_guard_capture(result, &motion, dist_mm, age_ms, has_return, now_ms);
+    maze_guard_capture(result, bin, &motion, dist_mm, age_ms, has_return, now_ms);
   }
   s_guard_prev = result;
 
@@ -1198,32 +1679,7 @@ int32_t maze_guard_evaluate(const pose_t *pose, float req_v_mm_s,
   s_stats.no_return_bins = no_return;
   s_stats.guard_result = result;
 
-  /* Publish value first, timestamp second: a reader that sees a new timestamp
-   * sees the matching value. */
-  s_guard_value = (uint32_t)result;
-  s_guard_stamp_ms = now_ms;   /* 0 means "never" - do not publish a zero tick */
-
   return result;
-}
-
-int32_t maze_guard_last(uint32_t now_ms, uint32_t *age_ms)
-{
-  uint32_t stamp_a = s_guard_stamp_ms;
-  int32_t  value = (int32_t)s_guard_value;
-  uint32_t stamp_b = s_guard_stamp_ms;
-
-  if (stamp_a != stamp_b)
-  {
-    /* The writer got a word in between; take the pair that matches. */
-    stamp_a = stamp_b;
-    value = (int32_t)s_guard_value;
-  }
-
-  if (age_ms != NULL)
-  {
-    *age_ms = (stamp_a == 0U) ? 0xFFFFFFFFU : (now_ms - stamp_a);
-  }
-  return value;
 }
 
 void maze_note_blocked(void)

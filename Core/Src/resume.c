@@ -2,6 +2,7 @@
  * or scheduler calls. The lidar task owns the map copy. STOP only revokes the
  * permit: a preempted writer can never republish that permit. */
 #include "resume.h"
+#include "sensor_filter.h"
 #include <math.h>
 #include <string.h>
 #include <stdatomic.h>
@@ -10,7 +11,7 @@
 #define PERMIT 0x414d5231u
 #define CLAIMED 0x55534544u
 #define COMMIT 0x4d415031u
-#define FORMAT 0x00010001u
+#define FORMAT 0x00010002u
 static struct {
   _Atomic uint32_t permit, commit;
   uint32_t crc;
@@ -55,6 +56,7 @@ void resume_save(const pose_t *p, uint32_t t)
   last_save=t;
   atomic_store(&saved.commit,0);
   if (!ogm_export(&saved.im.map)) return;
+  maze_walls_export(saved.im.walls);
   saved.im.scan_ms=t;
   saved.im.pose=*p;
   saved.crc=crc32(&saved.im,sizeof(saved.im));
@@ -82,12 +84,15 @@ static offset_t rays[36][24]; /* offsets in cells, heading sampled every 10 deg 
 static int enough(const uint16_t *r)
 {
   unsigned count=0, sectors=0;
-  for (int i=0;i<24;i++) if (r[i]>=150 && r[i]<=2500) { count++; sectors |= 1u<<(i/6); }
+  for (int i=0;i<24;i++) if (r[i]>=SCAN_MIN_RANGE_MM && r[i]<=2500) { count++; sectors |= 1u<<(i/6); }
   return count>=16 && sectors==15;
 }
+static uint8_t wall_cells[OGM_MAX_ROWS][(OGM_MAX_COLS + 7U) / 8U];
+
 static int cell(const ogm_image_t *m,int x,int y)
 {
   if (x<0 || y<0 || x>=m->cfg.window.cols || y>=m->cfg.window.rows) return 0;
+  if (wall_cells[y][x >> 3] & (1U << (x & 7))) { return OGM_OCC_LOGODDS; }
   return m->cells[y][x];
 }
 static void offsets(offset_t *o,const uint16_t *r,float h,int cw)
@@ -102,7 +107,7 @@ static int score(const ogm_image_t *m,const uint16_t *r,const offset_t *o,int x,
 {
   int hits=0, free_rays=0, used=0, quadrants=0;
   if (cell(m,x,y)>OGM_FREE_LOGODDS) return 0;
-  for (int i=0;i<24;i++) if (r[i]>=150 && r[i]<=2500) {
+  for (int i=0;i<24;i++) if (r[i]>=SCAN_MIN_RANGE_MM && r[i]<=2500) {
     int dx=o[i].x,dy=o[i].y, a=x+dx,b=y+dy;
     used++;
     if (cell(m,x+dx/2,y+dy/2)<=OGM_FREE_LOGODDS) free_rays++;
@@ -115,6 +120,7 @@ static int score(const ogm_image_t *m,const uint16_t *r,const offset_t *o,int x,
 }
 int resume_locate(const resume_image_t *im,const uint16_t r[24],pose_t *out,resume_poll_t poll)
 {
+  maze_walls_rasterize(wall_cells);
   const ogm_image_t *m=&im->map;
   const ogm_window_t *w=&m->cfg.window;
   if (!enough(r)) return 0;
@@ -144,6 +150,7 @@ int resume_locate(const resume_image_t *im,const uint16_t r[24],pose_t *out,resu
 }
 int resume_confirm(const resume_image_t *im,const uint16_t r[24],const pose_t *at)
 {
+  maze_walls_rasterize(wall_cells);
   offset_t o[24];
   if (!enough(r)) return 0;
   offsets(o,r,at->heading_deg,im->map.cfg.lidar_cw);

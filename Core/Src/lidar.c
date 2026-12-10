@@ -17,8 +17,8 @@
  *
  * 解析后写进"360 格滚动图"：
  *   scan_dist[bin]        该方向最近一次测到的距离（PC 点云一直读它）
- *   scan_stamp_ms[bin]    该方向最近一次"被扫到"的时刻（不管有没有回波）
- *   scan_has_return[bin]  该方向最近一次有没有回波
+ *   scan_stamp_ms[bin]    该方向最近一次有效测距的时刻
+ *   scan_has_return[bin]  该方向最近一次采样是否有效
  * 后两个是给防撞门用的：只有"最近真的看过"的方向才可信，太旧就 STALE。
  *
  * 流看门狗：C1 掉电重连后不会自己开始扫描，必须重发 SCAN 命令(0xA5 0x20)。
@@ -46,6 +46,7 @@
  * -------------------------------------------------------------------------- */
 
 #include "lidar.h"
+#include "sensor_filter.h"
 #include "main.h"
 #include "app_rtos.h"
 #include <string.h>
@@ -64,6 +65,10 @@ static uint8_t  scan_qual[LIDAR_BINS];
  * actually measured, and did it end with an echo" has to be tracked apart. */
 static uint32_t scan_stamp_ms[LIDAR_BINS];
 static uint8_t  scan_has_return[LIDAR_BINS];
+static uint16_t scan_turn[LIDAR_BINS];
+static uint16_t turn_id, completed_turn, previous_angle;
+static uint8_t angle_valid, turn_started, block_valid;
+static uint16_t previous_block;
 static uint32_t scan_epoch_ms;   /* HAL tick of the block being parsed */
 
 /* ---- cumulative diagnostics --------------------------------------------- */
@@ -138,6 +143,9 @@ void lidar_init(void)
   memset(scan_qual, 0, sizeof(scan_qual));
   memset(scan_stamp_ms, 0, sizeof(scan_stamp_ms));   /* 0 = never seen */
   memset(scan_has_return, 0, sizeof(scan_has_return));
+  memset(scan_turn, 0, sizeof(scan_turn));
+  turn_id = completed_turn = 0U;
+  angle_valid = turn_started = block_valid = 0U;
   scan_epoch_ms = 0U;
   pend_n = 0U;
   desc_n = 0U;
@@ -169,6 +177,8 @@ void lidar_restart(void)
   pend_n = 0U;
   desc_n = 0U;
   in_scan = 0U;
+  angle_valid = turn_started = block_valid = 0U;
+  completed_turn = 0U;
   sync_wait_blocks = 0U;
   stream_lost = 1U;
   last_block_ms = HAL_GetTick();
@@ -279,21 +289,23 @@ static void decode_packet(const uint8_t *p)
     stats.invalid++;
     return;
   }
-  if (dist_q2 == 0U)
+  /* Revolution IDs follow the angular wrap in the C1 legacy stream. */
+  if (angle_valid && previous_angle >= 270U * 64U && angle_q6 < 90U * 64U)
   {
-    /* 这个方向没有回波（吸光/超量程）。地图里保留旧距离（点云要连续），
-     * 但时间戳和 has_return=0 必须更新——防撞门要靠它们判断"这一束是新的"。 */
-    /* No echo on this bearing.  The distance stays as it was (the telemetry
-     * frame and the PC viewer read a rolling map), but the timestamp and the
-     * "this bearing was looked at and saw nothing" flag are what the guard
-     * needs - see lidar_get_scan_aged(). */
+    completed_turn = turn_started ? turn_id : 0U;
+    if (++turn_id == 0U) { turn_id++; }
+    turn_started = 1U;
+  }
+  previous_angle = angle_q6;
+  angle_valid = 1U;
+  scan_turn[angle_q6 >> 6] = turn_started ? turn_id : 0U;
+
+  if ((dist_q2 >> 2) < SCAN_MIN_RANGE_MM)
+  {
+    /* Invalidate the bearing without advancing its last valid timestamp. */
     blk.no_return++;
     stats.no_return++;
-    {
-      uint16_t bin = (uint16_t)(angle_q6 >> 6);
-      scan_stamp_ms[bin] = scan_epoch_ms;
-      scan_has_return[bin] = 0U;
-    }
+    scan_has_return[angle_q6 >> 6] = SCAN_NO_ECHO;
     return;
   }
 
@@ -306,7 +318,7 @@ static void decode_packet(const uint8_t *p)
   scan_dist[bin] = mm;
   scan_qual[bin] = quality;
   scan_stamp_ms[bin] = scan_epoch_ms;
-  scan_has_return[bin] = 1U;
+  scan_has_return[bin] = SCAN_RETURN;
   touch_bin(bin);
 
   if (mm < blk.min_mm) { blk.min_mm = mm; }
@@ -423,6 +435,14 @@ void lidar_parser_process(const lidar_block_desc_t *desc_in, lidar_result_t *out
 
   if (desc_in->kind == (uint8_t)LIDAR_BLOCK_DATA)
   {
+    if (block_valid && (uint16_t)(previous_block + 1U) != desc_in->block_id)
+    {
+      pend_n = 0U;
+      angle_valid = turn_started = 0U;
+      completed_turn = 0U;
+    }
+    previous_block = desc_in->block_id;
+    block_valid = 1U;
     process_block(&lidar_dma_buf[desc_in->offset], desc_in->length);
   }
 
@@ -573,6 +593,16 @@ uint32_t lidar_get_scan_aged(uint16_t *dist_mm, uint32_t *age_ms, uint8_t *have_
     age_ms[i] = (stamp == 0U) ? 0xFFFFFFFFU : (uint32_t)(now - stamp);
   }
   return now;
+}
+
+uint16_t lidar_completed_turn(void)
+{
+  return completed_turn;
+}
+
+const uint16_t *lidar_scan_turns(void)
+{
+  return scan_turn;
 }
 
 /* Quality is a separate, optional copy: the collision guard has no use for it,

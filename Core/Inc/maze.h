@@ -10,6 +10,7 @@
 #include "path_smooth.h"
 #include "ogm.h"
 #include "lidar_guard.h"
+#include "nav_motion.h"
 
 #define MAZE_FIELD_MAX_CELLS   32U
 #define MAZE_FIELD_MIN_MM     300U
@@ -74,22 +75,7 @@ typedef enum
 /* ========================================================================== */
 /* 3. LiDAR guard policy                                                      */
 /* ========================================================================== */
-/* The guard needs a verdict for EVERY one of the 360 bins, so two policies have
- * to be settled here, not inside the module (the module refuses to guess):
- *
- * (a) A bin with no return at all.  The RPLidar C1 reports distance 0 when it
- *     got no echo - which can mean "nothing within 12 m" or "a dark, tilted or
- *     absorbing surface".  Treating that as MISSING would make the guard
- *     refuse motion in any real room, so a no-return bin is fed in as CLEAR
- *     with an ASSUMED free range.  The assumption is bounded, is visible in the
- *     'nr' counter of the 1 Hz line, and is the price of a first working
- *     version: a black chair leg inside MAZE_NORETURN_FREE_MM defeats it.
- * (b) A bin older than MAZE_GUARD_MAX_AGE_MS is STALE.  The 360-bin map is
- *     rolling, so a bin keeps its last distance; only the per-bin timestamp
- *     (lidar_get_scan_aged) makes the difference between "fresh" and "left
- *     over from two turns ago" observable.
- */
-#define MAZE_NORETURN_FREE_MM   2000.0f  /* ASSUMPTION, see (a) above          */
+/* Invalid samples leave a gap in the stopping envelope. */
 /* LiDAR handedness: 1 = the RPLidar's bin angle grows CLOCKWISE (measured
  * 2026-11-28).  One value for every consumer: guard, observer, OGM, ICP. */
 #define MAZE_LIDAR_CW_FLAG      1U
@@ -100,7 +86,7 @@ typedef enum
  *
  * WHY THE GUARD COULD NOT DRIVE THE MAZE
  * --------------------------------------
- * Self-occlusion was fixed on 11-28 (MAZE_SELF_RANGE_MM).  What stopped the
+ * What stopped the
  * guarded 12-06 run ("giving up after 12 refused legs", body still ~290 mm
  * from every wall) was the envelope itself: reaction 200 ms + scan age
  * 200 ms with a 200 mm/s^2 / 180 deg/s^2 brake turns a 70 deg/s rolling turn
@@ -197,6 +183,30 @@ int maze_ogm_window(ogm_config_t *out, uint8_t *clipped);
  * field is configured. */
 int maze_goal_point(float *x_mm, float *y_mm);
 
+/* Fixed maze-edge wall evidence. A scan id must identify one complete fresh
+ * revolution so duplicate processing cannot cast a second vote. */
+void maze_walls_clear(void);
+#define MAZE_WALL_EDGE_LIMIT (2U * MAZE_FIELD_MAX_CELLS * (MAZE_FIELD_MAX_CELLS + 1U))
+#define MAZE_WALL_BITMAP_BYTES ((MAZE_WALL_EDGE_LIMIT + 7U) / 8U)
+void maze_walls_export(uint8_t bits[MAZE_WALL_BITMAP_BYTES]);
+int maze_walls_restore(const uint8_t bits[MAZE_WALL_BITMAP_BYTES]);
+void maze_walls_rasterize(uint8_t rows[OGM_MAX_ROWS][(OGM_MAX_COLS + 7U) / 8U]);
+uint8_t maze_walls_need_review(void);
+uint8_t maze_motion_select(const pose_t *pose, nav_motion_t *candidate, nav_motion_t shorter);
+void maze_wall_map_scan(const pose_t *pose, const uint16_t *dist, const uint32_t *age,
+                        uint8_t *returns, const uint16_t *turns, uint16_t completed,
+                        uint32_t now, uint32_t map_start, uint8_t slice, uint8_t slices,
+                        uint8_t motion_valid);
+uint16_t maze_walls_observe(const pose_t *pose, const uint16_t *dist_mm,
+                            const uint32_t *age_ms, const uint8_t *has_return,
+                            uint32_t scan_id, uint8_t stationary);
+uint8_t maze_wall_count(void);
+uint8_t maze_wall_segment(uint8_t index, float *x0, float *y0,
+                          float *x1, float *y1);
+void maze_walls_apply_grid(astar_grid_t *grid);
+uint8_t maze_walls_filter_scan(const pose_t *pose, const uint16_t *dist_mm,
+                               uint32_t scan_id, uint8_t *include);
+
 void maze_stop(maze_state_t reason);
 
 /* Conversion the guard needs and path.c does not expose: the controller emits
@@ -222,10 +232,10 @@ int32_t maze_guard_evaluate(const pose_t *pose, float req_v_mm_s,
 
 /* Latest verdict + its age.  Double-reads the timestamp so a verdict cannot be
  * paired with the wrong moment (the writer stores the value first). */
-int32_t maze_guard_last(uint32_t now_ms, uint32_t *age_ms);
 
 /* Bookkeeping from the two tasks that own the events. */
 void maze_note_blocked(void);       /* PID task refused a motion          */
+void maze_get_stats(maze_stats_t *out);
 void maze_note_guard_us(uint32_t us); /* measured evaluation time          */
 
 /* ---- diagnostics for the field log (2026-12-08) ---------------------------
@@ -233,7 +243,7 @@ void maze_note_guard_us(uint32_t us); /* measured evaluation time          */
  * LiDAR centre.  Angles are the guard frame (0 = forward, counter-clockwise, so
  * +90 = left): left = 90 +/- MAZE_SIDE_HALF_DEG, right = -90 +/- the same,
  * front = 0 +/- MAZE_FRONT_HALF_DEG.  Only fresh (<= MAZE_GUARD_SCAN_AGE_MS)
- * echoes outside the self-occlusion shell (MAZE_SELF_RANGE_MM) count; 0 means
+ * valid echoes count; 0 means
  * "no echo in that sector".  Same sensor -> guard mirror as the guard itself. */
 #define MAZE_SIDE_HALF_DEG   20
 #define MAZE_FRONT_HALF_DEG  10
@@ -246,12 +256,7 @@ typedef struct
 void maze_side_ranges(const uint16_t *dist_mm, const uint32_t *age_ms,
                       const uint8_t *has_return, maze_sides_t *out);
 
-/* What the guard saw when it vetoed.  Captured inside maze_guard_evaluate() on
- * the FIRST non-ALLOW verdict and whenever the reason changes (an ALLOW in
- * between re-arms it), never on every 22 ms repeat.  For OBSTACLE / COVERAGE
- * the bin that triggered is found by re-running lidar_guard_evaluate() on
- * halves of the scan (the component returns only a code and is not modified);
- * for STALE it is the oldest bin; ERR_ARGUMENT has no bin (beam_deg = -999). */
+/* The evaluator reports the bearing responsible for a new veto. */
 typedef struct
 {
   uint32_t seq;          /* bumps on every capture; 0 = nothing yet         */
@@ -269,31 +274,6 @@ typedef struct
 void maze_guard_diag(maze_guard_diag_t *out);
 
 #define MAZE_MAX_ABANDONS  12U
-
-/* Returns closer than this are the robot itself, not the world.
- *
- * MEASURED, not derived.  tools/scan_dump.cmd on the real chassis returns
- * 81-142 mm from the robot's own bracket, screws and ribbon cable, and a
- * rotation test (car turned 62.6 deg with its position unchanged, closest
- * return stayed in the same bin) proved those returns are body-fixed.  The
- * value is the measured maximum rounded up: 150 mm.
- *
- * The first attempt used 120 (= body radius 100 + clearance 20), on the theory
- * that anything inside the body radius must be the chassis.  That theory was
- * wrong for this build: the sensor is not at the geometric centre of the
- * chassis, so its own structure extends past the nominal 100 mm radius.  With
- * 120 the gate still vetoed, because a turn-in-place inflates the envelope
- * (padding grows with yaw) to ~200 mm and caught the 140 mm returns.
- *
- * Consequence, recorded on purpose: a GENUINE external obstacle closer than
- * 150 mm is invisible to the gate.  That is tolerable only because the gate
- * decides at ~150-200 mm and stops the car before anything is that close - and
- * it is a blind zone, so it belongs in the documentation rather than in
- * someone's memory.  Raising the LiDAR above the chassis remains the clean fix
- * and removes the blind zone entirely. */
-#define MAZE_SELF_RANGE_MM  150.0f
-
-void maze_get_stats(maze_stats_t *out);
 
 /* ========================================================================== */
 /* 7. Continuous mode: A* on the OGM + smoothed path + receding horizon        */
@@ -377,7 +357,9 @@ typedef enum
   MAZE_WHY_SEARCH_NO_PATH, /* A* exhausted the grid                         */
   MAZE_WHY_PATH_REJECTED,  /* A* found one, smoothing/keep logic refused it */
   MAZE_WHY_OUTSIDE,        /* pose or goal outside the field / OGM          */
-  MAZE_WHY_GRID_ERROR      /* bad arguments or the grid could not be built  */
+  MAZE_WHY_GRID_ERROR,     /* bad arguments or the grid could not be built */
+  MAZE_WHY_WALL_REVIEW,
+  MAZE_WHY_ADJUST_BLOCKED
 } maze_why_t;
 const char *maze_why_text(uint8_t why);   /* "map_empty", "start_blocked", ... */
 

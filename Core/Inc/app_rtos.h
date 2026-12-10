@@ -49,7 +49,7 @@
  * consumed while the next is pending (jitter), but not a backlog: a third tick
  * without a sample is a real overrun and is counted as imu_skip
  * (CODING_STANDARDS 2.5). */
-#define APP_IMU_SEM_MAX       2U
+#define APP_IMU_SEM_MAX       1U
 #define APP_BT_RX_SEM_MAX     4U
 
 /* ---- task cadence -------------------------------------------------------- */

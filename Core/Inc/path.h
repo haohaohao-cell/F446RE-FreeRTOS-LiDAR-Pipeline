@@ -106,6 +106,8 @@ typedef struct
 #define PATH_FLAG_FINAL   0x01U
 /* Pass-through point of a smoothed path: lookahead arrival + pursuit law. */
 #define PATH_FLAG_PURSUIT 0x02U
+#define PATH_FLAG_ADJUST  0x04U
+#define PATH_ADJUST_TOL_MM 8.0f
 
 /* v_cap encoding: 2 mm/s per count, 1..255 = 2..510 mm/s. */
 #define PATH_VCAP_UNIT_MM_S  2.0f

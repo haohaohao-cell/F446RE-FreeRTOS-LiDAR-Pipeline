@@ -65,7 +65,7 @@
         <span class="step" data-s="stop">停稳</span>
       </div>
       <div class="task-meta">
-        <span>目标 <b id="goalcell">5,1</b> <i id="goalpend" class="pend"></i></span>
+        <span><b id="goalcell">等待小车确认任务</b> <i id="goalpend" class="pend"></i></span>
       </div>
     </section>
 
@@ -83,11 +83,6 @@
         <button class="btn" id="btn-zero" disabled>清零位姿 Z</button>
       </div>
       <div class="hint" id="taskhint">将执行：—</div>
-      <div class="seg" id="bypass-seg">
-        <span class="seg-label">防撞门</span>
-        <button class="seg-btn" id="btn-guard-on" disabled>启用</button>
-        <button class="seg-btn warn" id="btn-guard-off" disabled>旁路（UNSAFE）</button>
-      </div>
       <div class="hint" id="benchhint">台架控制关闭 · 只读遥测（停车按钮始终可用）</div>
     </section>
 
@@ -105,8 +100,6 @@
         <button class="btn sm" data-cmd="Z" title="清零位姿，同时清掉地图">Z 清零</button>
         <button class="btn sm" data-cmd="M" title="去板子里保存的出口格">M 去出口</button>
         <button class="btn sm" data-cmd="M_GOAL" id="q-goal" title="去设置卡里的终点格">M 5 1</button>
-        <button class="btn sm" data-cmd="U 0" title="启用防撞门">U 0 防撞</button>
-        <button class="btn sm warn" data-cmd="U 1" title="旁路防撞门（危险）">U 1 旁路</button>
       </div>
       <div class="hint" id="cmd-hint">输入后回车发送，↑↓ 翻历史。除 S 外都要先打开台架控制。</div>
       <ul class="cmdlist" id="cmdlist"><li class="muted">还没发过命令</li></ul>
@@ -116,8 +109,8 @@
           <tr><td>S</td><td>停车，清空路径（不清地图和位姿）</td></tr>
           <tr><td>Z</td><td>停车 + 位姿清零 + 清掉地图</td></tr>
           <tr><td>M</td><td>迷宫跑到板子里保存的出口格</td></tr>
+          <tr><td>F 起列 起行 终列 终行</td><td>确认场地内格号后清零发车</td></tr>
           <tr><td>M 列 行</td><td>迷宫跑到指定格（从 1 开始，行号向南增大），如 M 5 1；返程用 M 1 5</td></tr>
-          <tr><td>U / U 0 / U 1</td><td>切换 / 启用 / 旁路防撞门</td></tr>
           <tr><td>V / V 速度</td><td>查询 / 设置巡航速度（60..360 mm/s），如 V 180；重启回到 288</td></tr>
           <tr><td>P、?</td><td>查询（当前固件不回复）</td></tr>
         </table>
@@ -152,7 +145,7 @@
         <label>起点 <input id="sc" value="1"><input id="sr" value="5"></label>
         <label>终点 <input id="gc" value="5"><input id="gr" value="1"></label>
       </div>
-      <div class="hint">开始会清零位姿和地图。返程会保留地图并驶向设置的起点格。</div>
+      <div class="hint">开始会把起点和终点一起发给小车。返程驶向小车确认的起点并保留地图。</div>
       <div class="speedbox">
         <div class="speed-head">
           <span>巡航速度</span>

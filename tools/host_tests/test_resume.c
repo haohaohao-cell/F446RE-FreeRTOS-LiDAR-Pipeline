@@ -48,6 +48,28 @@ int main(void)
   for(int y=0;y<40;y++) memcpy(&m->cells[y][40],m->cells[y],40);
   assert(!resume_locate(&fixture,r,&match,NULL)); /* identical room, 2 m apart */
   memset(r,0,sizeof(r)); assert(!resume_locate(&fixture,r,&match,NULL));
+  maze_field_t field = { .cols = 5, .rows = 5, .cell_mm = 700,
+                         .start = {1, 5}, .goal = {4, 3}, .initial_heading = MAZE_NORTH };
+  ogm_config_t window;
+  uint8_t bits[MAZE_WALL_BITMAP_BYTES] = {1};
+  maze_init();
+  assert(!maze_begin(&field) && !maze_ogm_window(&window, NULL) && !ogm_begin(&window));
+  assert(maze_walls_restore(bits));
+  ogm_note_wall_update();
+  save();
+  maze_walls_clear();
+  resume_boot(1);
+  im = resume_claim(&cfg);
+  assert(im && !memcmp(bits, im->walls, sizeof(bits)));
+  assert(maze_walls_restore(im->walls) && maze_wall_count() == 1);
+  save();
+  ((resume_image_t *)im)->walls[0] ^= 1U;
+  resume_boot(1);
+  assert(!resume_claim(&cfg));
+  save();
+  ((resume_image_t *)im)->format = 0x00010001U;
+  resume_boot(1);
+  assert(!resume_claim(&cfg));
   puts("PASS: recovery checkpoint, map restore, global scan uniqueness, timeout and cancellation");
   return 0;
 }

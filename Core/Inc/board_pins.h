@@ -340,7 +340,7 @@ _Static_assert(BOARD_TIM_MICROS_PSC <= 65535U, "TIM5 prescaler does not fit");
 #define BOARD_PRIO_LIDAR           5U   /* USART3 + DMA1_Stream1: post Q_Lidar     */
 #define BOARD_PRIO_FAST_TICK       5U   /* TIM6: osSemaphoreRelease                */
 #define BOARD_PRIO_BT_RX           5U   /* UART5 + DMA1_Stream0: signal BT RX task */
-#define BOARD_PRIO_I2C             6U   /* I2C1 EV/ER: no RTOS call, kept below 5  */
+#define BOARD_PRIO_I2C             6U   /* I2C1 EV/ER releases the transfer semaphore */
 #define BOARD_PRIO_BT_TX_DMA       6U   /* DMA1_Stream7: no RTOS call              */
 #define BOARD_PRIO_CONSOLE         7U   /* USART2: polled only                     */
 #define BOARD_PRIO_KERNEL          15U  /* SysTick / PendSV                        */
@@ -407,5 +407,9 @@ _Static_assert((BOARD_KEY_PREV_PIN != BOARD_KEY_NEXT_PIN) &&
  *
  * NOTE: the encoder pins are PA8/PA9 (TIM1) while the IMU bus is PB8/PB9
  * (I2C1).  Same numbers, different ports - a swap here is silent and total. */
+
+/* LiDAR origin relative to the pose frame origin used by OGM. */
+#define BOARD_LIDAR_FORWARD_MM 0.0f
+#define BOARD_LIDAR_RIGHT_MM   0.0f
 
 #endif /* BOARD_PINS_H */

@@ -152,7 +152,7 @@ static void test_points(void)
   dist[6] = 0U;      /* no echo */
   age[6] = 0U;
   has[6] = 0U;
-  dist[9] = 100U;    /* own body */
+  dist[9] = 49U;     /* invalid short return */
   age[9] = 0U;
   has[9] = 1U;
   dist[12] = 5000U;  /* beyond range */

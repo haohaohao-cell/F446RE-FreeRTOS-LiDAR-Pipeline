@@ -8,7 +8,8 @@
  *
  * ACCEPTED GRAMMAR (case-insensitive letter, runs of spaces allowed)
  *     G <x_mm> <y_mm>     absolute target
- *     M [<col> <row>]     maze run to a cell (bare M = compiled default goal)
+ *     M [<col> <row>]     maze run to a cell (bare M = saved exit)
+ *     F <sc> <sr> <gc> <gr>  zero and start a run with explicit start and goal
  *     S                   stop
  *     P                   report pose
  *     ?                   help
@@ -216,6 +217,26 @@ int bt_parse_line(const char *line, cmd_msg_t *out)
       out->x_mm = (int16_t)col;
       out->y_mm = (int16_t)row;
       out->reserved2 = 0U;
+      return BT_OK;
+    }
+
+    case 'F':
+    {
+      int32_t sc, sr, gc, gr;
+      bt_skip_spaces(&p);
+      if (bt_parse_int(&p, &sc) != BT_OK || bt_is_space(*p) == 0) return BT_ERR_SYNTAX;
+      bt_skip_spaces(&p);
+      if (bt_parse_int(&p, &sr) != BT_OK || bt_is_space(*p) == 0) return BT_ERR_SYNTAX;
+      bt_skip_spaces(&p);
+      if (bt_parse_int(&p, &gc) != BT_OK || bt_is_space(*p) == 0) return BT_ERR_SYNTAX;
+      bt_skip_spaces(&p);
+      if (bt_parse_int(&p, &gr) != BT_OK || bt_at_end(p) == 0) return BT_ERR_SYNTAX;
+      if (sc < 1 || sc > BT_MAZE_MAX_CELL || sr < 1 || sr > BT_MAZE_MAX_CELL ||
+          gc < 1 || gc > BT_MAZE_MAX_CELL || gr < 1 || gr > BT_MAZE_MAX_CELL)
+        return BT_ERR_RANGE;
+      *out = (cmd_msg_t){.type = CMD_TYPE_FIELD, .x_mm = (int16_t)sc,
+                         .y_mm = (int16_t)sr,
+                         .reserved2 = (uint16_t)((uint16_t)gc | ((uint16_t)gr << 8))};
       return BT_OK;
     }
 

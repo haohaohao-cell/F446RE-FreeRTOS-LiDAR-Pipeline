@@ -16,16 +16,9 @@
  * failure", and the only way to make that structurally impossible is to not
  * hand the lock out at all.
  *
- * WHAT IS STILL OPEN (do not remove these notes)
- * ----------------------------------------------
- *  - The mutex itself is created by i2c_bus_init() and currently uses
- *    osMutexPrioInherit as CODING_STANDARDS 5.4 requires.  Until the RTOS
- *    skeleton exists (Phase C) a no-op fallback is used so the hardware layer
- *    can be brought up standalone; the fallback MUST be removed in Phase C,
- *    otherwise the mutex is silently absent.
- *  - imu.c today issues HAL_I2C_Mem_Read_IT() from the TIM6 interrupt.  That
- *    path must move to the IMU task and call i2c_bus_mem_read() instead; the
- *    async path is the reason the IMU cannot share the bus safely yet.
+ * Register transfers wait on I2C1 interrupts when the scheduler runs, holding
+ * the mutex until completion or timeout cleanup. Boot uses polling because
+ * the scheduler is not available yet.
  *
  * BUS SPEED: 100 kHz (board_pins.h section 7).  A 128-byte OLED page therefore
  * costs about 1.5 ms, which is why the display refreshes one page per 50 ms
@@ -52,7 +45,7 @@ int i2c_bus_init(void);
 #define I2C_BUS_OK       0
 #define I2C_BUS_ERR     (-1)   /* transfer failed (not a simple NACK)      */
 #define I2C_BUS_NACK    (-2)   /* address NACKed: nothing at that address  */
-#define I2C_BUS_TIMEOUT (-3)   /* mutex not obtained, transfer not run     */
+#define I2C_BUS_TIMEOUT (-3)   /* bus busy, lock or completion timed out  */
 
 /* Raw write (used by the SSD1306: control byte + payload in one transaction). */
 int i2c_bus_write(uint8_t addr7, const uint8_t *buf, uint16_t len, uint32_t tmo_ms);
@@ -71,6 +64,9 @@ int i2c_bus_mem_write(uint8_t addr7, uint8_t reg, const uint8_t *buf, uint16_t l
  * it takes ownership of the pins briefly, so it must not race a transfer.
  * Returns 0 if the bus came back. */
 int i2c_bus_recover(void);
+
+/* I2C1 error notification from HAL interrupt context. */
+void i2c_bus_on_error(void);
 
 /* ---- observability ------------------------------------------------------- */
 /* CODING_STANDARDS 7 requires these numbers in the 1 Hz line; the grader for

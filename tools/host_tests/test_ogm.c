@@ -265,19 +265,23 @@ static void test_single_ray(void)
   check(ogm_logodds(40U, 50U) == OGM_L_OCC, "discarded return leaves wall unchanged");
   check(ogm_logodds(40U, 51U) == 0, "discarded return does not free space behind wall");
 
-  /* Own body: a 100 mm return is dropped, not painted. */
+  /* A short invalid reading contributes no map evidence. */
   ogm_init();
   window_default(&cfg);
   (void)ogm_begin(&cfg);
   scan_clear(dist, age, has);
-  scan_ray(dist, age, has, 0U, 100U);
+  scan_ray(dist, age, has, 0U, 49U);
   p = pose_at(2000.0f, 2000.0f, 90.0f);
   ogm_update(&p, dist, age, has, 0U);
   ogm_get_stats(&st);
-  check(st.skipped_self == 1U, "a 100 mm return is counted as self");
-  check(st.rays == 0U, "a self return integrates nothing");
+  check(st.skipped_self == 1U, "a 49 mm return is counted as invalid");
+  check(st.rays == 0U, "an invalid short return integrates nothing");
   check(ogm_logodds(40U, 40U) == 0, "a self return does not even free the origin");
   check(ogm_logodds(40U, 42U) == 0, "a self return does not paint a fake obstacle");
+
+  scan_ray(dist, age, has, 0U, 50U);
+  ogm_update(&p, dist, age, has, 1U);
+  check(ogm_cell_state(40U, 41U) == OGM_OCCUPIED, "50 mm is integrated");
 
   /* Stale evidence is ignored. */
   ogm_init();
@@ -508,7 +512,7 @@ static void test_box_room(void)
   check(wall_cells[3] > 50, "the west wall was found");
 
   /* The centre cell and the cells around it must be free, not occupied: the
-   * robot's own footprint is inside OGM_SELF_RANGE_MM and is never painted. */
+   * first return is on the room boundary. */
   {
     uint16_t c;
     uint16_t r;
@@ -850,7 +854,7 @@ static void test_queries(void)
 
     scan_clear(dist, age, has);
     scan_ray(dist, age, has, 0U, 50U);
-    /* 50 mm is inside OGM_SELF_RANGE_MM, so use 200 mm and put the hit two
+    /* Use 200 mm and put the hit two
      * cells away. */
     dist[0] = 200U;
     ogm_update(&p, dist, age, has, 0U);

@@ -17,6 +17,7 @@
  * -------------------------------------------------------------------------- */
 
 #include "astar.h"
+#include "path_smooth.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -213,8 +214,9 @@ int astar_grid_from_ogm(astar_grid_t *g)
     }
     for (cc = 0; cc < (int32_t)w->cols; cc++)
     {
-      occ[cc] = (row[cc] >= (int8_t)OGM_OCC_LOGODDS) ? 1U : 0U;
-      if (row[cc] <= (int8_t)OGM_FREE_LOGODDS)
+      int8_t value = ogm_logodds((uint16_t)cc, r);
+      occ[cc] = value >= OGM_OCC_LOGODDS;
+      if (value <= OGM_FREE_LOGODDS)
       {
         s_free[r][(uint32_t)cc >> 5] |= (1UL << ((uint32_t)cc & 31U));
       }
@@ -433,6 +435,79 @@ static uint8_t astar_world_to_cell(const astar_grid_t *g, int32_t x_mm, int32_t 
   return 1U;
 }
 
+/* Grid edges are axis-aligned in the pose frame, so a wall's bounding
+ * rectangle has zero thickness. Use the same body radius in every caller. */
+static uint8_t astar_wall_clear(float x, float y, float x0, float y0, float x1, float y1)
+{
+  float dx = fmaxf(fmaxf(x0 - x, x - x1), 0.0f);
+  float dy = fmaxf(fmaxf(y0 - y, y - y1), 0.0f);
+  return dx * dx + dy * dy >= PSM_WALL_MM * PSM_WALL_MM;
+}
+
+uint8_t astar_fixed_clear(const astar_grid_t *g, float x, float y)
+{
+  for (uint16_t i = 0; i < g->fixed_wall_count; i++)
+  {
+    if (!astar_wall_clear(x, y, g->fixed_walls[i].x0, g->fixed_walls[i].y0,
+                          g->fixed_walls[i].x1, g->fixed_walls[i].y1)) { return 0U; }
+  }
+  return 1U;
+}
+
+void astar_grid_add_wall(astar_grid_t *g, float x0, float y0, float x1, float y1)
+{
+  float left = fminf(x0, x1), right = fmaxf(x0, x1);
+  float bottom = fminf(y0, y1), top = fmaxf(y0, y1);
+  float padding = PSM_WALL_MM + PSM_BODY_FORWARD_MM;
+  int c0 = (int)fmaxf(0.0f, floorf((left - padding - g->min_x_mm) / ASTAR_PLAN_MM));
+  int r0 = (int)fmaxf(0.0f, floorf((bottom - padding - g->min_y_mm) / ASTAR_PLAN_MM));
+  int c1 = (int)fminf(g->cols - 1, floorf((right + padding - g->min_x_mm) / ASTAR_PLAN_MM));
+  int r1 = (int)fminf(g->rows - 1, floorf((top + padding - g->min_y_mm) / ASTAR_PLAN_MM));
+  if (c0 > c1 || r0 > r1 || g->fixed_wall_count >= ASTAR_MAX_FIXED_WALLS) { return; }
+  uint16_t i = g->fixed_wall_count++;
+  g->fixed_walls[i].x0 = (int16_t)lroundf(left);
+  g->fixed_walls[i].x1 = (int16_t)lroundf(right);
+  g->fixed_walls[i].y0 = (int16_t)lroundf(bottom);
+  g->fixed_walls[i].y1 = (int16_t)lroundf(top);
+  for (int r = r0; r <= r1; r++)
+  {
+    for (int c = c0; c <= c1; c++)
+    {
+      float x = g->min_x_mm + (c + 0.5f) * ASTAR_PLAN_MM;
+      float y = g->min_y_mm + (r + 0.5f) * ASTAR_PLAN_MM;
+      if (!astar_wall_clear(x, y, left, bottom, right, top))
+      {
+        (void)astar_grid_set(g, (uint16_t)c, (uint16_t)r, 1U, 0U);
+      }
+    }
+  }
+}
+
+static uint8_t astar_fixed_step(const astar_grid_t *g, float x, float y,
+                                float nx, float ny)
+{
+  float dx = nx - x, dy = ny - y;
+  float length = sqrtf(dx * dx + dy * dy);
+  if (length > 0.0f)
+  {
+    x += PSM_BODY_FORWARD_MM * dx / length;
+    y += PSM_BODY_FORWARD_MM * dy / length;
+    nx += PSM_BODY_FORWARD_MM * dx / length;
+    ny += PSM_BODY_FORWARD_MM * dy / length;
+  }
+  for (uint16_t i = 0; i < g->fixed_wall_count; i++)
+  {
+    /* Cardinal edges have an exact swept-rectangle distance. Diagonal
+     * endpoint connectors are short, so bounding by their rectangle is safe. */
+    if (!astar_wall_clear(0.0f, 0.0f,
+                          g->fixed_walls[i].x0 - fmaxf(x, nx),
+                          g->fixed_walls[i].y0 - fmaxf(y, ny),
+                          g->fixed_walls[i].x1 - fminf(x, nx),
+                          g->fixed_walls[i].y1 - fminf(y, ny))) { return 0U; }
+  }
+  return 1U;
+}
+
 uint8_t astar_grid_relax_start(astar_grid_t *g, int32_t x_mm, int32_t y_mm)
 {
   uint16_t sc;
@@ -604,6 +679,14 @@ astar_result_t astar_plan(const astar_grid_t *g,
       if ((nb != goal_idx) && (nb != start_idx) && (astar_grid_blocked(g, (uint16_t)nc, (uint16_t)nr) != 0U))
       {
         continue;
+      }
+      if (g->fixed_wall_count)
+      {
+        float x = cur == start_idx ? start_x_mm : g->min_x_mm + (cc + 0.5f) * ASTAR_PLAN_MM;
+        float y = cur == start_idx ? start_y_mm : g->min_y_mm + (cr + 0.5f) * ASTAR_PLAN_MM;
+        float nx = nb == goal_idx ? goal_x_mm : g->min_x_mm + (nc + 0.5f) * ASTAR_PLAN_MM;
+        float ny = nb == goal_idx ? goal_y_mm : g->min_y_mm + (nr + 0.5f) * ASTAR_PLAN_MM;
+        if (!astar_fixed_step(g, x, y, nx, ny)) { continue; }
       }
       ng = (uint16_t)(s_g[cur] + ((astar_grid_unknown(g, (uint16_t)nc, (uint16_t)nr) != 0U) ?
                                   ASTAR_COST_UNKNOWN : ASTAR_COST_FREE));

@@ -18,6 +18,7 @@
  * -------------------------------------------------------------------------- */
 
 #include "icp.h"
+#include "sensor_filter.h"
 #include "angle_wrap.h"
 
 #include <math.h>
@@ -67,7 +68,7 @@ uint16_t icp_points_from_scan(const uint16_t *dist_mm, const uint32_t *age_ms,
       continue;
     }
     d = dist_mm[b];
-    if ((d < ICP_SELF_RANGE_MM) || (d >= 4000U))
+    if ((d < SCAN_MIN_RANGE_MM) || (d >= 4000U))
     {
       continue;
     }
@@ -496,7 +497,7 @@ static uint16_t icp_ref_build(const uint16_t *dist_mm, const uint32_t *age_ms,
 
     s_trk_ref[k].ok = 0U;
     if ((age_ms[b] > ICP_STALE_MS) || (has_return[b] == 0U) ||
-        (d < ICP_SELF_RANGE_MM) || (d >= 4000U))
+        (d < SCAN_MIN_RANGE_MM) || (d >= 4000U))
     {
       continue;
     }

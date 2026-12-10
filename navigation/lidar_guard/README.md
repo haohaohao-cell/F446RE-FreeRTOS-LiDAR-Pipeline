@@ -1,10 +1,6 @@
 # 独立雷达防撞判定模块
 
-> **接入状态（2026-11-26）**：已接入固件。判定由 LiDAR 任务每处理一块 DMA 数据调一次
-> （`lidar_guard_evaluate()`），只发布"结论 + 时刻"；10 ms 控制任务每拍读一次，
-> **结论过期与结论不通过一样处理：停车**。适配层是 `Core/Inc/maze.h` + `Core/Src/maze.c`
-> （喂 360 束距离/年龄、处理无回波假设），模块本身**一行未改**。
-> 门控只在迷宫模式（`M`）里打开，`G` 路径行为不变。下面的文字仍然准确描述模块自身。
+迷宫导航的 LiDAR 任务检查候选左右轮速，公布获批轮速、任务代次和判定时间。10 ms 控制任务执行获批轮速，遇到取消、过期或否决时停车。适配层将小于 50 mm 的读数和无回波标记为缺测。
 
 本目录只新增独立 C11 源码、接口和主机测试。与 `flood_nav` 也完全解耦，
 不包含现有工程头文件，不调用 HAL/RTOS，不读外设，不写电机，不创建任务，
@@ -22,7 +18,7 @@
 - 几何前壳距离 145 mm、后壳距离 55 mm。转动时圆心随车头绕原点转动，
   完整转向车体扫掠最大半径为 145 mm，另加配置的余量。
 
-## 仅两个接口
+## 接口
 
 ```c
 void lidar_guard_default_config(lidar_guard_config_t *config);
@@ -33,7 +29,9 @@ lidar_guard_result_t lidar_guard_evaluate(
     const lidar_guard_motion_t *motion);
 ```
 
-default_config 写入车体几何和可调整的工程初值。它不是硬件标定：
+若需定位触发停车的束，调用 lidar_guard_evaluate_detail() 获取方向索引。
+
+默认配置写入车体几何和可调整的工程初值。它不是硬件标定：
 
 | 字段 | 默认值 | 含义 |
 |---|---:|---|
@@ -86,9 +84,9 @@ float requested_angular_deg_s;
 |---|---|
 | `LIDAR_GUARD_ALLOW` | 本次证据及配置下，保守包络未发现障碍，可继续检查后执行 |
 | `LIDAR_GUARD_STOP_OBSTACLE` | 有障碍进入车体／制动扫掠范围，禁止指令并请求停车 |
-| `LIDAR_GUARD_STOP_COVERAGE` | 存在缺失方向、非法状态或已证实空闲的距离不够，禁止行驶 |
-| `LIDAR_GUARD_STOP_STALE` | 观测过期，禁止行驶 |
-| `LIDAR_GUARD_ERR_ARGUMENT` | 配置、速度或有效光束距离非法，包括 NaN/Inf，禁止行驶 |
+| `LIDAR_GUARD_STOP_COVERAGE` | 新扫掠范围内有缺测方向，或已验证的空闲距离不足，禁止行驶 |
+| `LIDAR_GUARD_STOP_STALE` | 新扫掠范围内的观测过期，禁止行驶 |
+| `LIDAR_GUARD_ERR_ARGUMENT` | 配置、速度、光束状态或有效距离非法，包括 NaN/Inf，禁止行驶 |
 
 **仅 ALLOW 表示通过，其余所有结果都必须拒绝运动。** 不返回限速值、不做阻塞等待，
 调用者可在后续控制周期用更低请求速度重新评估；实际未降下来的速度仍参与检查。
