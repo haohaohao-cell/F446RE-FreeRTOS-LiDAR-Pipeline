@@ -41,6 +41,7 @@ typedef struct {
     float padding;
     float extent;
     float sign;
+    float bin_padding;
 } lidar_guard_envelope_t;
 
 void lidar_guard_default_config(lidar_guard_config_t *config)
@@ -102,9 +103,9 @@ static lidar_guard_envelope_t lidar_guard_envelope(const lidar_guard_config_t *c
     e.extent = e.travel + fabsf(e.offset) + e.base_radius;
     /* Half-bin angular footprint. Includes gaps between adjacent 1-deg rays. */
     /* 再按 1° 角分辨率膨胀半格，补上相邻射线之间的缝隙。 */
-    error = e.extent * sinf(LIDAR_GUARD_RAD / 2.0f);
-    e.padding += error;
-    e.extent += error;
+    e.bin_padding = e.extent * sinf(LIDAR_GUARD_RAD / 2.0f);
+    e.padding += e.bin_padding;
+    e.extent += e.bin_padding;
     return e;
 }
 
@@ -117,9 +118,24 @@ static int lidar_guard_inside(const lidar_guard_envelope_t *e, float x, float y)
            dx*dx + y*y <= e->padding*e->padding;
 }
 
-lidar_guard_result_t lidar_guard_evaluate(const lidar_guard_config_t *config,
+static int lidar_guard_needs_bearing(const lidar_guard_envelope_t *e, float ux, float uy)
+{
+    if (e->travel == 0.0f && e->yaw == 0.0f) { return 0; }
+
+    /* Compare the newly swept area to the stationary circle using the same
+     * half-bin margin on both. Motion away from a bearing does not require
+     * data just because the envelope uses a larger angular sampling margin. */
+    float radius = e->base_radius + e->bin_padding;
+    float y = e->offset * uy;
+    float edge = e->offset * ux + sqrtf(fmaxf(0.0f, radius * radius - y * y));
+    edge += 0.01f;    /* exclude the shared boundary */
+    return lidar_guard_inside(e, edge * ux, edge * uy);
+}
+
+lidar_guard_result_t lidar_guard_evaluate_detail(const lidar_guard_config_t *config,
                                         const lidar_guard_scan_t *scan,
-                                        const lidar_guard_motion_t *motion)
+                                        const lidar_guard_motion_t *motion,
+                                               int16_t *blocking_bin)
 {
     lidar_guard_envelope_t measured;
     lidar_guard_envelope_t requested;
@@ -127,6 +143,7 @@ lidar_guard_result_t lidar_guard_evaluate(const lidar_guard_config_t *config,
     float max_v;
     float max_w;
     lidar_guard_result_t result = LIDAR_GUARD_ALLOW;
+    if (blocking_bin) { *blocking_bin = -1; }
     if (config == NULL || scan == NULL || motion == NULL ||
         !lidar_guard_config_valid(config) ||
         !isfinite(motion->measured_linear_mm_s) || !isfinite(motion->requested_linear_mm_s) ||
@@ -153,35 +170,45 @@ lidar_guard_result_t lidar_guard_evaluate(const lidar_guard_config_t *config,
     for (i = 0U; i < LIDAR_GUARD_BINS; i++) {
         float range = scan->range_mm[i];
         float angle = (float)i * LIDAR_GUARD_RAD;
-        float x;
-        float y;
-        if (scan->state[i] != (uint8_t)LIDAR_GUARD_HIT &&
-            scan->state[i] != (uint8_t)LIDAR_GUARD_CLEAR) {
-            /* 既不是 HIT 也不是 CLEAR = 没有数据。360 度必须覆盖满，
-             * 缺一束就不能放行（否则可以"从缺口钻过去"）。 */
-            if (result != LIDAR_GUARD_STOP_OBSTACLE) { result = LIDAR_GUARD_STOP_COVERAGE; }
+        float ux = cosf(angle), uy = sinf(angle);
+        float x, y;
+        uint8_t missing = scan->state[i] == LIDAR_GUARD_MISSING;
+        if (!missing && scan->state[i] != LIDAR_GUARD_HIT &&
+            scan->state[i] != LIDAR_GUARD_CLEAR) {
+            return LIDAR_GUARD_ERR_ARGUMENT;
+        }
+        if (missing || scan->age_ms[i] > config->max_age_ms) {
+            if ((missing || result == LIDAR_GUARD_ALLOW) &&
+                (lidar_guard_needs_bearing(&measured, ux, uy) ||
+                 lidar_guard_needs_bearing(&requested, ux, uy))) {
+                result = missing ? LIDAR_GUARD_STOP_COVERAGE : LIDAR_GUARD_STOP_STALE;
+                if (blocking_bin) { *blocking_bin = (int16_t)i; }
+            }
             continue;
         }
         if (!isfinite(range) || range <= 0.0f || range > 1000000.0f) {
             return LIDAR_GUARD_ERR_ARGUMENT;
         }
-        if (scan->age_ms[i] > config->max_age_ms) {
-            /* 数据太旧：不能当作"前方安全"。 */
-            if (result == LIDAR_GUARD_ALLOW) { result = LIDAR_GUARD_STOP_STALE; }
-            continue;
-        }
-        /* 把极坐标的 (距离, 角度) 换成车体坐标 (x 前, y 左)，判断落没落在包络里。 */
-        x = range * cosf(angle);
-        y = range * sinf(angle);
+        x = range * ux;
+        y = range * uy;
         if (lidar_guard_inside(&measured, x, y) || lidar_guard_inside(&requested, x, y)) {
             if (scan->state[i] == (uint8_t)LIDAR_GUARD_HIT) {
-                result = LIDAR_GUARD_STOP_OBSTACLE;
+                if (blocking_bin) { *blocking_bin = (int16_t)i; }
+                return LIDAR_GUARD_STOP_OBSTACLE;
             } else if (result != LIDAR_GUARD_STOP_OBSTACLE) {
                 /* 这一束"确认是空的"却落在包络里，说明这个方向没被扫到，
                  * 同样不能放行。 */
                 result = LIDAR_GUARD_STOP_COVERAGE;
+                if (blocking_bin) { *blocking_bin = (int16_t)i; }
             }
         }
     }
     return result;
+}
+
+lidar_guard_result_t lidar_guard_evaluate(const lidar_guard_config_t *config,
+                                        const lidar_guard_scan_t *scan,
+                                        const lidar_guard_motion_t *motion)
+{
+    return lidar_guard_evaluate_detail(config, scan, motion, NULL);
 }

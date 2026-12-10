@@ -339,7 +339,8 @@ uint8_t path_arrived(const pose_t *pose, const path_point_t *wp)
     return 0U;
   }
 
-  return (d <= PATH_ARRIVE_MM) ? 1U : 0U;
+  float tolerance = (wp->flags & PATH_FLAG_ADJUST) ? PATH_ADJUST_TOL_MM : PATH_ARRIVE_MM;
+  return (d <= tolerance) ? 1U : 0U;
 }
 
 uint8_t path_is_final(const path_point_t *wp)
@@ -408,6 +409,12 @@ static void path_law(const pose_t *pose, const path_point_t *wp,
   /* 第二步：航向误差，必须 wrap 到 ±180°。否则从 179° 转向 -179° 会被算成
    * 358° 的误差，车会先原地转一整圈——这是角度控制最经典的坑。 */
   err_deg = wrap180(bearing_deg - pose->heading_deg);
+  float direction = 1.0f;
+  if ((wp->flags & PATH_FLAG_ADJUST) && path_abs(err_deg) > 90.0f)
+  {
+    err_deg = wrap180(err_deg + 180.0f);
+    direction = -1.0f;
+  }
   err_rad = err_deg * PATH_RAD_PER_DEG;
 
   /* Speed cap: the waypoint's own cap, then braking into a FINAL point so the
@@ -419,7 +426,7 @@ static void path_law(const pose_t *pose, const path_point_t *wp,
   }
   if (path_is_final(wp) != 0U)
   {
-    float room = d - PATH_ARRIVE_MM;
+    float room = d - ((wp->flags & PATH_FLAG_ADJUST) ? PATH_ADJUST_TOL_MM : PATH_ARRIVE_MM);
     float brake = path_sqrt(2.0f * PATH_DECEL_MM_S2 * ((room > 0.0f) ? room : 0.0f));
 
     if (brake < cap)
@@ -501,7 +508,7 @@ static void path_law(const pose_t *pose, const path_point_t *wp,
     }
   }
 
-  *v_out = v_mm_s;
+  *v_out = direction * v_mm_s;
   *w_out = w_dps;
 }
 
@@ -594,10 +601,11 @@ void path_track_step_rate(path_tracker_t *t, const pose_t *pose,
   }
 
   /* Ramp up only; braking passes straight through. */
-  v_lim = t->v_prev_mm_s + (PATH_ACCEL_MM_S2 * PATH_DT_S);
-  if ((v_mm_s > v_lim) && (v_mm_s > 0.0f))
+  float sign = v_mm_s < 0.0f ? -1.0f : 1.0f;
+  v_lim = fmaxf(0.0f, sign * t->v_prev_mm_s) + (PATH_ACCEL_MM_S2 * PATH_DT_S);
+  if (fabsf(v_mm_s) > v_lim)
   {
-    float s = (v_lim > 0.0f) ? (v_lim / v_mm_s) : 0.0f;
+    float s = v_lim / fabsf(v_mm_s);
 
     /* A pursuit arc keeps its curvature; a plain-law turn keeps at least the
      * yaw it would have had standing still, so a ramp never delays a turn. */
@@ -605,7 +613,7 @@ void path_track_step_rate(path_tracker_t *t, const pose_t *pose,
     {
       w_dps *= s;
     }
-    v_mm_s = v_lim;
+    v_mm_s = sign * v_lim;
   }
   t->v_prev_mm_s = v_mm_s;
   path_wheels(v_mm_s, w_dps, rpm_left, rpm_right);

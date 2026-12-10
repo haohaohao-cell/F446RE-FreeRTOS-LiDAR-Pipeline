@@ -113,12 +113,17 @@ static void test_evidence_and_errors(void)
     CHECK(lidar_guard_evaluate(&config, NULL, &motion) == LIDAR_GUARD_ERR_ARGUMENT);
     CHECK(lidar_guard_evaluate(&config, &scan, NULL) == LIDAR_GUARD_ERR_ARGUMENT);
     lidar_guard_default_config(NULL);
+    motion.requested_linear_mm_s = 120.0f;
     for (i = 0U; i < LIDAR_GUARD_BINS; i++) {
         scan.state[i] = (uint8_t)LIDAR_GUARD_MISSING;
-        CHECK(lidar_guard_evaluate(&config, &scan, &motion) == LIDAR_GUARD_STOP_COVERAGE);
+        lidar_guard_result_t coverage = lidar_guard_evaluate(&config, &scan, &motion);
+        CHECK(coverage == LIDAR_GUARD_ALLOW || coverage == LIDAR_GUARD_STOP_COVERAGE);
+        if (i == 0U) { CHECK(coverage == LIDAR_GUARD_STOP_COVERAGE); }
+        if (i == 180U) { CHECK(coverage == LIDAR_GUARD_ALLOW); }
         scan.state[i] = (uint8_t)LIDAR_GUARD_CLEAR;
         scan.age_ms[i] = 2U;
-        CHECK(lidar_guard_evaluate(&config, &scan, &motion) == LIDAR_GUARD_STOP_STALE);
+        CHECK(lidar_guard_evaluate(&config, &scan, &motion) ==
+              (coverage == LIDAR_GUARD_ALLOW ? LIDAR_GUARD_ALLOW : LIDAR_GUARD_STOP_STALE));
         scan.age_ms[i] = 1U;
         CHECK(lidar_guard_evaluate(&config, &scan, &motion) == LIDAR_GUARD_ALLOW);
         scan.age_ms[i] = 0U;

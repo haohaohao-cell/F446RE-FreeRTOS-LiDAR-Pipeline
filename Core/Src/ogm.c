@@ -401,7 +401,7 @@ static void ogm_update_range(const pose_t *pose, const uint16_t *dist_mm,
       }
       continue;
     }
-    if (dist_mm[b] < OGM_SELF_RANGE_MM)
+    if (dist_mm[b] < SCAN_MIN_RANGE_MM)
     {
       s_stats.skipped_self++;
       continue;

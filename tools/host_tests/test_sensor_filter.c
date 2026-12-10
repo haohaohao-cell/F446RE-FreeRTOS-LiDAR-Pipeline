@@ -108,22 +108,22 @@ static void test_holes(void)
 static void test_gates(void)
 {
   clean_scan(1000U);
-  dist[10] = 100U;      /* own body */
+  dist[10] = 49U;       /* invalid short return */
   dist[20] = 13000U;    /* beyond the C1 */
   qual[30] = 0U;        /* a distance with no signal */
   age[40] = SCAN_FILTER_STALE_MS + 1U;   /* stale */
   has[60] = 0U;
   dist[60] = 0U;        /* no echo */
-  dist[70] = 100U;      /* own body, neighbours disagree -> cannot be filled */
+  dist[70] = 49U;       /* invalid short return */
   dist[69] = 500U;
   dist[71] = 3000U;
 
   scan_filter_apply(dist, age, has, qual, out_dist, out_has, &st);
-  check(st.gated_range == 3U, "self and beyond-range returns are gated");
+  check(st.gated_range == 3U, "short and beyond-range returns are gated");
   check(st.gated_quality == 1U, "quality 0 is gated");
   check(st.stale == 1U, "stale bins are gated");
   check(st.no_return == 1U, "no-return bins are counted, not gated");
-  check(out_has[10] == SCAN_DISCARDED, "own-body return stays discarded");
+  check(out_has[10] == SCAN_DISCARDED, "short return stays discarded");
   check(out_has[20] == SCAN_DISCARDED, "beyond-range return stays discarded");
   check(out_has[30] == SCAN_DISCARDED, "quality-0 return stays discarded");
   check(out_has[40] == SCAN_DISCARDED, "stale return stays discarded");

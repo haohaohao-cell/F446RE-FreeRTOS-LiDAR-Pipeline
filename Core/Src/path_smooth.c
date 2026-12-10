@@ -99,8 +99,8 @@ uint8_t psm_clear(const astar_grid_t *g, float x, float y, float ux, float uy)
   const float clearance = PSM_WALL_MM;
   float cx = x + PSM_BODY_FORWARD_MM * ux;
   float cy = y + PSM_BODY_FORWARD_MM * uy;
-  if (!astar_fixed_clear(g, cx, cy)) { return 0U; }
-  if (g->from_ogm == 0U)
+  if (g && !astar_fixed_clear(g, cx, cy)) { return 0U; }
+  if (g && g->from_ogm == 0U)
   {
     int32_t col;
     int32_t row;

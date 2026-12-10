@@ -32,7 +32,7 @@
  * within ASTAR_INFLATE_OGM_CELLS (3 cells = 150 mm) of it.  That is the robot
  * radius (100 mm) plus clearance (20 mm), rounded up to the OGM grid; the guard
  * uses the same 150 mm.  150 mm is exactly the self-occlusion radius measured
- * on the chassis (maze.h MAZE_SELF_RANGE_MM), which is not a coincidence: the
+ * used by this planner, which is not a coincidence: the
  * two numbers describe the same body.
  * -------------------------------------------------------------------------- */
 

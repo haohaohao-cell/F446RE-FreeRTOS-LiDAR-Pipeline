@@ -21,7 +21,7 @@ test_logs/<date>_<time>_<git commit>/ in the project root (not versioned):
     usb_log.txt   the COM8 USB console, when that cable is plugged in
     runs.csv      one row per maze run: start, end, duration, goal, result
 
-Commands (S Z M U P ?, the firmware's Bluetooth grammar) need the page's bench
+Commands (S Z M F V P ?) need the page's bench
 switch, except STOP, which always goes out.  The scored run must not use them:
 the brief keeps Sense/Think/Act on the board.
 
@@ -105,11 +105,7 @@ def parse_cmd(text: str) -> tuple[str | None, str | None]:
                 return "F " + " ".join(str(v) for v in vals), None
         return None, "F 的写法：F 起点列 起点行 终点列 终点行"
     if k == "U":
-        if len(parts) == 1:
-            return "U", None
-        if len(parts) == 2 and parts[1] in ("0", "1"):
-            return f"U {parts[1]}", None
-        return None, "U 的写法：U（切换）、U 0（启用防撞）、U 1（旁路）"
+        return ("U 0", None) if parts == ["U", "0"] else (None, "迷宫导航始终启用防撞")
     if k == "V":
         if len(parts) == 1:
             return "V", None
@@ -121,7 +117,7 @@ def parse_cmd(text: str) -> tuple[str | None, str | None]:
         return None, "V 的写法：V（查询）或 V 速度，例如 V 180"
     if k == "G":
         return None, "G 已随逐段导航删除，请用 M 列 行"
-    return None, f"小车不认识 {k}，可用：S Z M U V P ?"
+    return None, f"小车不认识 {k}，可用：S Z M V P ?"
 
 
 def ack_prefix(line: str) -> str | None:
@@ -816,8 +812,6 @@ class Handler(BaseHTTPRequestHandler):
         else:
             seq = {
                 "zero": [("Z", 0.25), ("Z", 0.0)],
-                "bypass_on": [("U 1", 0.0)],
-                "bypass_off": [("U 0", 0.0)],
                 "speed_query": [("V", 0.0)],
             }.get(action)
             if action == "speed":

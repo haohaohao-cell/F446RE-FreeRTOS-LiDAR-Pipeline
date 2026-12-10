@@ -17,8 +17,8 @@
  *
  * 解析后写进"360 格滚动图"：
  *   scan_dist[bin]        该方向最近一次测到的距离（PC 点云一直读它）
- *   scan_stamp_ms[bin]    该方向最近一次"被扫到"的时刻（不管有没有回波）
- *   scan_has_return[bin]  该方向最近一次有没有回波
+ *   scan_stamp_ms[bin]    该方向最近一次有效测距的时刻
+ *   scan_has_return[bin]  该方向最近一次采样是否有效
  * 后两个是给防撞门用的：只有"最近真的看过"的方向才可信，太旧就 STALE。
  *
  * 流看门狗：C1 掉电重连后不会自己开始扫描，必须重发 SCAN 命令(0xA5 0x20)。
@@ -46,6 +46,7 @@
  * -------------------------------------------------------------------------- */
 
 #include "lidar.h"
+#include "sensor_filter.h"
 #include "main.h"
 #include "app_rtos.h"
 #include <string.h>
@@ -299,21 +300,12 @@ static void decode_packet(const uint8_t *p)
   angle_valid = 1U;
   scan_turn[angle_q6 >> 6] = turn_started ? turn_id : 0U;
 
-  if (dist_q2 == 0U)
+  if ((dist_q2 >> 2) < SCAN_MIN_RANGE_MM)
   {
-    /* 这个方向没有回波（吸光/超量程）。地图里保留旧距离（点云要连续），
-     * 但时间戳和 has_return=0 必须更新——防撞门要靠它们判断"这一束是新的"。 */
-    /* No echo on this bearing.  The distance stays as it was (the telemetry
-     * frame and the PC viewer read a rolling map), but the timestamp and the
-     * "this bearing was looked at and saw nothing" flag are what the guard
-     * needs - see lidar_get_scan_aged(). */
+    /* Invalidate the bearing without advancing its last valid timestamp. */
     blk.no_return++;
     stats.no_return++;
-    {
-      uint16_t bin = (uint16_t)(angle_q6 >> 6);
-      scan_stamp_ms[bin] = scan_epoch_ms;
-      scan_has_return[bin] = 0U;
-    }
+    scan_has_return[angle_q6 >> 6] = SCAN_NO_ECHO;
     return;
   }
 
@@ -326,7 +318,7 @@ static void decode_packet(const uint8_t *p)
   scan_dist[bin] = mm;
   scan_qual[bin] = quality;
   scan_stamp_ms[bin] = scan_epoch_ms;
-  scan_has_return[bin] = 1U;
+  scan_has_return[bin] = SCAN_RETURN;
   touch_bin(bin);
 
   if (mm < blk.min_mm) { blk.min_mm = mm; }

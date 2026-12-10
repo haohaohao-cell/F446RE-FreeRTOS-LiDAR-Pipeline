@@ -88,13 +88,6 @@
 #define OGM_OCC_LOGODDS          13     /* p >= 0.65  (0.619 rounds up)       */
 #define OGM_FREE_LOGODDS       (-13)    /* p <= 0.35                          */
 
-/* A return closer than this is the robot's own bracket, screws and ribbon
- * cable, not the world: the same measured 150 mm the collision gate uses
- * (maze.h MAZE_SELF_RANGE_MM).  Such a ray is dropped entirely - it must not
- * paint an occupied cell around the robot, and it must not paint free space
- * either, because the ray never left the body. */
-#define OGM_SELF_RANGE_MM      150
-
 /* Cap the work for a valid return. A farther measured hit contributes free
  * evidence up to the capped endpoint margin. */
 #define OGM_MAX_RANGE_MM       4000
@@ -137,7 +130,7 @@ typedef struct
   uint32_t updates;       /* ogm_update() calls that integrated anything     */
   uint32_t rays;          /* rays integrated, summed over all updates        */
   uint32_t skipped_stale; /* rays dropped for age                            */
-  uint32_t skipped_self;  /* rays dropped for OGM_SELF_RANGE_MM              */
+  uint32_t skipped_self;  /* rays dropped below SCAN_MIN_RANGE_MM              */
   uint32_t skipped_invalid;/* rays dropped for a bad distance / no window    */
   uint32_t occupied;      /* cells at OGM_OCCUPIED right now                 */
   uint32_t free;          /* cells at OGM_FREE right now                     */

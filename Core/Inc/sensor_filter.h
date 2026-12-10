@@ -48,7 +48,6 @@
 
 /* Bins closer than this are the robot's own body (same 150 mm as the guard and
  * the OGM); farther than the maximum is not a C1 return. */
-#define SCAN_FILTER_MIN_MM       150U
 #define SCAN_FILTER_MAX_MM       12000U
 
 /* Same freshness rule as the OGM: 250 ms is two revolutions. */
@@ -68,6 +67,7 @@
  * the original 0/1 encoding for a measured no-echo and a usable return. */
 #define SCAN_NO_ECHO   0U
 #define SCAN_RETURN    1U
+#define SCAN_MIN_RANGE_MM 50U
 #define SCAN_DISCARDED 2U
 
 typedef struct

@@ -84,7 +84,9 @@ echo === test_safety (health gate, stall, battery, latches) ===
 test_safety.exe || set FAILED=1
 
 echo === test_wdg (check-in gate for the IWDG feed) ===
-%CC% %FLAGS% %INC% test_resume.c ..\..\Core\Src\resume.c ..\..\Core\Src\ogm.c -o test_resume.exe -lm || goto :fail
+%CC% %FLAGS% %INC% test_resume.c ..\..\Core\Src\resume.c ..\..\Core\Src\ogm.c ^
+  ..\..\Core\Src\maze.c ..\..\Core\Src\astar.c ..\..\Core\Src\path_smooth.c ^
+  ..\..\Core\Src\path.c ..\..\navigation\lidar_guard\lidar_guard.c -o test_resume.exe -lm || goto :fail
 test_resume.exe || set FAILED=1
 %CC% %FLAGS% %INC% -DWDG_HOST_TEST test_wdg.c ..\..\Core\Src\wdg.c -o test_wdg.exe || goto :fail
 test_wdg.exe || set FAILED=1

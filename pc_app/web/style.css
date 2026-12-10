@@ -152,17 +152,6 @@ pre{
 #events li{padding:4px 0; border-bottom:1px dashed #eef2f8; white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
 #events li:last-child{border:none}
 
-/* ---- control segments (planner / guard) ---- */
-.seg{display:flex; align-items:center; gap:6px; margin-top:10px; flex-wrap:wrap}
-.seg-label{font-size:12px; color:var(--muted); min-width:48px}
-.seg-btn{
-  border:1px solid #dbe2ee; background:#fff; color:var(--ink); border-radius:999px;
-  padding:5px 11px; font:inherit; font-size:12px; font-weight:650; cursor:pointer;
-}
-.seg-btn:hover{background:#f8fafc}
-.seg-btn.on{background:var(--blue); border-color:var(--blue); color:#fff}
-.seg-btn.warn.on{background:var(--red); border-color:var(--red); color:#fff}
-.seg-btn:disabled{opacity:.42; cursor:not-allowed}
 .pend{font-style:normal; font-size:11px; font-weight:650; color:#b45309; margin-left:4px}
 
 /* ---- diagnosis grid ---- */

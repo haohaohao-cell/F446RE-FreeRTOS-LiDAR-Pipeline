@@ -59,7 +59,7 @@ void scan_filter_apply(const uint16_t *dist, const uint32_t *age,
     {
       continue;
     }
-    if ((d < SCAN_FILTER_MIN_MM) || (d > SCAN_FILTER_MAX_MM))
+    if ((d < SCAN_MIN_RANGE_MM) || (d > SCAN_FILTER_MAX_MM))
     {
       st.gated_range++;
       continue;

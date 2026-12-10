@@ -274,7 +274,7 @@ function updateDom() {
     : "<li>—</li>";
 
   $("bench").checked = !!S.bench;
-  document.querySelectorAll(".ctrl-grid .btn, .seg-btn, #quick .btn").forEach((b) => { b.disabled = !S.bench; });
+  document.querySelectorAll(".ctrl-grid .btn, #quick .btn").forEach((b) => { b.disabled = !S.bench; });
   $("btn-return").disabled = !S.bench || !S.origin_known;
   $("btn-stop").disabled = false;           // stop always works
   document.querySelector('#quick [data-cmd="S"]').disabled = false;
@@ -284,8 +284,6 @@ function updateDom() {
   }
   $("bypass").hidden = !S.bypass;
   updateSpeed();
-  $("btn-guard-on").classList.toggle("on", !S.bypass);
-  $("btn-guard-off").classList.toggle("on", !!S.bypass);
   const hint = $("benchhint");
   if (!S.link_up) {
     hint.textContent = "蓝牙未连接 · 命令（包括停车）都发不出去，需要时直接按车上的键";
@@ -469,12 +467,6 @@ $("btn-zero").addEventListener("click", () => {
 });
 ["sc", "sr", "gc", "gr"].forEach((id) => $(id).addEventListener("input", refreshTask));
 refreshTask();
-$("btn-guard-on").addEventListener("click", () => cmd("bypass_off"));
-$("btn-guard-off").addEventListener("click", () => {
-  if (!confirm("旁路防撞门？旁路时车不会为障碍停车。")) return;
-  cmd("bypass_on");
-});
-
 // ---- command line ------------------------------------------------------------
 // Same grammar as the firmware (Core/Src/bt_protocol.c); the server checks again.
 function checkCmd(text) {
@@ -493,11 +485,7 @@ function checkCmd(text) {
     }
     return { err: "M 的写法：M 或 M 列 行，例如 M 5 1" };
   }
-  if (k === "U") {
-    if (p.length === 1) return { line: "U" };
-    if (p.length === 2 && (p[1] === "0" || p[1] === "1")) return { line: `U ${p[1]}` };
-    return { err: "U 的写法：U、U 0 或 U 1" };
-  }
+  if (k === "U") return p.length === 2 && p[1] === "0" ? { line: "U 0" } : { err: "迷宫导航始终启用防撞" };
   if (k === "V") {
     if (p.length === 1) return { line: "V" };
     if (p.length === 2 && /^\d+$/.test(p[1])) {
@@ -508,7 +496,7 @@ function checkCmd(text) {
     return { err: "V 的写法：V（查询）或 V 速度，例如 V 180" };
   }
   if (k === "G") return { err: "G 已随逐段导航删除，请用 M 列 行" };
-  return { err: `小车不认识 ${k}，可用：S Z M U V P ?` };
+  return { err: `小车不认识 ${k}，可用：S Z M V P ?` };
 }
 
 const HIST_KEY = "amr_cmd_hist";
@@ -520,9 +508,6 @@ async function sendLine(text) {
   const c = checkCmd(text);
   if (c.err) { say(c.err, true); $("cmd-in").classList.add("bad"); return false; }
   if (c.line !== "S" && S && !S.bench) { say("先打开右上角的台架控制开关（S 停车不需要）", true); return false; }
-  if (c.line === "U 1" || c.line === "U") {
-    if (!confirm(`${c.line}：可能会旁路防撞门，车不会为障碍停车。继续？`)) return false;
-  }
   if (c.line === "Z" && !confirm("Z 会清零位姿并清掉地图。继续？")) return false;
   if (hist[hist.length - 1] !== c.line) {
     hist.push(c.line);
