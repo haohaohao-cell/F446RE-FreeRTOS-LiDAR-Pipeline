@@ -484,6 +484,12 @@ static void path_law(const pose_t *pose, const path_point_t *wp,
     }
   }
 
+  if (path_abs(err_deg) > PATH_SLOW_TURN_DEG)
+  {
+    v_mm_s *= PATH_SLOW_TURN_SCALE;
+    w_dps *= PATH_SLOW_TURN_SCALE;
+  }
+
   /* Per-wheel ceiling: scale v and w together, which keeps the curvature. */
   {
     float half_track = BOARD_TRACK_WIDTH_MM * 0.5f;

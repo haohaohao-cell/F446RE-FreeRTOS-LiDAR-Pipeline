@@ -46,8 +46,9 @@ static void test_presets(void)
 
   ui_config_preset(&c, (uint8_t)UI_PRESET_MAZE5);
   check((c.cols == 5U) && (c.rows == 5U), "MAZE5 is 5x5");
-  check((c.start_col == 1U) && (c.start_row == 5U), "MAZE5 starts bottom-left");
+  check((c.start_col == 4U) && (c.start_row == 5U), "MAZE5 starts at the assessment origin (4,5)");
   check((c.goal_col == 5U) && (c.goal_row == 1U), "MAZE5 exits top-right");
+  check(c.heading == MAZE_NORTH, "MAZE5 faces north");
   check(ui_config_validate(&c) == (int)UI_CONFIG_OK, "MAZE5 validates");
 }
 

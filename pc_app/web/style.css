@@ -36,7 +36,6 @@ body{
 .pill.ok{background:#ecfdf5; color:#047857}
 .pill.warn{background:#fffbeb; color:#b45309}
 .pill.bad{background:#fef2f2; color:#b91c1c}
-.pill.bypass{background:#fef2f2; color:#b91c1c; border:1px solid #fecaca}
 .pill.blue{background:var(--blue-weak); color:#1d4ed8}
 
 .grid{

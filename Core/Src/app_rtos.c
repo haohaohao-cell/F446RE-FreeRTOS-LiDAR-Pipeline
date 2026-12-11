@@ -1375,11 +1375,6 @@ static void lidar_task(void *argument)
       uint32_t   us;
       uint32_t   scan_ms;
 
-      /* Local adapter: pose_get_at returns pose_t, ICP expects icp_pose_t. */
-      struct {
-        uint32_t scan_ms_val;
-      } icp_ctx = { 0U };
-
       uint8_t icp_pose_at_adapter(uint32_t stamp_ms, icp_pose_t *out)
       {
         pose_t ptemp;
@@ -1398,7 +1393,6 @@ static void lidar_task(void *argument)
       if (p.valid != 0U)
       {
         scan_ms = lidar_get_scan_aged(guard_dist, guard_age, guard_ret);
-        icp_ctx.scan_ms_val = scan_ms;
         odom.x_mm = p.x_mm;
         odom.y_mm = p.y_mm;
         odom.theta_deg = p.heading_deg;

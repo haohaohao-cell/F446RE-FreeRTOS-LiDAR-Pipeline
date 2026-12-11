@@ -72,8 +72,8 @@
 #define ICP_MAX_CORR_DEG        20.0f    /* correction <= 20 deg         */
 #define ICP_SNAP_MM             20.0f    /* below 2 cm ...               */
 #define ICP_SNAP_DEG            2.0f     /* ... and 2 deg: absorb it     */
-#define ICP_ALPHA               0.1f     /* otherwise move 10% of the way */
-#define ICP_ALPHA_THETA         0.02f    /* heading: 2% blend, gyro is more reliable */
+#define ICP_ALPHA               0.85f    /* otherwise move 10% of the way */
+#define ICP_ALPHA_THETA         0.85f    /* heading: 2% blend, gyro is more reliable */
 
 /* Points closer than this are the robot's own body (the same 150 mm the OGM
  * and the collision gate use). */

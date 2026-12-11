@@ -15,6 +15,10 @@ const cctx = curve.getContext("2d");
 
 function X(x) { return (x - MIN) / SPAN * W; }
 function Y(y) { return H - (y - MIN) / SPAN * H; }
+function mapPoint(x, y) {
+  if (!S) return [x, y];
+  return [x + (S.start.col - 1) * CELL, y + (5 - S.start.row) * CELL];
+}
 
 function resize() {
   const r = canvas.getBoundingClientRect();
@@ -106,21 +110,31 @@ function draw() {
     ctx.setLineDash([6, 5]);
     ctx.strokeStyle = "#2563eb"; ctx.lineWidth = 2;
     ctx.beginPath();
-    S.plan.forEach((p, i) => { i ? ctx.lineTo(X(p[0]), Y(p[1])) : ctx.moveTo(X(p[0]), Y(p[1])); });
+    S.plan.forEach((p, i) => {
+      const [x, y] = mapPoint(p[0], p[1]);
+      i ? ctx.lineTo(X(x), Y(y)) : ctx.moveTo(X(x), Y(y));
+    });
     ctx.stroke();
     ctx.restore();
     ctx.fillStyle = "#2563eb";
-    S.plan.forEach((p) => ctx.fillRect(X(p[0]) - 2, Y(p[1]) - 2, 4, 4));
+    S.plan.forEach((p) => {
+      const [x, y] = mapPoint(p[0], p[1]);
+      ctx.fillRect(X(x) - 2, Y(y) - 2, 4, 4);
+    });
     const e = S.plan[S.plan.length - 1];
+    const [ex, ey] = mapPoint(e[0], e[1]);
     ctx.fillStyle = "#1d4ed8"; ctx.font = "700 11px 'Segoe UI'";
-    ctx.fillText("P", X(e[0]) + 9, Y(e[1]) - 9);
+    ctx.fillText("P", X(ex) + 9, Y(ey) - 9);
   }
 
   // ---- travelled trail ---------------------------------------------------
   if (layer("ly-trail") && S.trail && S.trail.length >= 2) {
     ctx.strokeStyle = "#0ea5e9"; ctx.lineWidth = 2.5; ctx.lineJoin = "round";
     ctx.beginPath();
-    S.trail.forEach((p, i) => { i ? ctx.lineTo(X(p[0]), Y(p[1])) : ctx.moveTo(X(p[0]), Y(p[1])); });
+    S.trail.forEach((p, i) => {
+      const [x, y] = mapPoint(p[0], p[1]);
+      i ? ctx.lineTo(X(x), Y(y)) : ctx.moveTo(X(x), Y(y));
+    });
     ctx.stroke();
   }
 
@@ -132,14 +146,16 @@ function draw() {
       const d = S.scan[b];
       if (d <= 150 || d >= 4000) continue;
       const a = h - b * Math.PI / 180;
-      ctx.fillRect(X(S.pose.x + d * Math.cos(a)) - 1, Y(S.pose.y + d * Math.sin(a)) - 1, 2, 2);
+      const [x, y] = mapPoint(S.pose.x + d * Math.cos(a), S.pose.y + d * Math.sin(a));
+      ctx.fillRect(X(x) - 1, Y(y) - 1, 2, 2);
     }
   }
 
   // ---- robot -------------------------------------------------------------
   if (layer("ly-robot")) {
+    const [x, y] = mapPoint(S.pose.x, S.pose.y);
     ctx.save();
-    ctx.translate(X(S.pose.x), Y(S.pose.y));
+    ctx.translate(X(x), Y(y));
     ctx.rotate(-S.pose.h * Math.PI / 180);
     ctx.shadowColor = "rgba(220,38,38,.35)"; ctx.shadowBlur = 8;
     ctx.beginPath();
@@ -207,7 +223,8 @@ function updateDom() {
   $("px").textContent = p.x.toFixed(0) + " mm";
   $("py").textContent = p.y.toFixed(0) + " mm";
   $("ph").textContent = p.h.toFixed(1) + "°";
-  $("pcell").textContent = cellOf(p.x, p.y);
+  const [fieldX, fieldY] = mapPoint(p.x, p.y);
+  $("pcell").textContent = cellOf(fieldX, fieldY);
 
   $("timer").textContent = fmtTimer(S.run_ms);
   const rp = $("runpill");
@@ -258,14 +275,16 @@ function updateDom() {
   updateIcpControls();
   $("btn-stop").disabled = false;           // stop always works
   document.querySelector('#quick [data-cmd="S"]').disabled = false;
+  const guardKnown = S.nav_frames > 0;
+  $("btn-guard-enabled").disabled = !S.bench || !S.link_up || !guardKnown || !!S.nav?.run;
+  $("btn-guard-bypass").disabled = !S.bench || !S.link_up || !guardKnown || !!S.nav?.run;
+  $("btn-guard-enabled").classList.toggle("on", guardKnown && !S.bypass);
+  $("btn-guard-bypass").classList.toggle("on", guardKnown && !!S.bypass);
   {
     const t = readTask();
     $("q-goal").textContent = t.err ? "M 终点" : `M ${t.goal[0]} ${t.goal[1]}`;
   }
-  $("bypass").hidden = !S.bypass;
   updateSpeed();
-  $("btn-guard-on").classList.toggle("on", !S.bypass);
-  $("btn-guard-off").classList.toggle("on", !!S.bypass);
   const hint = $("benchhint");
   if (!S.link_up) {
     hint.textContent = "蓝牙未连接 · 命令（包括停车）都发不出去，需要时直接按车上的键";
@@ -321,7 +340,7 @@ function updateNav(n) {
   set("d-wu", `${n.windup} / ${n.pivot_holds}`);
   set("d-plan", `${n.plan_us} / ${n.plan_us_max} µs`, n.plan_us_max > 50000);
   set("d-q", `${n.q_path} / ${n.scale_pct}%`, n.scale_pct < 100);
-  set("d-guard", `${n.bypass ? "旁路" : (n.guard_armed ? "已布防" : "未布防")} · 结果 ${n.guard}`, n.bypass);
+  set("d-guard", n.bypass ? "旁路模式" : (n.guard_armed ? "防撞门已布防" : "防撞门"), n.bypass);
   set("d-vw", `${n.v} mm/s · ${n.w.toFixed(1)} °/s`);
   if (n.wall_l !== undefined) {
     const mm = (v) => (v ? `${v}` : "—");
@@ -485,10 +504,14 @@ $("btn-zero").addEventListener("click", () => {
 });
 ["sc", "sr", "gc", "gr"].forEach((id) => $(id).addEventListener("input", refreshTask));
 refreshTask();
-$("btn-guard-on").addEventListener("click", () => cmd("bypass_off"));
-$("btn-guard-off").addEventListener("click", () => {
-  if (!confirm("旁路防撞门？旁路时车不会为障碍停车。")) return;
-  cmd("bypass_on");
+$("btn-guard-enabled").addEventListener("click", () => {
+  if (S && !S.bypass) return;
+  cmd("raw", { text: "U 0" });
+});
+$("btn-guard-bypass").addEventListener("click", () => {
+  if (S && S.bypass) return;
+  if (!confirm("切换到旁路模式？小车将不再因障碍触发防撞停车。继续？")) return;
+  cmd("raw", { text: "U 1" });
 });
 
 // ---- command line ------------------------------------------------------------
@@ -510,9 +533,8 @@ function checkCmd(text) {
     return { err: "M 的写法：M 或 M 列 行，例如 M 5 1" };
   }
   if (k === "U") {
-    if (p.length === 1) return { line: "U" };
     if (p.length === 2 && (p[1] === "0" || p[1] === "1")) return { line: `U ${p[1]}` };
-    return { err: "U 的写法：U、U 0 或 U 1" };
+    return { err: "U 的写法：U 0（防撞门）或 U 1（旁路模式）" };
   }
   if (k === "V") {
     if (p.length === 1) return { line: "V" };
@@ -536,9 +558,8 @@ async function sendLine(text) {
   const c = checkCmd(text);
   if (c.err) { say(c.err, true); $("cmd-in").classList.add("bad"); return false; }
   if (c.line !== "S" && S && !S.bench) { say("先打开右上角的台架控制开关（S 停车不需要）", true); return false; }
-  if (c.line === "U 1" || c.line === "U") {
-    if (!confirm(`${c.line}：可能会旁路防撞门，车不会为障碍停车。继续？`)) return false;
-  }
+  if (c.line === "U 1" && (!S || !S.bypass) &&
+      !confirm("切换到旁路模式？小车将不再因障碍触发防撞停车。继续？")) return false;
   if (c.line === "Z" && !confirm("Z 会清零位姿并清掉地图。继续？")) return false;
   if (hist[hist.length - 1] !== c.line) {
     hist.push(c.line);

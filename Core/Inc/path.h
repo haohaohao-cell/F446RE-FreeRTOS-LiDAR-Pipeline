@@ -87,6 +87,8 @@ float path_get_v_max(void);
  * PATH_A_LAT_MM_S2 caps the speed on tight arcs (v <= sqrt(a / kappa)). */
 #define PATH_LOOKAHEAD_MM   150.0f   /* carrot distance, 待整定                */
 #define PATH_PIVOT_DEG       60.0f   /* pursuit: pivot in place above this     */
+#define PATH_SLOW_TURN_DEG   90.0f   /* reduce pivot yaw rate on turns over 90° */
+#define PATH_SLOW_TURN_SCALE  0.5f   /* slow high-angle pivots to half speed   */
 #define PATH_A_LAT_MM_S2    250.0f   /* ASSUMPTION 待实测: lateral accel limit */
 
 /* Control period the rate limiter integrates over (the PID task's period). */

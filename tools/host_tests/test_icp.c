@@ -281,7 +281,7 @@ static void test_rejections(void)
     r.used = 100U;
     r.rmse_mm = 10.0f;
     r.status = (uint8_t)ICP_OK;
-    check(icp_fuse_pose(&odom, &icp, &r, &out) == ICP_FUSE_SNAP, "a good small fit snaps");
+    check(icp_fuse_pose(&odom, &icp, &r, &out) == ICP_FUSE_BLEND, "a good small fit blends");
 
     r.status = (uint8_t)ICP_REJECT_RMSE;
     check(icp_fuse_pose(&odom, &icp, &r, &out) == ICP_FUSE_REJECT,
@@ -308,26 +308,31 @@ static void test_fusion(void)
   odom.y_mm = 500.0f;
   odom.theta_deg = 10.0f;
 
-  /* Below the snap gate: take ICP exactly. */
+  /* Small correction: still a blend, never a copy.  SNAP was retired because a
+   * 10 mm/1 deg "fit" is inside the noise of the matcher. */
   icp = odom;
   icp.x_mm += 10.0f;
   icp.y_mm -= 5.0f;
   icp.theta_deg += 1.0f;
-  check(icp_fuse_pose(&odom, &icp, &r, &out) == ICP_FUSE_SNAP, "10 mm/1 deg snap");
-  check((out.x_mm == icp.x_mm) && (out.y_mm == icp.y_mm) &&
-        (out.theta_deg == icp.theta_deg), "snap copies the ICP pose");
+  check(icp_fuse_pose(&odom, &icp, &r, &out) == ICP_FUSE_BLEND, "10 mm/1 deg blends");
+  check((fabsf(out.x_mm - (odom.x_mm + (ICP_ALPHA * 10.0f))) < 0.01f) &&
+        (fabsf(out.y_mm - (odom.y_mm - (ICP_ALPHA * 5.0f))) < 0.01f) &&
+        (fabsf(icp_angle_diff_deg(out.theta_deg, odom.theta_deg + (ICP_ALPHA_THETA * 1.0f))) < 0.01f),
+        "blend applies the documented alpha");
 
-  /* Above the snap gate: 10% of the way. */
+  /* Larger correction: the same alpha, by design a partial move. */
   icp = odom;
   icp.x_mm += 100.0f;
   check(icp_fuse_pose(&odom, &icp, &r, &out) == ICP_FUSE_BLEND, "100 mm blends");
-  check(fabsf(out.x_mm - 1010.0f) < 0.01f, "blend moves 10% of 100 mm");
+  check(fabsf(out.x_mm - (1000.0f + (ICP_ALPHA * 100.0f))) < 0.01f,
+        "blend moves ICP_ALPHA of 100 mm");
   check(fabsf(out.y_mm - 500.0f) < 0.01f, "blend leaves y alone");
 
   icp = odom;
   icp.theta_deg += 6.0f;
   check(icp_fuse_pose(&odom, &icp, &r, &out) == ICP_FUSE_BLEND, "6 deg blends");
-  check(fabsf(out.theta_deg - 10.6f) < 0.01f, "blend moves 10% of 6 deg");
+  check(fabsf(out.theta_deg - (10.0f + (ICP_ALPHA_THETA * 6.0f))) < 0.01f,
+        "blend moves ICP_ALPHA_THETA of 6 deg");
 
   /* Over the correction limits. */
   icp = odom;
@@ -351,16 +356,16 @@ static void test_fusion(void)
   icp.theta_deg = -179.5f;
   check(fabsf(icp_angle_diff_deg(-179.5f, 179.5f) - 1.0f) < 0.01f,
         "angle diff wraps across +-180");
-  check(icp_fuse_pose(&odom, &icp, &r, &out) == ICP_FUSE_SNAP,
-        "a 1 deg wrap is a snap, not a 359 deg rejection");
+  check(icp_fuse_pose(&odom, &icp, &r, &out) == ICP_FUSE_BLEND,
+        "a 1 deg wrap blends, not a 359 deg rejection");
 
   /* BLEND wraps the output angle too. */
   odom.theta_deg = 179.0f;
   icp = odom;
   icp.theta_deg = -175.0f;   /* +6 deg across the wrap */
   check(icp_fuse_pose(&odom, &icp, &r, &out) == ICP_FUSE_BLEND, "wrap blend");
-  check(fabsf(icp_angle_diff_deg(out.theta_deg, 179.6f)) < 0.05f,
-        "blend across the wrap lands at 179.6");
+  check(fabsf(icp_angle_diff_deg(out.theta_deg, 179.0f + (ICP_ALPHA_THETA * 6.0f))) < 0.05f,
+        "blend across the wrap stays on the short arc");
 
   check(strcmp(icp_fuse_text(ICP_FUSE_BLEND), "BLEND") == 0, "fuse text");
   check(strcmp(icp_status_text(ICP_REJECT_POINTS), "REJECT_POINTS") == 0, "status text");
@@ -618,6 +623,11 @@ int main(void)
   test_tracker();
   test_deskew();
 
-  printf("All tests passed.\n");
-  return 0;
+  if (failures == 0)
+  {
+    printf("All tests passed.\n");
+    return 0;
+  }
+  printf("FAILURES: %d\n", failures);
+  return 1;
 }

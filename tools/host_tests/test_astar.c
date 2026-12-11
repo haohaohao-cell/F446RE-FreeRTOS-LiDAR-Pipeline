@@ -625,9 +625,14 @@ static void test_relax_start(void)
   ogm_update(&p, dist, age, has, 0U);
 
   check(astar_grid_from_ogm(&grid) == 0, "near-wall test builds the planning grid");
-  check(astar_grid_blocked(&grid, 11U, 5U) != 0U, "full inflation blocks the start");
-  check(astar_grid_relax_start(&grid, 1150, 550) != 0U, "known-free start passes the recovery check");
-  check(astar_grid_blocked(&grid, 11U, 5U) == 0U, "known-free start can exit its inflation ring");
+  /* Inflation is split into a hard inner ring (ASTAR_INFLATE_INNER_CELLS) and a
+   * cost band out to ASTAR_INFLATE_OGM_CELLS.  The start here is exactly on the
+   * cost band, so it must be traversable but expensive - blocking it was what
+   * made a 700 mm corridor look like a no-route. */
+  check(astar_grid_blocked(&grid, 11U, 5U) == 0U, "outer inflation costs, it does not block");
+  check(astar_grid_high_cost(&grid, 11U, 5U) != 0U, "the start sits in the inflation cost band");
+  check(astar_grid_relax_start(&grid, 1150, 550) != 0U, "a costed start passes the recovery check");
+  check(astar_grid_blocked(&grid, 11U, 5U) == 0U, "a costed start needs no relaxation");
   check(astar_grid_blocked(&grid, 12U, 5U) != 0U, "clearance next to the wall is retained");
   check(astar_grid_blocked(&grid, 13U, 5U) != 0U, "occupied wall remains blocked");
   check(astar_grid_relax_start(&grid, 1300, 550) == 0U, "an occupied start cannot pass recovery");
@@ -688,7 +693,8 @@ static void test_from_ogm_equivalence(void)
   static astar_grid_t ref;
   static const uint16_t sizes[][2] = { {80,80}, {79,63}, {37,80}, {1,1}, {2,3}, {80,1}, {51,52} };
   unsigned s;
-  int mismatches = 0;
+  int over_blocked = 0;
+  int unknown_diff = 0;
   int cells = 0;
   int blocked_seen = 0;
   uint32_t seed = 12345U;
@@ -739,26 +745,36 @@ static void test_from_ogm_equivalence(void)
       ref_grid_from_ogm(&ref);
       if ((grid.cols != ref.cols) || (grid.rows != ref.rows))
       {
-        mismatches++;
+        over_blocked++;
         continue;
       }
       for (r = 0U; r < ref.rows; r++)
         for (c = 0U; c < ref.cols; c++)
         {
+          uint8_t nb = astar_grid_blocked(&grid, c, r);
+          uint8_t rb = astar_grid_blocked(&ref, c, r);
+
           cells++;
-          if (astar_grid_blocked(&ref, c, r)) blocked_seen++;
-          if ((astar_grid_blocked(&grid, c, r) != astar_grid_blocked(&ref, c, r)) ||
-              (astar_grid_unknown(&grid, c, r) != astar_grid_unknown(&ref, c, r)))
-          {
-            mismatches++;
-          }
+          if (rb != 0U) blocked_seen++;
+          /* The cost field is deliberately LESS blocking than the original
+           * 150 mm hard-inflation scan (that is the whole point of f6be701), so
+           * the invariant is one-way: never block a cell the reference frees. */
+          if ((nb != 0U) && (rb == 0U)) over_blocked++;
+          /* Outside the reference's blocked set the free/unknown split must
+           * still agree exactly. */
+          if ((nb == 0U) && (rb == 0U) &&
+              (astar_grid_unknown(&grid, c, r) != astar_grid_unknown(&ref, c, r))) unknown_diff++;
         }
     }
   }
-  printf("from_ogm equivalence: %d cells compared, %d blocked, %d mismatches\n",
-         cells, blocked_seen, mismatches);
+  printf("from_ogm equivalence: %d cells compared, %d blocked, "
+         "%d over-blocked, %d unknown diffs\n",
+         cells, blocked_seen, over_blocked, unknown_diff);
   check(blocked_seen > 0, "equivalence: the random maps do block cells");
-  check(mismatches == 0, "equivalence: separable inflation == the original 8x8 scan, cell by cell");
+  check(over_blocked == 0,
+        "equivalence: cost-field inflation never blocks a cell the 8x8 scan frees");
+  check(unknown_diff == 0,
+        "equivalence: free/unknown split matches the 8x8 scan outside inflation");
 }
 
 /* -------------------------------------------------------------------------- */

@@ -409,7 +409,14 @@ static void test_law(void)
   /* Pursuit with the carrot behind: pivot. */
   wp.x_mm = 0; wp.y_mm = -150;
   path_track_cmd(&pose, &wp, &v, &w);
-  check(v == 0.0f && fabsf(w) > 0.0f, "pursuit carrot behind: pivot in place");
+  check(v == 0.0f && fabsf(fabsf(w) - (PATH_W_MAX_DPS * PATH_SLOW_TURN_SCALE)) < 0.01f,
+        "pursuit turn over 90 deg: pivot yaw rate is halved");
+
+  /* A right-angle pivot stays at the normal yaw rate. */
+  wp.x_mm = 150; wp.y_mm = 0;
+  path_track_cmd(&pose, &wp, &v, &w);
+  check(v == 0.0f && fabsf(w + PATH_W_MAX_DPS) < 0.01f,
+        "pursuit turn at 90 deg: normal pivot yaw rate");
 
   /* v_cap. */
   wp.x_mm = 0; wp.y_mm = 150; wp.v_cap = path_vcap_encode(100.0f);

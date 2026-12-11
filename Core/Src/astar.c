@@ -101,6 +101,18 @@ int astar_grid_set(astar_grid_t *g, uint16_t col, uint16_t row,
   {
     g->blocked[idx >> 3] |= mask;
     g->high_cost[idx >> 3] &= (uint8_t)~mask;  /* blocked overrides high_cost */
+    if (unknown == 2U)
+    {
+      g->unknown[idx >> 3] &= (uint8_t)~mask;
+    }
+    else if (unknown != 0U)
+    {
+      g->unknown[idx >> 3] |= mask;
+    }
+    else
+    {
+      g->unknown[idx >> 3] &= (uint8_t)~mask;
+    }
   }
   else
   {
@@ -147,6 +159,18 @@ uint8_t astar_grid_unknown(const astar_grid_t *g, uint16_t col, uint16_t row)
   }
   idx = astar_index(g, col, row);
   return ((g->unknown[idx >> 3] & (uint8_t)(1U << (idx & 7U))) != 0U) ? 1U : 0U;
+}
+
+uint8_t astar_grid_high_cost(const astar_grid_t *g, uint16_t col, uint16_t row)
+{
+  uint16_t idx;
+
+  if ((g == NULL) || (astar_in_grid(g, (int32_t)col, (int32_t)row) == 0U))
+  {
+    return 0U;
+  }
+  idx = astar_index(g, col, row);
+  return ((g->high_cost[idx >> 3] & (uint8_t)(1U << (idx & 7U))) != 0U) ? 1U : 0U;
 }
 
 /* Bit sets over the OGM, one row of OGM_MAX_COLS bits each (3 words).

@@ -112,11 +112,9 @@ def parse_cmd(text: str) -> tuple[str | None, str | None]:
             return f"O {c} {r}", None
         return None, "O 的写法：O 列 行 [航向]，例如 O 4 5 90"
     if k == "U":
-        if len(parts) == 1:
-            return "U", None
         if len(parts) == 2 and parts[1] in ("0", "1"):
             return f"U {parts[1]}", None
-        return None, "U 的写法：U（切换）、U 0（启用防撞）、U 1（旁路）"
+        return None, "U 的写法：U 0（防撞门）或 U 1（旁路模式）"
     if k == "V":
         if len(parts) == 1:
             return "V", None
@@ -128,7 +126,7 @@ def parse_cmd(text: str) -> tuple[str | None, str | None]:
         return None, "V 的写法：V（查询）或 V 速度，例如 V 180"
     if k == "G":
         return None, "G 已随逐段导航删除，请用 M 列 行"
-    return None, f"小车不认识 {k}，可用：S Z M U V P ?"
+    return None, f"小车不认识 {k}，可用：S Z M O U V P ?"
 
 
 def ack_prefix(line: str) -> str | None:
@@ -172,6 +170,7 @@ class State:
         self.ogm = LocalOGM()
         self.trail: list[list[float]] = []
         self.plan: list[list[float]] = []
+        self.ogm_origin_cell: tuple[int, int] | None = None
         self.speed_hist: deque[float] = deque(maxlen=300)
         self.speed = 0.0
         self.prev: tuple[float, float, float] | None = None
@@ -180,7 +179,7 @@ class State:
         self.events: deque[str] = deque(maxlen=8)
         self.maze = {"state": "-", "goal": "5,1"}
         self.goal_cell = (5, 1)
-        self.start_cell = (1, 5)
+        self.start_cell = (4, 5)
         self.bench = False
         self.run_start: float | None = None
         self.run_done: float | None = None
@@ -372,8 +371,10 @@ class State:
             lines = {"S": ["[nav] STOP: Q_Path cleared, PWM to 0 (sim)", "[maze] run stopped (sim)"],
                      "Z": ["[nav] ZERO: Q_Path cleared, pose + encoders will zero (sim)"],
                      "M": [f"[maze] run 5x5 cell 700 mm (sim) -> goal {text[2:] or 'exit'}"],
-                     "U": ["[guard] (sim) bypass " + ("ON" if text != "U 0" else "off")]}.get(k, [])
+                     "U": ["[guard] (sim) " + ("bypass ON" if text == "U 1" else "bypass off")]}.get(k, [])
         with self.lock:
+            if k == "U":
+                self.mcu["bypass"] = "1" if text == "U 1" else "0"
             for ln in lines:
                 self.btlog.append(time.strftime("%H:%M:%S ", time.localtime(now)) + ln)
                 self.on_event_line(ln)
@@ -452,7 +453,15 @@ class State:
     def on_data(self, tel: Telemetry) -> None:
         with self.lock:
             tel.new_data = False
-            self.ogm.integrate(tel.x, tel.y, tel.heading, tel.scan)
+            start_col, start_row = self.start_cell
+            origin_x = (start_col - 1) * 700
+            origin_y = (5 - start_row) * 700
+            if self.ogm_origin_cell != self.start_cell:
+                self.ogm.clear()
+                self.trail.clear()
+                self.ogm_origin_cell = self.start_cell
+            self.ogm.integrate(tel.x + origin_x, tel.y + origin_y,
+                               tel.heading, tel.scan)
             now = time.time()
             if now - self.last_trail > 0.2:
                 self.last_trail = now
@@ -838,7 +847,7 @@ class Handler(BaseHTTPRequestHandler):
             return c, r
 
         goal = cell(body.get("goal"), (5, 1))
-        start = cell(body.get("start"), (1, 5))
+        start = cell(body.get("start"), (4, 5))
         if action == "raw":
             seq = [(raw_line, 0.0)]
         elif action == "start":
@@ -856,8 +865,6 @@ class Handler(BaseHTTPRequestHandler):
         else:
             seq = {
                 "zero": [("Z", 0.25), ("Z", 0.0)],
-                "bypass_on": [("U 1", 0.0)],
-                "bypass_off": [("U 0", 0.0)],
                 "speed_query": [("V", 0.0)],
             }.get(action)
             if action == "speed":

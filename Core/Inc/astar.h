@@ -115,6 +115,11 @@ int astar_grid_set(astar_grid_t *g, uint16_t col, uint16_t row,
 uint8_t astar_grid_blocked(const astar_grid_t *g, uint16_t col, uint16_t row);
 uint8_t astar_grid_unknown(const astar_grid_t *g, uint16_t col, uint16_t row);
 
+/* Inflation cost band: traversable, but charged ASTAR_COST_HIGH_PER_CELL.
+ * Outside the hard inner ring the planner prefers a wide berth rather than
+ * refusing the move, which is what keeps a 700 mm corridor passable. */
+uint8_t astar_grid_high_cost(const astar_grid_t *g, uint16_t col, uint16_t row);
+
 /* Build the planning grid from the current OGM: 2x2 pooling, occupied cells
  * inflated by ASTAR_INFLATE_OGM_CELLS, cells that are not all FREE marked
  * unknown.  Needs ogm_begin() to have been called; returns ASTAR_ERR_GRID if
